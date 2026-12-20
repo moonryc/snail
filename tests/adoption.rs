@@ -297,7 +297,7 @@ fn journal_defaults_follow_xdg_then_home_and_explicit_override_or_off() {
             if path.exists() {
                 let record: Value =
                     serde_json::from_str(fs::read_to_string(path).unwrap().trim()).unwrap();
-                assert_eq!(record["tool_version"], "1.2.0");
+                assert_eq!(record["tool_version"], env!("CARGO_PKG_VERSION"));
                 assert_eq!(record["exit_code"], 3);
             }
         }
