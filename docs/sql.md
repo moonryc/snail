@@ -412,3 +412,7 @@ the parser decodes escapes before the policy check. For text-only values write
 `'today'::text` or `TEXT 'today'` (also with those literal forms), or use a typed
 text parameter. Explicit-format `to_date`/`to_timestamp` parse text under their
 literal format and remain allowed. `allballs` is not a relative keyword.
+
+Fixed special temporal values `epoch`, `infinity`, `-infinity` and `allballs`
+remain allowed (case-insensitive, ignoring surrounding whitespace); they do not
+read the clock. PostgreSQL still enforces which temporal target accepts each.

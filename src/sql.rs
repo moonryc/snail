@@ -1085,8 +1085,13 @@ fn relative_keyword(v: &ast::Value) -> bool {
             .any(|k| s.trim().eq_ignore_ascii_case(k))
     })
 }
+fn fixed_temporal_special(s: &str) -> bool {
+    ["epoch", "infinity", "-infinity", "allballs"]
+        .iter()
+        .any(|v| s.trim().eq_ignore_ascii_case(v))
+}
 fn fixed_temporal_literal(s: &str) -> bool {
-    if s.eq_ignore_ascii_case("infinity") || s.eq_ignore_ascii_case("-infinity") {
+    if fixed_temporal_special(s) {
         return true;
     }
     let bytes = s.as_bytes();
@@ -1102,6 +1107,9 @@ fn fixed_temporal_literal(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || b"-+:/ .TZtz".contains(b))
 }
 fn fixed_temporal_for_type(s: &str, t: &str) -> bool {
+    if fixed_temporal_special(s) {
+        return true;
+    }
     let t = t.to_ascii_uppercase();
     if t.starts_with("TIME") && !t.starts_with("TIMESTAMP") {
         let b = s.as_bytes();
@@ -3398,6 +3406,18 @@ mod tests {
             "SELECT to_char($1, $2)",
         ] {
             assert!(check_sql(code, false).is_err(), "{code}");
+        }
+    }
+    #[test]
+    fn fixed_special_temporal_values_remain_allowed() {
+        for code in [
+            "SELECT 'epoch'::timestamptz",
+            "SELECT 'infinity'::date, '-infinity'::timestamp",
+            "SELECT 'allballs'::time",
+            "SELECT TIME 'allballs', TIMESTAMP 'epoch'",
+            "SELECT (' EPOCH ')::timestamptz, $$allballs$$::time",
+        ] {
+            assert!(check_sql(code, false).is_ok(), "{code}");
         }
     }
     #[test]
