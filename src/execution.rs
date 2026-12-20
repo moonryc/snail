@@ -1338,6 +1338,7 @@ pub fn evaluate_cached<'a>(
                 // and existing input-memory budget bound any increase.
                 iterations[size_index] = amortize_iterations(
                     iterations[size_index],
+                    target_work_us(mode),
                     fastest_us,
                     slowest_wall,
                     sizes[size_index],
@@ -1421,6 +1422,7 @@ pub fn evaluate_cached<'a>(
                     );
                     iterations[size_index] = amortize_iterations(
                         calibrated,
+                        target_work_us(mode),
                         pair_times[0].min(pair_times[1]),
                         slowest_wall,
                         sizes[size_index],
@@ -1758,15 +1760,22 @@ fn calibrate_iterations(us: f64, wall_per_call: f64, size: u64, wall_cap: f64) -
     let budget = (wall_cap / wall_per_call.max(0.001)).floor().max(1.0) as usize;
     desired.min(memory).min(budget).max(1)
 }
-const MIN_SAMPLE_WORK_US: f64 = 5_000.0;
+fn target_work_us(mode: Mode) -> f64 {
+    if matches!(mode, Mode::Quick) {
+        2_000.0
+    } else {
+        20_000.0
+    }
+}
 fn amortize_iterations(
     calibrated: usize,
+    target_work_us: f64,
     fastest_us: f64,
     slowest_wall: f64,
     size: u64,
     wall_cap: f64,
 ) -> usize {
-    let minimum = (MIN_SAMPLE_WORK_US / fastest_us.max(0.001)).ceil().max(1.0) as usize;
+    let minimum = (target_work_us / fastest_us.max(0.001)).ceil().max(1.0) as usize;
     let memory = (100_000 / size.max(1)).clamp(1, 65_536) as usize;
     let budget = (wall_cap / slowest_wall.max(0.001)).floor().max(1.0) as usize;
     calibrated.max(minimum).min(memory).min(budget).max(1)
@@ -2805,16 +2814,28 @@ mod tests {
     }
     #[test]
     fn calibration_amortizes_fast_candidates_without_relaxing_caps() {
-        let baseline = calibrate_iterations(20.0, 25.0, 1, 400_000.0);
+        let baseline = calibrate_iterations(20.0, 25.0, 1, 1_000_000.0);
         assert_eq!(baseline, 1000);
-        let count = amortize_iterations(baseline, 1.0, 25.0, 1, 400_000.0);
-        assert!(count as f64 >= MIN_SAMPLE_WORK_US);
-        assert_eq!(count, 5000);
+        let target = target_work_us(Mode::Precise);
+        let count = amortize_iterations(baseline, target, 1.0, 25.0, 1, 1_000_000.0);
+        assert!(count as f64 >= target);
+        assert_eq!(count, 20_000);
         assert_eq!(
-            amortize_iterations(baseline, 1.0, 25.0, 100_000, 400_000.0),
+            amortize_iterations(baseline, target, 1.0, 25.0, 100_000, 1_000_000.0),
             1
         );
-        assert_eq!(amortize_iterations(baseline, 1.0, 25.0, 1, 25.0), 1);
+        assert_eq!(amortize_iterations(baseline, target, 1.0, 25.0, 1, 25.0), 1);
+        assert_eq!(
+            amortize_iterations(
+                baseline,
+                target_work_us(Mode::Quick),
+                1.0,
+                25.0,
+                1,
+                1_000_000.0
+            ),
+            2000
+        );
     }
 
     #[test]

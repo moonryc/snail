@@ -324,7 +324,8 @@ qualification while remaining exploratory. Sampling ranges remain heuristic,
 not sequential/significance proofs.
 
 Calibration preserves a shared input count for every variant. The baseline
-still targets 20 ms of work, but the fastest observed body also targets 5 ms,
+and fastest observed body now share the existing per-mode work target
+(20 ms precise, 2 ms quick),
 subject to the unchanged input-memory and slowest-variant wall caps. Two
 calibration batches are excluded from measured samples. Fresh cached-winner
 confirmation likewise calibrates two checked batches before its three fresh
