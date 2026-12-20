@@ -393,3 +393,22 @@ and incompatible flags/maintenance URL usage exit 2. No URL/password is echoed.
 Once adopted, use that exact `postgres.template` name in the manifest. Adoption
 is an explicit assertion that the existing database is trusted fixture data;
 the usual schema and candidate safety checks still run on every scratch clone.
+
+Temporal casts unwrap parentheses and accept only complete fixed ISO-style
+literals (or infinity), or syntactically known temporal values: temporal typed
+literals/casts, supported temporal functions and manifest-typed date/timestamptz
+parameters. Text-to-temporal conversions of columns, computed text, text-bound
+parameters or subqueries are refused: they can hide clock-relative input.
+An actual temporal column can be used directly without casting; the parser does
+not guess its catalog type to authorize a cast. Explicit-format `to_date` and
+`to_timestamp` remain allowed. Relative/incomplete implicit temporal literals in
+age, date truncation/extraction and time-zone operations are refused as well.
+
+Raw relative date keywords (`now`, `today`, `tomorrow`, `yesterday`) are refused
+because they read the clock, including implicit coercion by comparisons, CASE
+and COALESCE. Matching is case-insensitive and ignores surrounding whitespace.
+This includes single-quoted, E-escaped, dollar-quoted and U&-Unicode literals;
+the parser decodes escapes before the policy check. For text-only values write
+`'today'::text` or `TEXT 'today'` (also with those literal forms), or use a typed
+text parameter. Explicit-format `to_date`/`to_timestamp` parse text under their
+literal format and remain allowed. `allballs` is not a relative keyword.

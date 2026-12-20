@@ -164,3 +164,27 @@ servers configured. The ownership contract additionally executes under an
 effective dedicated non-superuser role, refusing missing CREATEDB and succeeding
 after granting it. Slowest step is ordinary precise evaluation of the newly
 adopted fixture; the marking operation itself performs no query timing.
+
+Review regressions: 10 string samples must not hide the empty edge; finite
+31/37/62-member enum, pattern and sample domains reject member-zero bugs both
+before and during timing; unique sample-key arrays must not collapse to one
+row through shared ordinals. Each failed with its previous behavior, then
+passed. Pattern validation of `a*` repeated 16 times against 64 4096-character
+samples failed the one-second contract before (18.16 s), then passed (0.26 s
+including the grammar test). An exhaustive small-input reference cross-checks
+interval-NFA matching. Reserved virtual export/member names fail schema
+validation. No containment probes were added.
+
+Temporal-cast provenance regression: parentheses, chained text casts,
+concatenation, text columns/subqueries and text parameters cannot produce a
+clock-relative date. Fixed/typed temporal sources, complete fixed ISO literals,
+infinity, typed temporal parameters and explicit-format date parsers stay
+allowed. The contract failed before the fix and passes afterward; the full
+SQL unit family contains 24 passing functions (0.02 s without the real-server
+fixture, which is exercised again by the full gate).
+
+Implicit-clock regressions also reject raw relative keyword literals in
+comparison, CASE and COALESCE contexts, including padded/mixed-case, E escapes,
+dollar quotes and decoded U& strings. Explicitly text-typed literals and
+explicit-format date parsers remain allowed. New refusal contract failed
+before this fix; all 25 SQL unit functions pass afterward (0.02 s).
