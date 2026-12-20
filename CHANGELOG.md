@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Support nonrecursive multiple/nested SQL CTEs and explicitly writing INSERT
+  VALUES/SELECT/RETURNING with rollback and final-state equality.
+- Expand deterministic SQL date/time and JSON expressions while refusing implicit
+  clocks and hidden default/identity execution in writing templates.
+- Add `postgres.max_parameters`: default 16, configurable up to a hard max of 64.
+
 - Add object-array `unique_by` (including the `of` item alias), bounded string
   patterns and literal samples scheduled identically in fresh timed batches.
 - Generate string/numeric enums and supply frozen JSON-only named enum imports

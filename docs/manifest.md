@@ -429,3 +429,7 @@ has 1..256 string/numeric values. They are parsed into the sandbox's own realm,
 frozen and shared by name **within one worker**, never read from disk. Original
 and candidates receive the same definitions. Imports enter cache identity; SQL
 refuses them. This supplies enum **objects**, not non-erasable TS enum declarations.
+
+SQL supports `postgres.max_parameters` (default 16, hard max 64), nonrecursive
+CTEs, explicit writing INSERT and deterministic date/time/JSON expressions;
+see [the SQL contract](sql.md#deterministic-date-time-and-json-expressions).

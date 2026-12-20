@@ -1,6 +1,6 @@
 //! PostgreSQL evaluation. SQL is parsed before connection and an intentionally
 //! narrow AST allowlist fails closed. The caller's server/template are trusted.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,9 +33,14 @@ pub struct PostgresOptions {
     #[serde(default)]
     pub writing: bool,
     pub parameters: Vec<ParameterType>,
+    #[serde(default = "default_max_parameters")]
+    pub max_parameters: usize,
     pub scales: Vec<Scale>,
     #[serde(default = "default_timeout")]
     pub statement_timeout_ms: u64,
+}
+fn default_max_parameters() -> usize {
+    16
 }
 fn default_timeout() -> u64 {
     500
@@ -70,7 +75,8 @@ impl PostgresOptions {
     pub fn validate(&self, inputs: &Inputs) -> Result<(), Error> {
         template_name(&self.template)?;
         if !(1..=2000).contains(&self.statement_timeout_ms)
-            || self.parameters.len() > 16
+            || !(1..=64).contains(&self.max_parameters)
+            || self.parameters.len() > self.max_parameters
             || self.scales.len() != 3
             || self.scales.iter().any(|s| s.size == 0)
             || self.scales.windows(2).any(|w| w[0].size >= w[1].size)
@@ -79,7 +85,7 @@ impl PostgresOptions {
             || inputs.generated_sizes.is_some()
         {
             return Err(Error::invalid(
-                "SQL requires three increasing postgres.scales, <=16 parameters, <=256 cases, timeout 1..2000ms; inputs.types/generated_sizes are TS/JS-only",
+                "SQL requires three increasing postgres.scales, parameters within max_parameters (default 16, hard max 64), <=256 cases, timeout 1..2000ms; inputs.types/generated_sizes are TS/JS-only",
             ));
         }
         for t in &self.parameters {
@@ -634,40 +640,24 @@ fn validate_import(dump: &str) -> Result<(), Error> {
             }
         }
         fn pre_visit_relation(&mut self, n: &ObjectName) -> ControlFlow<String> {
-            Policy {
-                tables: BTreeSet::new(),
-                writing: false,
-            }
-            .pre_visit_relation(n)
+            Policy::new(false).pre_visit_relation(n)
         }
         fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<String> {
-            Policy {
-                tables: BTreeSet::new(),
-                writing: false,
-            }
-            .pre_visit_query(q)
+            Policy::new(false).pre_visit_query(q)
         }
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<String> {
             if matches!(e,Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("generate_series"))
             {
                 return ControlFlow::Continue(());
             }
-            Policy {
-                tables: BTreeSet::new(),
-                writing: false,
-            }
-            .pre_visit_expr(e)
+            Policy::new(false).pre_visit_expr(e)
         }
         fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<String> {
             if matches!(t,TableFactor::Table{name,args:Some(_),..} if name.to_string().eq_ignore_ascii_case("generate_series"))
             {
                 return ControlFlow::Continue(());
             }
-            Policy {
-                tables: BTreeSet::new(),
-                writing: false,
-            }
-            .pre_visit_table_factor(t)
+            Policy::new(false).pre_visit_table_factor(t)
         }
     }
     let statements = Parser::parse_sql(&PostgreSqlDialect {}, dump)
@@ -851,56 +841,237 @@ impl Drop for Scratch {
     }
 }
 
+// Query identity maps preserve nonrecursive CTE visibility: each definition sees
+// only preceding siblings, while the main body sees all local definitions.
 struct Policy {
     writing: bool,
     tables: BTreeSet<String>,
+    write_tables: BTreeSet<String>,
+    scopes: Vec<BTreeSet<String>>,
+    cte_scopes: BTreeMap<usize, BTreeSet<String>>,
+    function_relations: BTreeSet<usize>,
+}
+impl Policy {
+    fn new(writing: bool) -> Self {
+        Self {
+            writing,
+            tables: BTreeSet::new(),
+            write_tables: BTreeSet::new(),
+            scopes: vec![],
+            cte_scopes: BTreeMap::new(),
+            function_relations: BTreeSet::new(),
+        }
+    }
+    fn relation(&mut self, n: &ObjectName, physical: bool) -> ControlFlow<String> {
+        let name = n.to_string();
+        let table = name.strip_prefix("public.").unwrap_or(&name);
+        if !identifier(table) {
+            return ControlFlow::Break("only unquoted public table identifiers are allowed; cross-database/schema access forbidden".into());
+        }
+        if physical {
+            self.write_tables.insert(table.into());
+        }
+        if physical
+            || name.starts_with("public.")
+            || !self.scopes.last().is_some_and(|s| s.contains(table))
+        {
+            self.tables.insert(table.into());
+        }
+        ControlFlow::Continue(())
+    }
+}
+fn json_table_function(n: &str) -> bool {
+    [
+        "json_array_elements",
+        "json_array_elements_text",
+        "json_each",
+        "json_each_text",
+        "json_object_keys",
+        "jsonb_array_elements",
+        "jsonb_array_elements_text",
+        "jsonb_each",
+        "jsonb_each_text",
+        "jsonb_object_keys",
+        "jsonb_path_query",
+    ]
+    .contains(&n)
+}
+fn function_args(f: &ast::Function) -> Option<Vec<&Expr>> {
+    let ast::FunctionArguments::List(args) = &f.args else {
+        return None;
+    };
+    args.args
+        .iter()
+        .map(|a| match a {
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
+            | ast::FunctionArg::Named {
+                arg: ast::FunctionArgExpr::Expr(e),
+                ..
+            } => Some(e),
+            _ => None,
+        })
+        .collect()
+}
+fn explicit_format(f: &ast::Function) -> bool {
+    function_args(f).is_some_and(|a|a.len()==2 && matches!(a[1],Expr::Value(v) if matches!(&v.value,ast::Value::SingleQuotedString(s) if !s.is_empty())))
+}
+fn temporal_type(t: &str) -> bool {
+    let t = t.to_ascii_uppercase();
+    t == "DATE"
+        || t.starts_with("TIMESTAMP")
+        || t == "TIMESTAMPTZ"
+        || t == "TIME"
+        || t == "TIMETZ"
+        || t.starts_with("TIME WITH")
+}
+fn fixed_temporal_literal(s: &str) -> bool {
+    s.bytes().any(|b| b.is_ascii_digit())
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || b"-+:/ .TZtz".contains(&b))
 }
 impl Visitor for Policy {
     type Break = String;
     fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<String> {
         if !matches!(s, Statement::Query(_))
-            && !(self.writing && matches!(s, Statement::Update { .. } | Statement::Delete(_)))
+            && !(self.writing
+                && matches!(
+                    s,
+                    Statement::Update { .. } | Statement::Delete(_) | Statement::Insert(_)
+                ))
         {
-            return ControlFlow::Break("only SELECT (or explicit writing UPDATE/DELETE) is permitted; DDL/COPY/multiple statements forbidden".into());
+            return ControlFlow::Break("only SELECT (or explicit writing INSERT/UPDATE/DELETE) is permitted; DDL/COPY/multiple statements forbidden".into());
+        }
+        match s {
+            Statement::Insert(i) => {
+                if i.or.is_some()
+                    || i.ignore
+                    || i.overwrite
+                    || i.source.is_none()
+                    || !i.assignments.is_empty()
+                    || i.partitioned.is_some()
+                    || !i.after_columns.is_empty()
+                    || i.on.is_some()
+                    || i.replace_into
+                    || i.priority.is_some()
+                    || i.insert_alias.is_some()
+                    || i.settings.is_some()
+                    || i.format_clause.is_some()
+                {
+                    return ControlFlow::Break(
+                        "only PostgreSQL INSERT VALUES/SELECT with optional RETURNING is supported"
+                            .into(),
+                    );
+                }
+                let ast::TableObject::TableName(n) = &i.table else {
+                    return ControlFlow::Break("INSERT requires a public table".into());
+                };
+                self.relation(n, true)?;
+            }
+            Statement::Update { table, .. } => {
+                if let TableFactor::Table { name, .. } = &table.relation {
+                    self.relation(name, true)?;
+                }
+            }
+            Statement::Delete(d) => {
+                let (ast::FromTable::WithFromKeyword(tables)
+                | ast::FromTable::WithoutKeyword(tables)) = &d.from;
+                for t in tables {
+                    if let TableFactor::Table { name, .. } = &t.relation {
+                        self.relation(name, true)?;
+                    }
+                }
+            }
+            _ => {}
         }
         ControlFlow::Continue(())
     }
     fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<String> {
-        if q.with.is_some()
-            || !q.locks.is_empty()
+        if q.with.as_ref().is_some_and(|w| w.recursive) {
+            return ControlFlow::Break(
+                "WITH RECURSIVE is unsupported: no proven recursion bound".into(),
+            );
+        }
+        let mut visible = self
+            .cte_scopes
+            .remove(&(q as *const ast::Query as usize))
+            .unwrap_or_else(|| self.scopes.last().cloned().unwrap_or_default());
+        if let Some(w) = &q.with {
+            let mut local = BTreeSet::new();
+            for c in &w.cte_tables {
+                let name = &c.alias.name;
+                if name.quote_style.is_some()
+                    || !identifier(&name.value)
+                    || !local.insert(name.value.clone())
+                    || c.from.is_some()
+                {
+                    return ControlFlow::Break(
+                        "CTEs require distinct unquoted public-style names and PostgreSQL syntax"
+                            .into(),
+                    );
+                }
+                self.cte_scopes
+                    .insert(&*c.query as *const ast::Query as usize, visible.clone());
+                visible.insert(name.value.clone());
+            }
+        }
+        self.scopes.push(visible);
+        if !q.locks.is_empty()
             || q.for_clause.is_some()
             || q.settings.is_some()
             || q.format_clause.is_some()
             || !q.pipe_operators.is_empty()
         {
             return ControlFlow::Break(
-                "WITH, locking clauses and non-PostgreSQL query extensions are unsupported".into(),
+                "locking clauses and non-PostgreSQL query extensions are unsupported".into(),
             );
         }
-        fn safe_set(s: &SetExpr) -> bool {
+        fn safe_set(s: &SetExpr, writing: bool) -> bool {
             match s {
                 SetExpr::Select(s) => s.into.is_none(),
                 SetExpr::Query(_) => true,
-                SetExpr::SetOperation { left, right, .. } => safe_set(left) && safe_set(right),
+                SetExpr::SetOperation { left, right, .. } => {
+                    safe_set(left, writing) && safe_set(right, writing)
+                }
                 SetExpr::Values(_) => true,
+                SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) => writing,
                 _ => false,
             }
         }
-        if !safe_set(&q.body) {
-            return ControlFlow::Break("query must be SELECT/VALUES without INTO".into());
+        if !safe_set(&q.body, self.writing) {
+            return ControlFlow::Break(
+                "query must be SELECT/VALUES without INTO (data-modifying CTEs require writing)"
+                    .into(),
+            );
         }
+        ControlFlow::Continue(())
+    }
+    fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<String> {
+        self.scopes.pop();
         ControlFlow::Continue(())
     }
     fn pre_visit_relation(&mut self, n: &ObjectName) -> ControlFlow<String> {
-        let name = n.to_string();
-        let table = name.strip_prefix("public.").unwrap_or(&name);
-        if !identifier(table) {
-            return ControlFlow::Break("only unquoted public table identifiers are allowed; cross-database/schema access forbidden".into());
+        if self
+            .function_relations
+            .contains(&(n as *const ObjectName as usize))
+        {
+            return ControlFlow::Continue(());
         }
-        self.tables.insert(table.into());
-        ControlFlow::Continue(())
+        self.relation(n, false)
     }
     fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<String> {
+        if let TableFactor::Table {
+            name,
+            args: Some(_),
+            version: None,
+            sample: None,
+            ..
+        } = t
+            && json_table_function(&name.to_string().to_ascii_lowercase())
+        {
+            self.function_relations
+                .insert(name as *const ObjectName as usize);
+            return ControlFlow::Continue(());
+        }
         if !matches!(
             t,
             TableFactor::Table {
@@ -921,31 +1092,85 @@ impl Visitor for Policy {
         let safe = match e {
             Expr::Function(f) => {
                 let n = f.name.to_string().to_ascii_lowercase();
-                [
-                    "count",
-                    "sum",
-                    "avg",
-                    "min",
-                    "max",
-                    "coalesce",
-                    "nullif",
-                    "lower",
-                    "upper",
-                    "length",
-                    "abs",
-                    "round",
-                    "array_agg",
-                    "cardinality",
-                    "unnest",
-                    "greatest",
-                    "least",
-                ]
-                .contains(&n.as_str())
+                if ["to_char", "to_date", "to_timestamp"].contains(&n.as_str()) {
+                    return if explicit_format(f) {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break("date/time formatting requires an explicit nonempty literal format and two arguments".into())
+                    };
+                }
+                if n == "age" && !function_args(f).is_some_and(|a| a.len() == 2) {
+                    return ControlFlow::Break("age requires two explicit dates; clock-dependent one-argument age is refused".into());
+                }
+                json_table_function(&n)
+                    || [
+                        "date_trunc",
+                        "date_part",
+                        "age",
+                        "make_interval",
+                        "json_build_object",
+                        "jsonb_build_object",
+                        "json_build_array",
+                        "jsonb_build_array",
+                        "json_agg",
+                        "jsonb_agg",
+                        "json_object_agg",
+                        "jsonb_object_agg",
+                        "to_json",
+                        "to_jsonb",
+                        "array_to_json",
+                        "row_to_json",
+                        "json_array_length",
+                        "jsonb_array_length",
+                        "json_typeof",
+                        "jsonb_typeof",
+                        "json_extract_path",
+                        "json_extract_path_text",
+                        "jsonb_extract_path",
+                        "jsonb_extract_path_text",
+                        "json_strip_nulls",
+                        "jsonb_strip_nulls",
+                        "jsonb_set",
+                        "jsonb_insert",
+                        "jsonb_path_exists",
+                        "jsonb_path_match",
+                        "jsonb_path_query_array",
+                        "jsonb_path_query_first",
+                        "count",
+                        "sum",
+                        "avg",
+                        "min",
+                        "max",
+                        "coalesce",
+                        "nullif",
+                        "lower",
+                        "upper",
+                        "length",
+                        "abs",
+                        "round",
+                        "array_agg",
+                        "cardinality",
+                        "unnest",
+                        "greatest",
+                        "least",
+                    ]
+                    .contains(&n.as_str())
             }
-            Expr::Cast { data_type, .. } => safe_cast(&data_type.to_string()),
-            Expr::TypedString(s) => safe_cast(&s.data_type.to_string()),
+            Expr::Cast {
+                data_type, expr, ..
+            } => {
+                safe_cast(&data_type.to_string())
+                    && (!temporal_type(&data_type.to_string())
+                        || !matches!(&**expr, Expr::Value(v) if matches!(&v.value,ast::Value::SingleQuotedString(s) if !fixed_temporal_literal(s))))
+            }
+            Expr::TypedString(s) => {
+                safe_cast(&s.data_type.to_string())
+                    && (!temporal_type(&s.data_type.to_string())
+                        || matches!(&s.value.value,ast::Value::SingleQuotedString(v) if fixed_temporal_literal(v)))
+            }
             Expr::BinaryOp { op, .. } => [
                 "+", "-", "*", "/", "%", "=", "<>", "!=", "<", ">", "<=", ">=", "AND", "OR", "||",
+                "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|", "?&", "@?", "@@", "#-",
             ]
             .contains(&op.to_string().as_str()),
             Expr::UnaryOp { op, .. } => ["+", "-", "NOT"].contains(&op.to_string().as_str()),
@@ -956,7 +1181,10 @@ impl Visitor for Policy {
             Expr::AnyOp { compare_op, .. } | Expr::AllOp { compare_op, .. } => {
                 ["=", "<>", "!=", "<", ">", "<=", ">="].contains(&compare_op.to_string().as_str())
             }
-            Expr::Identifier(_)
+            Expr::Extract { .. }
+            | Expr::AtTimeZone { .. }
+            | Expr::Interval(_)
+            | Expr::Identifier(_)
             | Expr::CompoundIdentifier(_)
             | Expr::Value(_)
             | Expr::Nested(_)
@@ -1011,6 +1239,17 @@ fn safe_cast(t: &str) -> bool {
         "BOOL",
         "DOUBLE PRECISION",
         "FLOAT8",
+        "DATE",
+        "TIMESTAMP",
+        "TIMESTAMP WITHOUT TIME ZONE",
+        "TIME",
+        "TIME WITH TIME ZONE",
+        "TIME WITHOUT TIME ZONE",
+        "TIMETZ",
+        "INTERVAL",
+        "JSON",
+        "JSONB",
+        "JSONPATH",
         "TIMESTAMPTZ",
         "TIMESTAMP WITH TIME ZONE",
         "INT[]",
@@ -1023,6 +1262,7 @@ fn safe_cast(t: &str) -> bool {
 #[derive(Debug)]
 struct Checked {
     tables: BTreeSet<String>,
+    write_tables: BTreeSet<String>,
     ordered: bool,
 }
 fn check_sql(code: &str, writing: bool) -> SqlResult<Checked> {
@@ -1034,10 +1274,7 @@ fn check_sql(code: &str, writing: bool) -> SqlResult<Checked> {
     if statements.len() != 1 {
         return Err("exactly one SQL statement is required".into());
     }
-    let mut p = Policy {
-        writing,
-        tables: BTreeSet::new(),
-    };
+    let mut p = Policy::new(writing);
     if let ControlFlow::Break(e) = statements.visit(&mut p) {
         return Err(e);
     }
@@ -1047,6 +1284,7 @@ fn check_sql(code: &str, writing: bool) -> SqlResult<Checked> {
     let ordered = matches!(&statements[0],Statement::Query(q) if ordered_query(q));
     Ok(Checked {
         tables: p.tables,
+        write_tables: p.write_tables,
         ordered,
     })
 }
@@ -1667,7 +1905,12 @@ pub struct SqlDetails {
     pub explain_winner: Vec<String>,
 }
 
-fn verify_tables(client: &mut Client, tables: &BTreeSet<String>, writing: bool) -> SqlResult<()> {
+fn verify_tables(
+    client: &mut Client,
+    tables: &BTreeSet<String>,
+    writing: bool,
+    write_tables: &BTreeSet<String>,
+) -> SqlResult<()> {
     for table in tables {
         let row=client.query_opt("SELECT c.relkind::text,c.relrowsecurity,c.relhasrules, EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=c.oid AND NOT tgisinternal), EXISTS(SELECT 1 FROM pg_inherits WHERE inhparent=c.oid OR inhrelid=c.oid) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1", &[table]).map_err(pg_error)?.ok_or_else(||format!("table public.{table} does not exist"))?;
         if row.get::<_, String>(0) != "r"
@@ -1680,10 +1923,10 @@ fn verify_tables(client: &mut Client, tables: &BTreeSet<String>, writing: bool) 
                 "public.{table}: only ordinary tables without inheritance/RLS/rules/user triggers are supported"
             ));
         }
-        let unsafe_columns:i64=client.query_one("SELECT count(*) FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid JOIN pg_namespace n ON n.oid=t.typnamespace WHERE a.attrelid=('public.' || $1)::regclass AND a.attnum>0 AND NOT a.attisdropped AND (n.nspname<>'pg_catalog' OR a.attgenerated<>'')",&[table]).map_err(pg_error)?.get(0);
+        let unsafe_columns:i64=client.query_one("SELECT count(*) FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid JOIN pg_namespace n ON n.oid=t.typnamespace WHERE a.attrelid=('public.' || $1)::regclass AND a.attnum>0 AND NOT a.attisdropped AND (n.nspname<>'pg_catalog' OR a.attgenerated<>'' OR ($2 AND (a.atthasdef OR a.attidentity<>'')))",&[table,&writing]).map_err(pg_error)?.get(0);
         if unsafe_columns > 0 {
             return Err(format!(
-                "public.{table}: custom/generated column types unsupported"
+                "public.{table}: custom/generated columns or writing defaults/identity unsupported"
             ));
         }
         if writing {
@@ -1701,7 +1944,7 @@ fn verify_tables(client: &mut Client, tables: &BTreeSet<String>, writing: bool) 
             )
             .map_err(pg_error)?
             .get::<_, bool>(0);
-        if !nonempty {
+        if !nonempty && !write_tables.contains(table) {
             return Err(format!(
                 "public.{table} is empty; timing empty tables is meaningless"
             ));
@@ -1901,7 +2144,7 @@ pub fn evaluate_cached<'a>(
         let _cancel = CancelTarget::set(&client);
         let budget_cancel = BudgetCancel::new(&client, Some(deadline));
         check_interrupted()?;
-        client.batch_execute(&format!("SET statement_timeout='{}ms'; SET lock_timeout='100ms'; SET idle_in_transaction_session_timeout='2000ms'; SET search_path=pg_catalog,public; SET timezone='UTC'; SET standard_conforming_strings=on",pg.statement_timeout_ms)).map_err(|e|runtime(pg_error(e)))?;
+        client.batch_execute(&format!("SET statement_timeout='{}ms'; SET lock_timeout='100ms'; SET idle_in_transaction_session_timeout='2000ms'; SET search_path=pg_catalog,public; SET timezone='UTC'; SET standard_conforming_strings=on; SET datestyle='ISO, YMD'; SET lc_time='C'",pg.statement_timeout_ms)).map_err(|e|runtime(pg_error(e)))?;
         let tables: BTreeSet<_> = checked
             .iter()
             .flat_map(|c| c.tables.iter().cloned())
@@ -1922,7 +2165,11 @@ pub fn evaluate_cached<'a>(
                 "template contains user/extension routines; only built-in data templates are supported",
             ));
         }
-        verify_tables(&mut client, &tables, pg.writing)
+        let write_tables = checked
+            .iter()
+            .flat_map(|c| c.write_tables.iter().cloned())
+            .collect();
+        verify_tables(&mut client, &tables, pg.writing, &write_tables)
             .map_err(|s| Error::new(ExitCode::Unsupported, s))?;
         client
             .batch_execute("SET statement_timeout='2000ms'; ANALYZE")
@@ -2776,12 +3023,10 @@ mod tests {
             "SELECT * FROM otherdb.public.orders",
             "SELECT * FROM pg_catalog.pg_database",
             "SELECT * FROM generate_series(1,10)",
-            "WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a",
             "SELECT 'x'::regclass",
             "SELECT 1 OPERATOR(public.===) 1",
             "SELECT * FROM t FOR UPDATE",
             "UPDATE t SET n=DEFAULT",
-            "INSERT INTO t VALUES (1)",
         ] {
             assert!(check_sql(code, true).is_err(), "{code}");
         }
@@ -2838,14 +3083,32 @@ mod tests {
             "WITH x AS (SELECT id FROM public.x) SELECT * FROM x",
         ] {
             let c = check_sql(code, false).unwrap_or_else(|e| panic!("{code}: {e}"));
-            let expected = if code.contains("FROM public.x") || code.contains("FROM x) SELECT") { vec!["x"] }
-                else if code.contains("FROM y),") { vec!["orders", "y"] } else { vec!["orders"] };
-            assert_eq!(c.tables, expected.into_iter().map(String::from).collect(), "{code}");
+            let expected = if code.contains("FROM public.x")
+                || code == "WITH x AS (SELECT id FROM x) SELECT * FROM x"
+            {
+                vec!["x"]
+            } else if code.contains("FROM y),") {
+                vec!["orders", "y"]
+            } else {
+                vec!["orders"]
+            };
+            assert_eq!(
+                c.tables,
+                expected.into_iter().map(String::from).collect(),
+                "{code}"
+            );
         }
-        assert!(check_sql("WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x", false).unwrap_err().contains("RECURSIVE"));
+        assert!(
+            check_sql("WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x", false)
+                .unwrap_err()
+                .contains("RECURSIVE")
+        );
         let write = "WITH x AS (DELETE FROM orders WHERE id=$1 RETURNING id) SELECT * FROM x";
         assert!(check_sql(write, false).is_err());
-        assert_eq!(check_sql(write, true).unwrap().tables, BTreeSet::from(["orders".into()]));
+        assert_eq!(
+            check_sql(write, true).unwrap().tables,
+            BTreeSet::from(["orders".into()])
+        );
     }
     #[test]
     fn inserts_values_select_and_returning_require_writing() {
@@ -2869,21 +3132,46 @@ mod tests {
             "SELECT jsonb_build_object('a',1)->>'a', jsonb_agg(id), json_agg(id) FROM orders",
             "SELECT '{\"a\":1}'::jsonb @> '{\"a\":1}'::jsonb",
             "SELECT * FROM jsonb_path_query('[1,2]'::jsonb, '$[*]')",
-        ] { assert!(check_sql(code, false).is_ok(), "{code}"); }
-        for code in ["SELECT now()", "SELECT age(DATE '2024-01-01')", "SELECT to_char($1, $2)"] {
+        ] {
+            assert!(check_sql(code, false).is_ok(), "{code}");
+        }
+        for code in [
+            "SELECT now()",
+            "SELECT age(DATE '2024-01-01')",
+            "SELECT to_char($1, $2)",
+        ] {
             assert!(check_sql(code, false).is_err(), "{code}");
         }
     }
     #[test]
     fn configurable_parameter_cap_has_default_and_hard_bounds() {
-        let inputs = Inputs { cases:vec![], generated_sizes:None, types:None, seed:None };
-        for (n, cap, accepted) in [(16,None,true),(17,None,false),(17,Some(32),true),(64,Some(64),true),(65,Some(64),false),(1,Some(65),false),(0,Some(0),false)] {
-            let mut v=serde_json::to_value(options()).unwrap();
-            v["parameters"]=json!(vec![json!({"type":"int"});n]);
-            for scale in v["scales"].as_array_mut().unwrap() { scale["args"]=json!(vec![1;n]); scale["jitter"]=json!(vec![1;n]); }
-            if let Some(cap)=cap {v["max_parameters"]=json!(cap);}
-            let valid=serde_json::from_value::<PostgresOptions>(v).is_ok_and(|p|p.validate(&inputs).is_ok());
-            assert_eq!(valid,accepted,"n={n} cap={cap:?}");
+        let inputs = Inputs {
+            cases: vec![],
+            generated_sizes: None,
+            types: None,
+            seed: None,
+        };
+        for (n, cap, accepted) in [
+            (16, None, true),
+            (17, None, false),
+            (17, Some(32), true),
+            (64, Some(64), true),
+            (65, Some(64), false),
+            (1, Some(65), false),
+            (0, Some(0), false),
+        ] {
+            let mut v = serde_json::to_value(options()).unwrap();
+            v["parameters"] = json!(vec![json!({"type":"int"}); n]);
+            for scale in v["scales"].as_array_mut().unwrap() {
+                scale["args"] = json!(vec![1; n]);
+                scale["jitter"] = json!(vec![1; n]);
+            }
+            if let Some(cap) = cap {
+                v["max_parameters"] = json!(cap);
+            }
+            let valid = serde_json::from_value::<PostgresOptions>(v)
+                .is_ok_and(|p| p.validate(&inputs).is_ok());
+            assert_eq!(valid, accepted, "n={n} cap={cap:?}");
         }
     }
     #[test]

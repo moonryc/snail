@@ -348,3 +348,84 @@ fn cleanup_sweep_only_old_inactive_exactly_named_tool_clones() {
         );
     }
 }
+
+#[test]
+fn phase_two_cte_insert_temporal_json_and_parameter_contracts() {
+    let Some(f) = Fixture::new("shapes") else {
+        return;
+    };
+    let json_time = "SELECT id, date_trunc('day', TIMESTAMP '2024-03-10 01:59:59') AS d, EXTRACT(year FROM DATE '2024-01-01') AS y, age(DATE '2024-03-01', DATE '2024-02-01') AS a, make_interval(days => 2) AS i, to_char(DATE '2024-01-01','YYYY-MM-DD') AS s, to_date('2024-01-01','YYYY-MM-DD') AS v, TIMESTAMP '2024-01-01 00:00:00' AT TIME ZONE 'UTC' AS z, jsonb_build_object('id',id)->>'id' AS j, '{\"a\":1}'::jsonb @> '{\"a\":1}'::jsonb AS contains FROM orders WHERE id<=greatest(0,least($1,50))";
+    for code in [
+        json_time,
+        "SELECT jsonb_agg(id ORDER BY id) AS b, json_agg(id ORDER BY id) AS j FROM orders WHERE id<=greatest(0,least($1,50))",
+        "SELECT v FROM jsonb_path_query('[1,2,3]'::jsonb,'$[*]') AS t(v) WHERE $1 IS NOT NULL",
+    ] {
+        let nested = format!(
+            "WITH a AS (WITH b AS ({code}) SELECT * FROM b), c AS (SELECT * FROM a) SELECT * FROM c"
+        );
+        let r = f.evaluate(&f.manifest(code, &[("cte", &nested)]));
+        assert_eq!(
+            r["candidates"][0]["measurements"]["post_timing_checks_passed"], true,
+            "{r}"
+        );
+    }
+    let original = "INSERT INTO empty_data(id) VALUES($1) RETURNING 1 AS n";
+    let good = "INSERT INTO empty_data(id) SELECT $1 RETURNING 1 AS n";
+    let bad = "INSERT INTO empty_data(id) VALUES($1+1) RETURNING 1 AS n";
+    let mut m = f.manifest(original, &[("select", good), ("different_state", bad)]);
+    m["postgres"]["writing"] = json!(true);
+    let r = f.evaluate(&m);
+    assert_eq!(
+        r["candidates"][0]["measurements"]["post_timing_checks_passed"], true,
+        "{r}"
+    );
+    assert_eq!(r["candidates"][1]["status"], "failed", "{r}");
+    assert!(
+        r["candidates"][1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("state"),
+        "{r}"
+    );
+    let cte = "WITH changed AS (INSERT INTO empty_data(id) VALUES($1) RETURNING id), selected AS (SELECT id FROM changed) SELECT * FROM selected";
+    m = f.manifest(
+        cte,
+        &[(
+            "direct",
+            "INSERT INTO empty_data(id) VALUES($1) RETURNING id",
+        )],
+    );
+    m["postgres"]["writing"] = json!(true);
+    let r = f.evaluate(&m);
+    assert_eq!(
+        r["candidates"][0]["measurements"]["post_timing_checks_passed"], true,
+        "{r}"
+    );
+    let sum = (1..=64)
+        .map(|i| format!("${i}::bigint"))
+        .collect::<Vec<_>>()
+        .join("+");
+    let code = format!("SELECT {sum} AS n");
+    m = f.manifest(&code, &[("same", &code)]);
+    m["postgres"]["max_parameters"] = json!(64);
+    m["postgres"]["parameters"] = json!(vec![json!({"type":"int"}); 64]);
+    m["inputs"]["cases"] = json!([{"args":vec![1;64]}]);
+    for scale in m["postgres"]["scales"].as_array_mut().unwrap() {
+        scale["args"] = json!(vec![1; 64]);
+        scale["jitter"] = json!(vec![2; 64]);
+    }
+    let r = f.evaluate(&m);
+    assert_eq!(
+        r["candidates"][0]["measurements"]["post_timing_checks_passed"], true,
+        "{r}"
+    );
+    let mut config: postgres::Config = f.url.parse().unwrap();
+    config.dbname(&f.name);
+    let n: i64 = config
+        .connect(NoTls)
+        .unwrap()
+        .query_one("SELECT count(*) FROM empty_data", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 0, "template changed");
+}

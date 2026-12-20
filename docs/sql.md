@@ -133,7 +133,7 @@ course cannot receive fresh parameters. Small domains may repeat generated
 values; generation is not a proof of uniqueness or exhaustive coverage.
 
 The shared scalar/array description grammar is extended for SQL, under
-`postgres.parameters` (strict objects; depth at most five, at most 16 parameters):
+`postgres.parameters` (strict objects; depth at most five; `max_parameters` defaults to 16, hard maximum 64):
 
 ```text
 {"type":"int"} | {"type":"bigint"} | {"type":"numeric"}
@@ -165,9 +165,12 @@ assumption that an error is a valid expected result.
 
 Every invocation (including original, warmup, oracle and EXPLAIN) runs inside a
 transaction, always explicitly ROLLED BACK. A dropped connection is a backstop.
-Default is `SET TRANSACTION READ ONLY`. `postgres.writing: true` admits UPDATE
-and DELETE, still rolled back; INSERT/MERGE/default expressions are deferred
-because sequences/defaults can have nontransactional effects. Writing equality
+Default is `SET TRANSACTION READ ONLY`. `postgres.writing: true` explicitly
+marks every variant in the comparison as writing and admits INSERT/UPDATE/DELETE,
+still rolled back. INSERT accepts VALUES or SELECT, optionally RETURNING; MERGE,
+ON CONFLICT and DEFAULT expressions remain refused. Referenced writing-mode
+tables must have no column defaults or identity columns: omitted values must not
+invoke nontransactional sequences or hidden expressions. Writing equality
 also snapshots and compares the final contents of every referenced table after
 each invocation, outside its timer; matching RETURNING rows alone is not enough.
 
@@ -187,8 +190,11 @@ array_agg/cardinality/unnest/greatest/least. No arbitrary routines or operators.
 Only unquoted lowercase public ordinary tables are supported. Refuse DDL,
 SELECT INTO, COPY (including PROGRAM), ALTER SYSTEM, session/transaction control,
 multiple statements, file/server/network functions, dblink, catalog/other-schema/
-other-database relations, table functions, locking SELECT, WITH/CTEs and unknown
-AST expression forms. Rejection is **exit 4 before any database is cloned**.
+other-database relations, arbitrary table functions, locking SELECT, recursive
+CTEs and unknown AST expression forms. Ordinary WITH supports multiple/nested
+CTEs with PostgreSQL visibility (only preceding siblings inside a definition).
+CTE aliases are not mistaken for physical tables; qualified public names still
+refer to physical tables. Data-modifying CTEs require `writing: true`. Rejection is **exit 4 before any database is cloned**.
 
 The template is trusted data, not an executable application schema. User or
 extension routines, custom types/operators, views, foreign/partitioned tables,
@@ -202,7 +208,8 @@ objects in pg_catalog or modify the template concurrently. This is not a SQL
 sandbox against a malicious PostgreSQL administrator, nor CPU/RSS/storage
 containment; use a disposable server for adversarial workloads.
 
-Every referenced physical table must be nonempty; otherwise exit 4 explains
+Every referenced physical table must be nonempty, except explicit mutation
+targets (so an INSERT can populate an empty table); otherwise exit 4 explains
 which table is empty. A parameter producing zero matching result rows is fine.
 At most 16 distinct tables may be referenced across all variants.
 Each query/state result is capped at 200,000 rows and 32 MiB (not a server memory
@@ -319,3 +326,34 @@ also recognizes `codeopt_run_`. Both scratch namespaces require the exact
 ownership by the connected role and no open connections. DROP never uses FORCE
 and never terminates sessions. Other names, fresh clones and other owners are
 untouched. Rename any environment overrides to `SNAIL_*`; old names are not read.
+
+## Deterministic date/time and JSON expressions
+
+The allowlist additionally admits `date_trunc`, `date_part`, `EXTRACT`, two-date
+`age`, `make_interval`, `AT TIME ZONE`, and `to_char`/`to_date`/`to_timestamp`
+with exactly two arguments and an explicit nonempty **literal** format string.
+Temporal/interval, JSON/JSONB and JSONPath built-in casts are supported. Literal
+temporal values must use numeric ISO-style dates/times, not clock-relative words.
+Setup pins UTC, `DateStyle=ISO,YMD`, and `lc_time=C`; equality remains wire-exact.
+
+`now()`, `current_timestamp`, one-argument `age`, random/sequence/side-effect
+functions and timezone-dependent JSONPath `_tz` routines are not admitted.
+To pin a clock, pass one fixed RFC3339 value as a `timestamptz` parameter with
+jitter 0, and use `$N` instead of `now()` in **all** variants. If parameterized,
+keep another workload parameter's jitter positive. This is a caller-pinned value,
+not permission to execute `now()` or to access the server clock.
+
+JSON support includes constructors (`json[b]_build_object/array`), aggregates
+(`json[b]_agg`, `json[b]_object_agg`), conversion (`to_json[b]`, `array_to_json`,
+`row_to_json`), length/type/extract/strip functions, `jsonb_set`/`jsonb_insert`,
+`jsonb_path_exists/match/query/query_array/query_first`, and operators `->`, `->>`,
+`#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `@?`, `@@`, `#-`. JSON array elements,
+each/object keys, and `jsonb_path_query` can also be used as table functions.
+No arbitrary or schema-qualified routines are enabled. JSON aggregate order is
+not normalized: specify ORDER BY inside an aggregate when output order matters.
+
+`postgres.max_parameters` sets a per-manifest positional-parameter ceiling:
+default **16**, minimum 1, hard maximum **64**. The parameter list may be empty;
+otherwise its length must not exceed that configured ceiling. All explicit args,
+scale args and jitter arrays must still match the actual parameter count.
+Increasing the ceiling does not change row/byte/time or candidate-count bounds.
