@@ -306,7 +306,10 @@ function markFresh(t) {
 scaling.memo_sensitive=!scaled && !types.some(markFresh);
 scaling.correctness_nested_array_lengths=[9,17,64];
 const coveragePlans=[];
-function cover(t) {
+const uniqueRecords=new Map();
+scaling.unique_arrays=[];
+let recordUniqueProbes=false;
+function cover(t,path=[]) {
   if(t.type==='enum') for(const value of t.values) push(coveragePlans,{enum:t,value});
   if(t.type==='string') {
     for(const sample of t.samples || []) push(coveragePlans,{string:t,sample});
@@ -314,14 +317,18 @@ function cover(t) {
   }
   if(t.type==='nullable' || t.type==='optional') {
     for(const branch of t.type==='nullable'?['null']:['missing','undefined']) push(coveragePlans,{wrapper:t,branch});
-    cover(t.of);
+    cover(t.of,path);
   } else if(t.type==='array') {
-    if(t.unique_by?.length) push(coveragePlans,{array:t,length:4093});
+    if(t.unique_by?.length) {
+      push(coveragePlans,{array:t,length:4093});
+      const record={path,requested_actual:[],observations:'initial correctness and size probes',note:'requested sizes are upper bounds; finite key domains may shorten arrays'};
+      uniqueRecords.set(t,record);push(scaling.unique_arrays,record);
+    }
     if(t!==scaled?.t) for(const length of [9,17,64]) push(coveragePlans,{array:t,length});
-    cover(t.items);
-  } else if(t.type==='object') for(const k of sort(keys(t.fields))) cover(t.fields[k]);
+    cover(t.items,[...path,'*']);
+  } else if(t.type==='object') for(const k of sort(keys(t.fields))) cover(t.fields[k],[...path,k]);
 }
-for(const t of types) cover(t);
+for(let i=0;i<types.length;i++) cover(types[i],[i]);
 const scaleAncestors=new SetCtor();
 function markScale(t) {
   let found=t===scaled?.t;
@@ -417,6 +424,10 @@ function generate(t,index,size,edge,benchmark=false,coverage=null) {
           if(!setHas(seen,key)) {setAdd(seen,key);push(out,value);added=true;break;}
         }
         if(!added) break; // Finite/exhausted key domains never introduce duplicates.
+      }
+      if(recordUniqueProbes) {
+        const record=uniqueRecords.get(t);
+        if(record.requested_actual.length<64 && !record.requested_actual.some(r=>r.requested===length && r.actual===out.length)) push(record.requested_actual,{requested:length,actual:out.length});
       }
       return out;
     }
@@ -535,6 +546,7 @@ let currentCase=null;
 async function diagnosticInvoke(args) { if(diagnosticName && currentCase!==diagnosticName) return null; return invoke(args); }
 function progress(name,size_index=null) {currentCase=name;reply({nonce:activeRequest.nonce,op:'progress',case:name,size_index});}
 async function check() {
+  recordUniqueProbes=true;
   if(!fn) fn=runScript(script,context,{timeout:500});
   if(typeof fn !== 'function') throw new E('entry must be a function');
   const checks=[];
@@ -552,6 +564,7 @@ async function check() {
   }
   environment.TZ='UTC';
   for(let i=0;i<plan.sizes.length;i++) {progress(`size:${plan.sizes[i]}`,i);push(checks,checked(`size:${plan.sizes[i]}`,await diagnosticInvoke(batchArgs(i,0,0))));}
+  recordUniqueProbes=false;
   return {checks,input_types:types,scaling};
 }
 // Different deterministic content per batch AND per call, identical across

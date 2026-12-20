@@ -306,3 +306,11 @@ samples, bounded simple patterns, and string/numeric enum types. See
 bounds, timed sample scheduling and exhausted uniqueness-domain behavior. Virtual
 `imports` are JSON-only enum objects created and frozen in the candidate realm;
 no file capabilities are added. Constraints can cap effective generated sizes.
+
+Finite-domain coverage does not rely on positional strides: dedicated untimed
+checks sweep every enum value, sample and pattern branch. Timed ordinals advance
+independently per leaf type and array element/retry. Samples supplement the
+unconstrained string edges, never replace them. `scaling.unique_arrays` records
+requested/actual length pairs observed in initial correctness and size probes
+(up to 64 distinct pairs per array), with a note that finite key domains can
+shorten arrays. This is not a claim of full requested cardinality in every call.

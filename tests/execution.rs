@@ -1119,3 +1119,21 @@ fn finite_domains_62_are_swept_and_reached_in_timing() {
 fn finite_domains_37_are_swept_and_reached_in_timing() {
     finite_domain_contract(37);
 }
+
+#[test]
+fn sample_ordinals_rotate_per_unique_array_element_and_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = manifest(
+        "function f(rows){return rows.length;}",
+        &[],
+        json!([{"type":"array","of":{"type":"object","fields":{"id":{"type":"string","samples":(0..10).map(|i|format!("sample-{i}")).collect::<Vec<_>>()}}},"unique_by":["id"]}]),
+    );
+    let (_, report) = run(dir.path(), &input);
+    let probes = report["execution"]["scaling"]["unique_arrays"][0]["requested_actual"]
+        .as_array()
+        .unwrap();
+    for size in [16, 64, 256] {
+        let probe = probes.iter().find(|p| p["requested"] == size).unwrap();
+        assert!(probe["actual"].as_u64().unwrap() > 1, "{probe}");
+    }
+}

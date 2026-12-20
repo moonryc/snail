@@ -220,6 +220,59 @@ mod tests {
         );
     }
     #[test]
+    fn interval_nfa_agrees_with_exhaustive_small_reference() {
+        fn reference(p: &Pattern, text: &[char]) -> bool {
+            p.iter().any(|branch| {
+                let mut positions = vec![0usize];
+                for atom in branch {
+                    let mut next = Vec::new();
+                    for start in positions {
+                        if atom.min == 0 {
+                            next.push(start);
+                        }
+                        for n in 1..=atom.max.min(text.len() - start) {
+                            if !atom.chars.contains(&text[start + n - 1]) {
+                                break;
+                            }
+                            if n >= atom.min {
+                                next.push(start + n);
+                            }
+                        }
+                    }
+                    next.sort_unstable();
+                    next.dedup();
+                    positions = next;
+                }
+                positions.contains(&text.len())
+            })
+        }
+        for source in [
+            "",
+            "a*",
+            "a*a*",
+            "a?b*",
+            "[ab]{1,3}a?",
+            "a*b+a*|b?",
+            "a{0,0}b*",
+            "ab|ba|",
+        ] {
+            let p = compile(source).unwrap();
+            for len in 0..=7 {
+                for bits in 0..(1 << len) {
+                    let sample: String = (0..len)
+                        .map(|i| if bits & (1 << i) == 0 { 'a' } else { 'b' })
+                        .collect();
+                    let text: Vec<_> = sample.chars().collect();
+                    assert_eq!(
+                        matches(&p, &sample),
+                        reference(&p, &text),
+                        "{source}: {sample}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
     fn grammar_is_bounded_and_samples_match_whole_strings() {
         let p = compile("[a-z0-9]{1,8}|雪+!?x*y?").unwrap();
         for s in ["a1", "雪", "雪雪!xxxy"] {

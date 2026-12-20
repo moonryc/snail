@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Preserve default string edges with samples, fully sweep finite enum/pattern
+  domains, rotate finite ordinals per element/retry, report observed unique
+  cardinalities, validate patterns with linear interval-NFA reachability, and
+  refuse reserved object names in virtual enums.
+
 - Add object-array `unique_by` (including the `of` item alias), bounded string
   patterns and literal samples scheduled identically in fresh timed batches.
 - Generate string/numeric enums and supply frozen JSON-only named enum imports
