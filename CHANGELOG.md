@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add explicit `pg-template --adopt NAME` for existing idle databases owned by
+  the connected role on the supplied server, with atomic marking and precise
+  refusal reasons. Preserve database identity/data/settings; touch no others.
+
 - Support nonrecursive multiple/nested SQL CTEs and explicitly writing INSERT
   VALUES/SELECT/RETURNING with rollback and final-state equality.
 - Expand deterministic SQL date/time and JSON expressions while refusing implicit

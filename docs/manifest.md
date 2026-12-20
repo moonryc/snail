@@ -433,3 +433,7 @@ refuses them. This supplies enum **objects**, not non-erasable TS enum declarati
 SQL supports `postgres.max_parameters` (default 16, hard max 64), nonrecursive
 CTEs, explicit writing INSERT and deterministic date/time/JSON expressions;
 see [the SQL contract](sql.md#deterministic-date-time-and-json-expressions).
+
+`postgres.template` may reference a safe existing name after explicit
+[`pg-template --adopt NAME`](sql.md#explicit-adoption-of-existing-templates).
+Unmarked, system and scratch databases are never accepted as templates.

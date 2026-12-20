@@ -77,12 +77,24 @@ enum Commands {
     #[command(name = "__doctor-pg", hide = true)]
     DoctorPg,
 
-    /// Explicitly import a trusted plain-SQL dump into a new tool-only template
+    /// Explicitly import a trusted dump or adopt an idle, role-owned template
     PgTemplate {
-        #[arg(long)]
-        template: String,
-        #[arg(long)]
-        from: PathBuf,
+        #[arg(
+            long,
+            requires = "from",
+            required_unless_present = "adopt",
+            conflicts_with = "adopt"
+        )]
+        template: Option<String>,
+        #[arg(
+            long,
+            requires = "template",
+            required_unless_present = "adopt",
+            conflicts_with = "adopt"
+        )]
+        from: Option<PathBuf>,
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["template", "from"])]
+        adopt: Option<String>,
     },
 }
 
@@ -150,12 +162,26 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
         allow_remote_plaintext: cli.pg_allow_remote_plaintext,
         progress: cli.pg_progress,
     };
-    if let Some(Commands::PgTemplate { template, from }) = &cli.command {
+    if let Some(Commands::PgTemplate {
+        template,
+        from,
+        adopt,
+    }) = &cli.command
+    {
         let url = cli
             .pg_url
             .as_deref()
             .ok_or_else(|| Error::new(ExitCode::Usage, "pg-template requires --pg-url"))?;
         Workspace::create(workdir)?;
+        if let Some(name) = adopt {
+            return snail::sql::adopt_template_with_options(url, name, pg_options);
+        }
+        let (Some(template), Some(from)) = (template, from) else {
+            return Err(Error::new(
+                ExitCode::Usage,
+                "pg-template requires --adopt NAME or --template NAME --from FILE",
+            ));
+        };
         let dump = std::fs::read_to_string(from)
             .map_err(|e| Error::internal("cannot read trusted SQL dump", e))?;
         return snail::sql::refresh_template_with_options(url, template, &dump, pg_options);

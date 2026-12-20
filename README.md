@@ -146,3 +146,7 @@ inside the same budget and with unchanged gain floors. Reports distinguish
 Generated input contracts include unique object-key tuples, string samples/simple
 patterns and enum values with virtual named enum imports; see
 [the contract reference](docs/manifest.md#generated-input-contracts).
+
+Existing idle, role-owned PostgreSQL fixture databases can be explicitly adopted
+with [`pg-template --adopt NAME`](docs/sql.md#explicit-adoption-of-existing-templates),
+without import or changes to any other database.
