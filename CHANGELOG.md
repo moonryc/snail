@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Require resolved deciding-size timing intervals and gain floors between
+  conservative confidence bounds; unresolved timing cannot select a winner.
+
 - Reject indirect clock-reading temporal casts through nested/computed text,
   columns, text parameters and subqueries; retain fixed/typed temporal values
   and explicit-format date parsers.

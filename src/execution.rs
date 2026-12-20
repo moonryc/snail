@@ -1502,11 +1502,11 @@ pub fn evaluate_cached<'a>(
                     "insufficient samples"
                 } else if matches!(mode, Mode::Quick) {
                     "quick: 3 samples; exploratory 75% median range"
-                } else if target.timings_per_size.iter().all(|t| {
-                    (t.confidence_us.upper - t.median_us).max(t.median_us - t.confidence_us.lower)
-                        / t.median_us
-                        <= 0.05
-                }) {
+                } else if target
+                    .timings_per_size
+                    .last()
+                    .is_some_and(selection::interval_resolved)
+                {
                     "stable: median interval half-width <=5%"
                 } else {
                     "cap reached: interval unresolved"

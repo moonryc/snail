@@ -170,3 +170,11 @@ comparison, CASE and COALESCE contexts, including padded/mixed-case, E escapes,
 dollar quotes and decoded U& strings. Explicitly text-typed literals and
 explicit-format date parsers remain allowed. New refusal contract failed
 before this fix; all 25 SQL unit functions pass afterward (0.02 s).
+
+Deciding-size confidence is a qualification gate in both modes. Synthetic
+sample-set tests cover unresolved intervals, narrow intervals whose bounds do
+not clear the gain floors, and inclusive conservative boundaries; no clock is
+read by these tests. Actual generator counts separately prove integer/finite
+number/unscaled-string distinctness within and across 30 calibration/timing
+batches plus three confirmation batches (15,888 distinct values per type,
+0 repeats, 0.20 s). The existing content-memo timing regression remains.

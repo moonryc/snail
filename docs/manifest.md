@@ -238,6 +238,10 @@ Require both floors at the **largest size**, inclusively:
 ```text
 original_median - candidate_median >= original_median * min_relative_gain
 original_median - candidate_median >= min_absolute_gain_us
+
+# Also required at the deciding (largest) size:
+original_lower_bound - candidate_upper_bound >= original_lower_bound * min_relative_gain
+original_lower_bound - candidate_upper_bound >= min_absolute_gain_us
 ```
 
 A **smaller** size disqualifies only when **both** allowances are exceeded:
@@ -443,3 +447,11 @@ all variants still receive identical batches. Literal sample validation uses
 linear interval-NFA reachability (no ambiguous backtracking) and validates
 identical literals once per type. Virtual enum export/member names `__proto__`,
 `constructor` and `prototype` are refused.
+
+Both deciding-size intervals must also be resolved: neither endpoint may be
+more than five percent from its median. A median-only gain is insufficient.
+Unresolved or inconclusive bound-to-bound gains keep the original and report
+`timing not resolved (cap reached)`. This qualification applies in both modes;
+quick results remain exploratory. Smaller-size regression allowances are
+unchanged. Failure logs from CI are retained as artifacts; missing log files
+now make the upload step fail explicitly.

@@ -66,6 +66,16 @@ fn at_least(actual: f64, required: f64) -> bool {
         || required - actual <= actual.abs().max(required.abs()) * COMPARISON_RELATIVE_TOLERANCE
 }
 
+/// A deciding-size interval is resolved at the existing five-percent
+/// maximum endpoint distance from its median. Sampling may aim tighter.
+pub fn interval_resolved(t: &Timing) -> bool {
+    valid_timings(std::slice::from_ref(t))
+        && at_least(
+            t.median_us * 0.05,
+            (t.confidence_us.upper - t.median_us).max(t.median_us - t.confidence_us.lower),
+        )
+}
+
 /// One qualification path for selection and diagnostic explanations. An absolute
 /// allowance prevents tiny, relatively large regressions from rejecting wins.
 fn qualification_failure(
@@ -146,6 +156,17 @@ fn qualification_failure(
             gain, thresholds.min_absolute_gain_us
         ));
     }
+    let conservative_gain = base.confidence_us.lower - measured.confidence_us.upper;
+    if !interval_resolved(base)
+        || !interval_resolved(measured)
+        || !at_least(
+            conservative_gain,
+            base.confidence_us.lower * thresholds.min_relative_gain,
+        )
+        || !at_least(conservative_gain, thresholds.min_absolute_gain_us)
+    {
+        return Some("timing not resolved (cap reached)".to_owned());
+    }
     None
 }
 
@@ -172,10 +193,10 @@ pub fn not_selected_reason(
     })
 }
 
-/// Require both median gains at the largest size, inclusively. A smaller-size
-/// regression disqualifies only when BOTH >5% and >min_absolute_gain_us.
-/// Confidence intervals are descriptive, not a significance gate. Among
-/// qualifiers, lowest largest-size median wins; manifest order breaks ties.
+/// Require resolved deciding intervals and both inclusive gain floors from
+/// the candidate upper bound to baseline lower bound, as well as median floors.
+/// A smaller-size regression disqualifies only when BOTH >5% and >the absolute
+/// floor. Among qualifiers, lowest largest-size median wins; manifest order ties.
 pub fn select(original: &[Timing], candidates: &[Evaluation], thresholds: Thresholds) -> Decision {
     if !thresholds.is_valid() || !valid_timings(original) {
         return Decision::original("invalid_baseline_or_thresholds");
@@ -213,8 +234,10 @@ mod tests {
                 size: 10_u64.pow(i as u32 + 1),
                 median_us: median,
                 confidence_us: ConfidenceRange {
-                    lower: median * 0.9,
-                    upper: median * 1.1,
+                    // Point intervals isolate threshold boundary contracts;
+                    // uncertainty has dedicated synthetic-sample tests.
+                    lower: median,
+                    upper: median,
                 },
             })
             .collect()
@@ -255,25 +278,66 @@ mod tests {
 
     #[test]
     fn unresolved_synthetic_samples_cannot_win_on_medians() {
-        let base=crate::execution::summarize(16,&[732.0,780.0,810.0,856.0,880.0,943.0]).unwrap();
-        let measured=crate::execution::summarize(16,&[695.0,710.0,725.0,731.0,790.0,854.0]).unwrap();
-        assert!(base.median_us-measured.median_us>=base.median_us*0.1);
-        let candidate=Evaluation{id:"memo".into(),passed:true,timings:vec![measured]};
-        let decision=select(std::slice::from_ref(&base),std::slice::from_ref(&candidate),Thresholds::default());
-        assert_eq!(decision.winner,"original");
-        assert_eq!(not_selected_reason(&[base],&candidate,Thresholds::default(),&decision).as_deref(),Some("timing not resolved (cap reached)"));
+        let base =
+            crate::execution::summarize(16, &[732.0, 780.0, 810.0, 856.0, 880.0, 943.0]).unwrap();
+        let measured =
+            crate::execution::summarize(16, &[695.0, 710.0, 725.0, 731.0, 790.0, 854.0]).unwrap();
+        assert!(base.median_us - measured.median_us >= base.median_us * 0.1);
+        let candidate = Evaluation {
+            id: "memo".into(),
+            passed: true,
+            timings: vec![measured],
+        };
+        let decision = select(
+            std::slice::from_ref(&base),
+            std::slice::from_ref(&candidate),
+            Thresholds::default(),
+        );
+        assert_eq!(decision.winner, "original");
+        assert_eq!(
+            not_selected_reason(&[base], &candidate, Thresholds::default(), &decision).as_deref(),
+            Some("timing not resolved (cap reached)")
+        );
     }
     #[test]
     fn resolved_intervals_must_clear_conservative_gain_floors() {
-        let base=crate::execution::summarize(16,&[990.0,995.0,1000.0,1005.0,1010.0]).unwrap();
-        for (samples,expected) in [([880.0,890.0,895.0,900.0,909.0],"original"),([880.0,882.0,885.0,887.0,891.0],"rewrite")] {
-            let measured=crate::execution::summarize(16,&samples).unwrap();
-            let candidate=Evaluation{id:"rewrite".into(),passed:true,timings:vec![measured]};
-            assert_eq!(select(std::slice::from_ref(&base),&[candidate],Thresholds::default()).winner,expected);
+        let base =
+            crate::execution::summarize(16, &[990.0, 995.0, 1000.0, 1005.0, 1010.0]).unwrap();
+        for (samples, expected) in [
+            ([880.0, 890.0, 895.0, 900.0, 909.0], "original"),
+            ([880.0, 882.0, 885.0, 887.0, 891.0], "rewrite"),
+        ] {
+            let measured = crate::execution::summarize(16, &samples).unwrap();
+            let candidate = Evaluation {
+                id: "rewrite".into(),
+                passed: true,
+                timings: vec![measured],
+            };
+            assert_eq!(
+                select(
+                    std::slice::from_ref(&base),
+                    &[candidate],
+                    Thresholds::default()
+                )
+                .winner,
+                expected
+            );
         }
-        let base=crate::execution::summarize(16,&[3.29,3.295,3.3,3.305,3.31]).unwrap();
-        let measured=crate::execution::summarize(16,&[2.28,2.285,2.29,2.295,2.3]).unwrap();
-        assert_eq!(select(&[base],&[Evaluation{id:"rewrite".into(),passed:true,timings:vec![measured]}],Thresholds::default()).winner,"original");
+        let base = crate::execution::summarize(16, &[3.29, 3.295, 3.3, 3.305, 3.31]).unwrap();
+        let measured = crate::execution::summarize(16, &[2.28, 2.285, 2.29, 2.295, 2.3]).unwrap();
+        assert_eq!(
+            select(
+                &[base],
+                &[Evaluation {
+                    id: "rewrite".into(),
+                    passed: true,
+                    timings: vec![measured]
+                }],
+                Thresholds::default()
+            )
+            .winner,
+            "original"
+        );
     }
     #[test]
     fn exact_threshold_is_inclusive() {
