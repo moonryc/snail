@@ -714,7 +714,10 @@ mod tests {
                     exports.insert("Status".into(), Value::Object(members));
                 }
                 v["imports"] = json!({"./status":exports});
-                assert_eq!(parse_value(v).unwrap_err().code, ExitCode::InvalidManifest);
+                assert_eq!(
+                    parse_value(v).err().unwrap().code,
+                    ExitCode::InvalidManifest
+                );
             }
         }
     }
