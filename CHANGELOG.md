@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Reject indirect clock-reading temporal casts through nested/computed text,
+  columns, text parameters and subqueries; retain fixed/typed temporal values
+  and explicit-format date parsers.
+
 - Support nonrecursive multiple/nested SQL CTEs and explicitly writing INSERT
   VALUES/SELECT/RETURNING with rollback and final-state equality.
 - Expand deterministic SQL date/time and JSON expressions while refusing implicit

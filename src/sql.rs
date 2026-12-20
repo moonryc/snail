@@ -850,6 +850,7 @@ struct Policy {
     scopes: Vec<BTreeSet<String>>,
     cte_scopes: BTreeMap<usize, BTreeSet<String>>,
     function_relations: BTreeSet<usize>,
+    temporal_parameters: BTreeSet<usize>,
 }
 impl Policy {
     fn new(writing: bool) -> Self {
@@ -860,6 +861,38 @@ impl Policy {
             scopes: vec![],
             cte_scopes: BTreeMap::new(),
             function_relations: BTreeSet::new(),
+            temporal_parameters: BTreeSet::new(),
+        }
+    }
+    fn known_temporal(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Nested(e) => self.known_temporal(e),
+            Expr::Cast { data_type, .. } => temporal_type(&data_type.to_string()),
+            Expr::TypedString(s) => temporal_type(&s.data_type.to_string()),
+            Expr::Value(v) => match &v.value {
+                ast::Value::Placeholder(p) => p
+                    .strip_prefix('$')
+                    .and_then(|p| p.parse::<usize>().ok())
+                    .is_some_and(|n| self.temporal_parameters.contains(&n)),
+                ast::Value::Null => true,
+                _ => false,
+            },
+            Expr::Function(f) => ["to_date", "to_timestamp", "date_trunc"]
+                .contains(&f.name.to_string().to_ascii_lowercase().as_str()),
+            Expr::AtTimeZone { timestamp, .. } => self.known_temporal(timestamp),
+            _ => false,
+        }
+    }
+    fn temporal_cast_source(&self, e: &Expr, target: &str) -> bool {
+        match e {
+            Expr::Nested(e) => self.temporal_cast_source(e, target),
+            Expr::Value(v) if matches!(v.value, ast::Value::SingleQuotedString(_)) => {
+                let ast::Value::SingleQuotedString(s) = &v.value else {
+                    unreachable!()
+                };
+                fixed_temporal_for_type(s, target)
+            }
+            _ => self.known_temporal(e),
         }
     }
     fn relation(&mut self, n: &ObjectName, physical: bool) -> ControlFlow<String> {
@@ -925,10 +958,53 @@ fn temporal_type(t: &str) -> bool {
         || t.starts_with("TIME WITH")
 }
 fn fixed_temporal_literal(s: &str) -> bool {
-    s.bytes().any(|b| b.is_ascii_digit())
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || b"-+:/ .TZtz".contains(&b))
+    if s.eq_ignore_ascii_case("infinity") || s.eq_ignore_ascii_case("-infinity") {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && [0, 1, 2, 3, 5, 6, 8, 9]
+            .iter()
+            .all(|i| bytes[*i].is_ascii_digit())
+        && (bytes.len() == 10 || [b'T', b't', b' '].contains(&bytes[10]))
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_digit() || b"-+:/ .TZtz".contains(b))
 }
+fn fixed_temporal_for_type(s: &str, t: &str) -> bool {
+    let t = t.to_ascii_uppercase();
+    if t.starts_with("TIME") && !t.starts_with("TIMESTAMP") {
+        let b = s.as_bytes();
+        return b.len() >= 5
+            && b[0].is_ascii_digit()
+            && b[1].is_ascii_digit()
+            && b[2] == b':'
+            && b[3].is_ascii_digit()
+            && b[4].is_ascii_digit()
+            && b.iter()
+                .all(|b| b.is_ascii_digit() || b"-+:. TZtz".contains(b));
+    }
+    fixed_temporal_literal(s)
+}
+fn no_relative_temporal_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(e) => no_relative_temporal_literal(e),
+        Expr::Value(v) => {
+            !matches!(&v.value,ast::Value::SingleQuotedString(s) if !fixed_temporal_literal(s))
+        }
+        _ => true,
+    }
+}
+fn temporal_parameter(p: &ParameterType) -> bool {
+    match p {
+        ParameterType::Timestamptz {} | ParameterType::Date {} => true,
+        ParameterType::Nullable { items } => temporal_parameter(items),
+        _ => false,
+    }
+}
+
 impl Visitor for Policy {
     type Break = String;
     fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<String> {
@@ -1099,6 +1175,17 @@ impl Visitor for Policy {
                         ControlFlow::Break("date/time formatting requires an explicit nonempty literal format and two arguments".into())
                     };
                 }
+                if ["date_trunc", "date_part", "age"].contains(&n.as_str())
+                    && !function_args(f).is_some_and(|a| {
+                        a.iter()
+                            .skip(usize::from(n != "age"))
+                            .all(|e| no_relative_temporal_literal(e))
+                    })
+                {
+                    return ControlFlow::Break(
+                        "relative or incomplete temporal literals are refused".into(),
+                    );
+                }
                 if n == "age" && !function_args(f).is_some_and(|a| a.len() == 2) {
                     return ControlFlow::Break("age requires two explicit dates; clock-dependent one-argument age is refused".into());
                 }
@@ -1161,12 +1248,12 @@ impl Visitor for Policy {
             } => {
                 safe_cast(&data_type.to_string())
                     && (!temporal_type(&data_type.to_string())
-                        || !matches!(&**expr, Expr::Value(v) if matches!(&v.value,ast::Value::SingleQuotedString(s) if !fixed_temporal_literal(s))))
+                        || self.temporal_cast_source(expr, &data_type.to_string()))
             }
             Expr::TypedString(s) => {
                 safe_cast(&s.data_type.to_string())
                     && (!temporal_type(&s.data_type.to_string())
-                        || matches!(&s.value.value,ast::Value::SingleQuotedString(v) if fixed_temporal_literal(v)))
+                        || matches!(&s.value.value,ast::Value::SingleQuotedString(v) if fixed_temporal_for_type(v,&s.data_type.to_string())))
             }
             Expr::BinaryOp { op, .. } => [
                 "+", "-", "*", "/", "%", "=", "<>", "!=", "<", ">", "<=", ">=", "AND", "OR", "||",
@@ -1181,9 +1268,9 @@ impl Visitor for Policy {
             Expr::AnyOp { compare_op, .. } | Expr::AllOp { compare_op, .. } => {
                 ["=", "<>", "!=", "<", ">", "<=", ">="].contains(&compare_op.to_string().as_str())
             }
-            Expr::Extract { .. }
-            | Expr::AtTimeZone { .. }
-            | Expr::Interval(_)
+            Expr::Extract { expr, .. } => no_relative_temporal_literal(expr),
+            Expr::AtTimeZone { timestamp, .. } => no_relative_temporal_literal(timestamp),
+            Expr::Interval(_)
             | Expr::Identifier(_)
             | Expr::CompoundIdentifier(_)
             | Expr::Value(_)
@@ -1265,7 +1352,15 @@ struct Checked {
     write_tables: BTreeSet<String>,
     ordered: bool,
 }
+#[cfg(test)]
 fn check_sql(code: &str, writing: bool) -> SqlResult<Checked> {
+    check_sql_with_parameters(code, writing, &[])
+}
+fn check_sql_with_parameters(
+    code: &str,
+    writing: bool,
+    parameters: &[ParameterType],
+) -> SqlResult<Checked> {
     if code.len() > 256 * 1024 {
         return Err("SQL exceeds 256 KiB".into());
     }
@@ -1275,6 +1370,11 @@ fn check_sql(code: &str, writing: bool) -> SqlResult<Checked> {
         return Err("exactly one SQL statement is required".into());
     }
     let mut p = Policy::new(writing);
+    p.temporal_parameters = parameters
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| temporal_parameter(t).then_some(i + 1))
+        .collect();
     if let ControlFlow::Break(e) = statements.visit(&mut p) {
         return Err(e);
     }
@@ -2115,7 +2215,10 @@ pub fn evaluate_cached<'a>(
     let codes: Vec<_> = std::iter::once(parsed.manifest.original.code.as_str())
         .chain(parsed.manifest.candidates.iter().map(|c| c.code.as_str()))
         .collect();
-    let checked: SqlResult<Vec<_>> = codes.iter().map(|c| check_sql(c, pg.writing)).collect();
+    let checked: SqlResult<Vec<_>> = codes
+        .iter()
+        .map(|c| check_sql_with_parameters(c, pg.writing, &pg.parameters))
+        .collect();
     let checked = checked.map_err(|s| Error::new(ExitCode::Unsupported, s))?;
     install_interrupts()?;
     check_interrupted()?;
@@ -3145,6 +3248,13 @@ mod tests {
     }
     #[test]
     fn temporal_casts_require_fixed_literals_or_known_temporal_values() {
+        assert!(
+            check_sql_with_parameters("SELECT $1::date", false, &[ParameterType::Timestamptz {}])
+                .is_ok()
+        );
+        assert!(
+            check_sql_with_parameters("SELECT $1::date", false, &[ParameterType::Text {}]).is_err()
+        );
         for code in [
             "SELECT ('now')::timestamptz",
             "SELECT 'now'::text::timestamptz",
@@ -3157,7 +3267,9 @@ mod tests {
             "SELECT EXTRACT(YEAR FROM 'now')",
             "SELECT 'now' AT TIME ZONE 'UTC'",
             "SELECT '12:00'::timestamp",
-        ] {assert!(check_sql(code,false).is_err(),"{code}");}
+        ] {
+            assert!(check_sql(code, false).is_err(), "{code}");
+        }
         for code in [
             "SELECT ('2024-01-01')::date",
             "SELECT (DATE '2024-01-01')::timestamp",
@@ -3166,7 +3278,9 @@ mod tests {
             "SELECT to_timestamp('2024-01-01','YYYY-MM-DD')::date",
             "SELECT TIME '12:00:00', '12:00:00'::time",
             "SELECT 'infinity'::date, '-infinity'::timestamp",
-        ] {assert!(check_sql(code,false).is_ok(),"{code}");}
+        ] {
+            assert!(check_sql(code, false).is_ok(), "{code}");
+        }
     }
     #[test]
     fn configurable_parameter_cap_has_default_and_hard_bounds() {

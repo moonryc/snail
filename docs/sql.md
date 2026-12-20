@@ -357,3 +357,13 @@ default **16**, minimum 1, hard maximum **64**. The parameter list may be empty;
 otherwise its length must not exceed that configured ceiling. All explicit args,
 scale args and jitter arrays must still match the actual parameter count.
 Increasing the ceiling does not change row/byte/time or candidate-count bounds.
+
+Temporal casts unwrap parentheses and accept only complete fixed ISO-style
+literals (or infinity), or syntactically known temporal values: temporal typed
+literals/casts, supported temporal functions and manifest-typed date/timestamptz
+parameters. Text-to-temporal conversions of columns, computed text, text-bound
+parameters or subqueries are refused: they can hide clock-relative input.
+An actual temporal column can be used directly without casting; the parser does
+not guess its catalog type to authorize a cast. Explicit-format `to_date` and
+`to_timestamp` remain allowed. Relative/incomplete implicit temporal literals in
+age, date truncation/extraction and time-zone operations are refused as well.

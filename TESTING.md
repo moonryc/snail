@@ -156,3 +156,11 @@ samples failed the one-second contract before (18.16 s), then passed (0.26 s
 including the grammar test). An exhaustive small-input reference cross-checks
 interval-NFA matching. Reserved virtual export/member names fail schema
 validation. No containment probes were added.
+
+Temporal-cast provenance regression: parentheses, chained text casts,
+concatenation, text columns/subqueries and text parameters cannot produce a
+clock-relative date. Fixed/typed temporal sources, complete fixed ISO literals,
+infinity, typed temporal parameters and explicit-format date parsers stay
+allowed. The contract failed before the fix and passes afterward; the full
+SQL unit family contains 24 passing functions (0.02 s without the real-server
+fixture, which is exercised again by the full gate).
