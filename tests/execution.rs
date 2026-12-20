@@ -975,3 +975,69 @@ fn calibrated_batches_share_counts_and_verify_each_timed_call() {
     assert_eq!(baseline["post_timing_checks_passed"], true);
     assert_eq!(candidate["post_timing_checks_passed"], true);
 }
+
+#[test]
+fn unique_key_tuples_hold_in_edges_long_arrays_and_timed_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut input = manifest(
+        "function f(xs){const seen=new Set();for(const x of xs){const k=JSON.stringify([x.system,x.metric]);if(seen.has(k))return false;seen.add(k);}return true;}",
+        &["function f(xs){return true;}"],
+        json!([{"type":"array","of":{"type":"object","fields":{"system":{"type":"string"},"metric":{"type":"number","domain":"integer"}}},"unique_by":["system","metric"]}]),
+    );
+    input["inputs"]["generated_sizes"] = json!([9,64,4096]);
+    let output = invoke(dir.path(), &input, "precise");
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&fs::read(dir.path().join("work/report.json")).unwrap()).unwrap();
+    let m = &report["candidates"][0]["measurements"];
+    assert!(m["edge_cases_failed"].as_array().unwrap().is_empty(), "{m}");
+    assert_eq!(m["post_timing_checks_passed"], true, "{m}");
+    assert!(m["timed_calls_checked"].as_u64().unwrap() > 0);
+    assert_eq!(m["samples_per_size"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn samples_are_checked_at_edges_and_in_fresh_timed_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = manifest(
+        "function f(s){return s;}",
+        &["let calls=0;function f(s){calls++;return calls>160 && s==='status-ready'?'wrong':s;}"],
+        json!([{"type":"string","samples":["status-ready","","雪","x".repeat(2048)]}]),
+    );
+    let output = invoke(dir.path(), &input, "precise");
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&fs::read(dir.path().join("work/report.json")).unwrap()).unwrap();
+    failed(&report, 0);
+    assert!(report["candidates"][0]["reason"].as_str().unwrap().contains("timed"), "{report}");
+}
+
+#[test]
+fn simple_patterns_constrain_all_generated_strings() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = manifest(
+        "function f(s){return /^(?:ready-[a-z0-9]{1,8}|雪+!?x*y?)$/.test(s);}",
+        &["function f(s){return true;}"],
+        json!([{"type":"string","pattern":"ready-[a-z0-9]{1,8}|雪+!?x*y?","samples":["ready-a","雪!"]}]),
+    );
+    let output = invoke(dir.path(), &input, "precise");
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&fs::read(dir.path().join("work/report.json")).unwrap()).unwrap();
+    let m = &report["candidates"][0]["measurements"];
+    assert!(m["edge_cases_failed"].as_array().unwrap().is_empty(), "{m}");
+    assert_eq!(m["post_timing_checks_passed"], true);
+    assert!(m["timed_calls_checked"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn virtual_named_enum_imports_and_numeric_enum_inputs_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut input = manifest(
+        "import {Status} from './status'; function f(s,n){return [s===Status.A||s===Status.B,n===1||n===2];}",
+        &["function f(s,n){return [true,true];}"],
+        json!([{"type":"enum","values":["A","B"]},{"type":"enum","values":[1,2]}]),
+    );
+    input["imports"] = json!({"./status":{"Status":{"A":"A","B":"B"}}});
+    let (_, report) = run(dir.path(), &input);
+    assert!(report["candidates"][0]["measurements"]["edge_cases_failed"].as_array().unwrap().is_empty(), "{report}");
+    assert_eq!(report["candidates"][0]["measurements"]["post_timing_checks_passed"], true);
+    assert_eq!(report["memo_sensitive"], true);
+}
