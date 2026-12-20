@@ -29,7 +29,7 @@ fn scalar_timed_inputs_are_distinct_within_and_across_batches() {
     fs::write(dir.path().join("harness.cjs"), harness).unwrap();
     fs::write(dir.path().join("source.js"), "function f(x){return x;}").unwrap();
     let batches: Vec<_> = (0..30)
-        .chain(100_000..100_005)
+        .chain(100_005..100_010)
         .map(|batch| json!({"batch":batch,"count":if batch<2{8}else{512}}))
         .collect();
     let total = 16 + 33 * 512;
