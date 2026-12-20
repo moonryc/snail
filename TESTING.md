@@ -146,3 +146,15 @@ passes in 6.69 s on its disposable PostgreSQL fixture: nested CTE equivalence,
 JSON set functions/aggregates and temporal values, INSERT final-state differences
 with identical RETURNING rows, data-modifying CTEs, 64 real typed parameters, and
 unchanged template contents. SQL setup, scratch cloning and rollback dominate.
+
+## Explicit template adoption contracts
+
+`tests/pg_adopt.rs` checks CLI alternatives, own-role/idleness requirements,
+connection preservation, missing names on the supplied server, an existing name
+outside the new-import prefix, unchanged OID/data/settings, no stale sweep, and
+use of the adopted template. A second disposable server proves that a database
+existing only there is never discovered or marked through the first server URL.
+Set both `SNAIL_TEST_PG_URL` and `SNAIL_TEST_PG_OTHER_URL` to exercise that check;
+the PostgreSQL CI job provisions both services. CLI regression failed before
+`--adopt` existed (exit 2), then passed in 0.79 s with the ordinary unavailable
+server exit 6. Real-server timing is recorded after validation below.
