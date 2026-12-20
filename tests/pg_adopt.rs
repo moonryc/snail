@@ -142,6 +142,25 @@ fn adoption_preserves_identity_data_connections_and_unrelated_databases() {
         .unwrap();
     refused(adopt(&url, &foreign), "not owned by the connected role");
     assert_eq!(marker(&mut a, &foreign), None);
+    // Run as an effective dedicated non-superuser role, not merely a superuser
+    // whose ownership happens to match. The test login delegates SET ROLE.
+    let as_role = if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        format!(
+            "{url}{}options=-c%20role%3D{role}",
+            if url.contains('?') { "&" } else { "?" }
+        )
+    } else {
+        format!("{url} options='-c role={role}'")
+    };
+    refused(adopt(&as_role, &foreign), "requires CREATEDB");
+    a.batch_execute(&format!("ALTER ROLE {role} CREATEDB"))
+        .unwrap();
+    let out = adopt(&as_role, &foreign);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        marker(&mut a, &foreign).as_deref(),
+        Some("snail tool-only template v1")
+    );
     // Adoption must not invoke the stale-scratch sweep on unrelated databases.
     let stale = format!("snail_run_{}_1000000000", std::process::id());
     cleanup.database(&mut a, &stale);

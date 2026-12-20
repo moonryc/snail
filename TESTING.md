@@ -158,3 +158,9 @@ Set both `SNAIL_TEST_PG_URL` and `SNAIL_TEST_PG_OTHER_URL` to exercise that chec
 the PostgreSQL CI job provisions both services. CLI regression failed before
 `--adopt` existed (exit 2), then passed in 0.79 s with the ordinary unavailable
 server exit 6. Real-server timing is recorded after validation below.
+
+Real-server adoption matrix: 3 functions passed, 19.86 s with both disposable
+servers configured. The ownership contract additionally executes under an
+effective dedicated non-superuser role, refusing missing CREATEDB and succeeding
+after granting it. Slowest step is ordinary precise evaluation of the newly
+adopted fixture; the marking operation itself performs no query timing.
