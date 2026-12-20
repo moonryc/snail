@@ -851,6 +851,7 @@ struct Policy {
     cte_scopes: BTreeMap<usize, BTreeSet<String>>,
     function_relations: BTreeSet<usize>,
     temporal_parameters: BTreeSet<usize>,
+    explicit_text_literals: BTreeSet<usize>,
 }
 impl Policy {
     fn new(writing: bool) -> Self {
@@ -862,6 +863,17 @@ impl Policy {
             cte_scopes: BTreeMap::new(),
             function_relations: BTreeSet::new(),
             temporal_parameters: BTreeSet::new(),
+            explicit_text_literals: BTreeSet::new(),
+        }
+    }
+    fn exempt_literal(&mut self, e: &Expr) {
+        match e {
+            Expr::Nested(e) => self.exempt_literal(e),
+            Expr::Value(_) => {
+                self.explicit_text_literals
+                    .insert(e as *const Expr as usize);
+            }
+            _ => {}
         }
     }
     fn known_temporal(&self, e: &Expr) -> bool {
@@ -886,11 +898,8 @@ impl Policy {
     fn temporal_cast_source(&self, e: &Expr, target: &str) -> bool {
         match e {
             Expr::Nested(e) => self.temporal_cast_source(e, target),
-            Expr::Value(v) if matches!(v.value, ast::Value::SingleQuotedString(_)) => {
-                let ast::Value::SingleQuotedString(s) = &v.value else {
-                    unreachable!()
-                };
-                fixed_temporal_for_type(s, target)
+            Expr::Value(v) if literal_text(&v.value).is_some() => {
+                fixed_temporal_for_type(literal_text(&v.value).unwrap(), target)
             }
             _ => self.known_temporal(e),
         }
@@ -946,7 +955,10 @@ fn function_args(f: &ast::Function) -> Option<Vec<&Expr>> {
         .collect()
 }
 fn explicit_format(f: &ast::Function) -> bool {
-    function_args(f).is_some_and(|a|a.len()==2 && matches!(a[1],Expr::Value(v) if matches!(&v.value,ast::Value::SingleQuotedString(s) if !s.is_empty())))
+    function_args(f).is_some_and(|a| {
+        a.len() == 2
+            && matches!(a[1],Expr::Value(v) if literal_text(&v.value).is_some_and(|s|!s.is_empty()))
+    })
 }
 fn temporal_type(t: &str) -> bool {
     let t = t.to_ascii_uppercase();
@@ -956,6 +968,23 @@ fn temporal_type(t: &str) -> bool {
         || t == "TIME"
         || t == "TIMETZ"
         || t.starts_with("TIME WITH")
+}
+fn literal_text(v: &ast::Value) -> Option<&str> {
+    // The parser decodes PostgreSQL E and default U& escapes before visiting.
+    match v {
+        ast::Value::SingleQuotedString(s)
+        | ast::Value::EscapedStringLiteral(s)
+        | ast::Value::UnicodeStringLiteral(s) => Some(s),
+        ast::Value::DollarQuotedString(s) => Some(&s.value),
+        _ => None,
+    }
+}
+fn relative_keyword(v: &ast::Value) -> bool {
+    literal_text(v).is_some_and(|s| {
+        ["now", "today", "tomorrow", "yesterday"]
+            .iter()
+            .any(|k| s.trim().eq_ignore_ascii_case(k))
+    })
 }
 fn fixed_temporal_literal(s: &str) -> bool {
     if s.eq_ignore_ascii_case("infinity") || s.eq_ignore_ascii_case("-infinity") {
@@ -968,7 +997,7 @@ fn fixed_temporal_literal(s: &str) -> bool {
         && [0, 1, 2, 3, 5, 6, 8, 9]
             .iter()
             .all(|i| bytes[*i].is_ascii_digit())
-        && (bytes.len() == 10 || [b'T', b't', b' '].contains(&bytes[10]))
+        && (bytes.len() == 10 || b"Tt ".contains(&bytes[10]))
         && bytes
             .iter()
             .all(|b| b.is_ascii_digit() || b"-+:/ .TZtz".contains(b))
@@ -1169,6 +1198,13 @@ impl Visitor for Policy {
             Expr::Function(f) => {
                 let n = f.name.to_string().to_ascii_lowercase();
                 if ["to_char", "to_date", "to_timestamp"].contains(&n.as_str()) {
+                    if explicit_format(f) {
+                        for (i, arg) in function_args(f).unwrap().into_iter().enumerate() {
+                            if n != "to_char" || i == 1 {
+                                self.exempt_literal(arg);
+                            }
+                        }
+                    }
                     return if explicit_format(f) {
                         ControlFlow::Continue(())
                     } else {
@@ -1246,11 +1282,21 @@ impl Visitor for Policy {
             Expr::Cast {
                 data_type, expr, ..
             } => {
+                if data_type.to_string().eq_ignore_ascii_case("TEXT") {
+                    self.exempt_literal(expr);
+                }
                 safe_cast(&data_type.to_string())
                     && (!temporal_type(&data_type.to_string())
                         || self.temporal_cast_source(expr, &data_type.to_string()))
             }
             Expr::TypedString(s) => {
+                if relative_keyword(&s.value.value)
+                    && !s.data_type.to_string().eq_ignore_ascii_case("TEXT")
+                {
+                    return ControlFlow::Break(
+                        "relative date keywords are refused because they read the clock".into(),
+                    );
+                }
                 safe_cast(&s.data_type.to_string())
                     && (!temporal_type(&s.data_type.to_string())
                         || matches!(&s.value.value,ast::Value::SingleQuotedString(v) if fixed_temporal_for_type(v,&s.data_type.to_string())))
@@ -1268,12 +1314,21 @@ impl Visitor for Policy {
             Expr::AnyOp { compare_op, .. } | Expr::AllOp { compare_op, .. } => {
                 ["=", "<>", "!=", "<", ">", "<=", ">="].contains(&compare_op.to_string().as_str())
             }
+            Expr::Value(v) => {
+                if relative_keyword(&v.value)
+                    && !self
+                        .explicit_text_literals
+                        .contains(&(e as *const Expr as usize))
+                {
+                    return ControlFlow::Break("relative date keywords are refused because they read the clock; use explicitly typed text for text-only values".into());
+                }
+                true
+            }
             Expr::Extract { expr, .. } => no_relative_temporal_literal(expr),
             Expr::AtTimeZone { timestamp, .. } => no_relative_temporal_literal(timestamp),
             Expr::Interval(_)
             | Expr::Identifier(_)
             | Expr::CompoundIdentifier(_)
-            | Expr::Value(_)
             | Expr::Nested(_)
             | Expr::Case { .. }
             | Expr::Exists { .. }
@@ -3244,6 +3299,31 @@ mod tests {
             "SELECT to_char($1, $2)",
         ] {
             assert!(check_sql(code, false).is_err(), "{code}");
+        }
+    }
+    #[test]
+    fn raw_relative_literals_cannot_be_implicitly_date_coerced() {
+        for code in [
+            "SELECT * FROM date_rows WHERE stamp='today'",
+            "SELECT CASE WHEN true THEN stamp ELSE 'tomorrow' END FROM date_rows",
+            "SELECT coalesce(stamp,'yesterday') FROM date_rows",
+            "SELECT ' NoW '",
+            "SELECT E' TODAY '",
+            "SELECT $$ yesterday $$",
+            r"SELECT U&'\0074oday'",
+            r"SELECT E'\x74oday'",
+        ] {
+            assert!(check_sql(code, false).is_err(), "{code}");
+        }
+        for code in [
+            "SELECT 'today'::text, TEXT 'tomorrow'",
+            "SELECT ('now')::text='now'::text",
+            "SELECT E'now'::text, $$yesterday$$::text",
+            r"SELECT U&'\0074oday'::text",
+            "SELECT to_date('today','YYYY'), to_timestamp('now','YYYY')",
+            "SELECT 'allballs'",
+        ] {
+            assert!(check_sql(code, false).is_ok(), "{code}");
         }
     }
     #[test]

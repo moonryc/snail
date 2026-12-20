@@ -164,3 +164,9 @@ infinity, typed temporal parameters and explicit-format date parsers stay
 allowed. The contract failed before the fix and passes afterward; the full
 SQL unit family contains 24 passing functions (0.02 s without the real-server
 fixture, which is exercised again by the full gate).
+
+Implicit-clock regressions also reject raw relative keyword literals in
+comparison, CASE and COALESCE contexts, including padded/mixed-case, E escapes,
+dollar quotes and decoded U& strings. Explicitly text-typed literals and
+explicit-format date parsers remain allowed. New refusal contract failed
+before this fix; all 25 SQL unit functions pass afterward (0.02 s).
