@@ -196,6 +196,14 @@ pub fn plans(
 mod tests {
     use super::*;
     #[test]
+    fn ambiguous_sample_validation_is_linear_and_bounded() {
+        let pattern=compile(&"a*".repeat(16)).unwrap();
+        let sample="a".repeat(4096);
+        let start=std::time::Instant::now();
+        for _ in 0..64 {assert!(matches(&pattern,&sample));}
+        assert!(start.elapsed()<std::time::Duration::from_secs(1),"{:?}",start.elapsed());
+    }
+    #[test]
     fn grammar_is_bounded_and_samples_match_whole_strings() {
         let p = compile("[a-z0-9]{1,8}|雪+!?x*y?").unwrap();
         for s in ["a1", "雪", "雪雪!xxxy"] {

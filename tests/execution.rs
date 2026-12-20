@@ -1059,3 +1059,26 @@ fn virtual_named_enum_imports_and_numeric_enum_inputs_work() {
     );
     assert_eq!(report["memo_sensitive"], true);
 }
+
+#[test]
+fn samples_do_not_replace_the_empty_string_edge() {
+    let dir=tempfile::tempdir().unwrap();
+    let input=manifest("function f(s){return s;}",&["function f(s){return s===''?'wrong':s;}"],json!([{"type":"string","samples":(0..10).map(|i|format!("sample-{i}")).collect::<Vec<_>>()}]));
+    let (_,report)=run(dir.path(),&input);failed(&report,0);
+}
+fn finite_domain_contract(n:usize) {
+    let values:Vec<_>=(0..n).map(|i|format!("v{i}")).collect();
+    let mut failures=Vec::new();
+    for ty in [json!({"type":"enum","values":values}),json!({"type":"string","samples":values}),json!({"type":"string","pattern":values.join("|")})] {
+        let dir=tempfile::tempdir().unwrap();
+        let input=manifest("function f(s){return s;}",&["function f(s){return s==='v0'?'wrong':s;}","let calls=0; function f(s){return ++calls>500 && s==='v0'?'wrong':s;}"],json!([ty]));
+        let output=invoke(dir.path(),&input,"quick");
+        if !output.status.success() {failures.push(format!("unsupported finite domain: {output:?}"));continue;}
+        let report:Value=serde_json::from_slice(&fs::read(dir.path().join("work/report.json")).unwrap()).unwrap();
+        for i in 0..2 {if report["candidates"][i]["status"]!="failed" {failures.push(format!("n={n}, type={}, candidate={i}: {}",ty["type"],report["candidates"][i]["status"]));}}
+    }
+    assert!(failures.is_empty(),"{failures:?}");
+}
+#[test] fn finite_domains_31_are_swept_and_reached_in_timing(){finite_domain_contract(31);}
+#[test] fn finite_domains_62_are_swept_and_reached_in_timing(){finite_domain_contract(62);}
+#[test] fn finite_domains_37_are_swept_and_reached_in_timing(){finite_domain_contract(37);}
