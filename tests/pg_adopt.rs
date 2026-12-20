@@ -201,6 +201,21 @@ fn adoption_preserves_identity_data_connections_and_unrelated_databases() {
         .unwrap()
         .get(0);
     assert_eq!(n, 1);
+    let row=cfg.connect(NoTls).unwrap().query_one("SELECT ('epoch'::timestamptz AT TIME ZONE 'UTC')::text, 'infinity'::date::text, '-infinity'::timestamp::text, 'allballs'::time::text",&[]).unwrap();
+    assert_eq!(
+        (
+            row.get::<_, String>(0),
+            row.get::<_, String>(1),
+            row.get::<_, String>(2),
+            row.get::<_, String>(3)
+        ),
+        (
+            "1970-01-01 00:00:00".into(),
+            "infinity".into(),
+            "-infinity".into(),
+            "00:00:00".into()
+        )
+    );
     // The adopted non-prefix name must also be a usable manifest reference.
     let m = json!({"version":1,"language":"sql","original":{"code":"SELECT n FROM adopt_data WHERE n>=least(greatest($1,0),1)"},"candidates":[],"inputs":{"cases":[{"args":[1]}]},"postgres":{"template":name,"parameters":[{"type":"int"}],"scales":[{"size":1,"args":[1],"jitter":[1]},{"size":2,"args":[1],"jitter":[1]},{"size":3,"args":[1],"jitter":[1]}]}});
     let w = tempfile::tempdir().unwrap();

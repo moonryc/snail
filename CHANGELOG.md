@@ -4,6 +4,9 @@
 
 ## 1.3.0
 
+- Keep deterministic `epoch`, `infinity`, `-infinity` and `allballs` temporal
+  constants available while refusing clock-relative keywords.
+
 - Add explicit `pg-template --adopt NAME` for existing idle databases owned by
   the connected role on the supplied server, with atomic marking and precise
   refusal reasons. Preserve database identity/data/settings; touch no others.
