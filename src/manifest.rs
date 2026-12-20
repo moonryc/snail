@@ -382,9 +382,13 @@ impl Manifest {
             }
             for (name, value) in exports {
                 if !is_identifier(name)
+                    || ["__proto__", "constructor", "prototype"].contains(&name.as_str())
                     || value.as_object().is_none_or(|v| {
                         v.is_empty()
                             || v.len() > 256
+                            || v.keys().any(|key| {
+                                ["__proto__", "constructor", "prototype"].contains(&key.as_str())
+                            })
                             || v.values().any(|v| !v.is_string() && !v.is_number())
                     })
                 {
@@ -696,6 +700,24 @@ mod tests {
         parse(&serde_json::to_vec(&value).unwrap())
     }
 
+    #[test]
+    fn virtual_enum_exports_refuse_reserved_object_names() {
+        for name in ["__proto__", "constructor", "prototype"] {
+            for export in [true, false] {
+                let mut v = valid();
+                let mut exports = serde_json::Map::new();
+                if export {
+                    exports.insert(name.into(), json!({"A":"A"}));
+                } else {
+                    let mut members = serde_json::Map::new();
+                    members.insert(name.into(), json!("A"));
+                    exports.insert("Status".into(), Value::Object(members));
+                }
+                v["imports"] = json!({"./status":exports});
+                assert_eq!(parse_value(v).unwrap_err().code, ExitCode::InvalidManifest);
+            }
+        }
+    }
     #[test]
     fn input_contract_extensions_are_strict() {
         let mut v = valid();
