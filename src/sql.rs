@@ -1020,6 +1020,7 @@ fn safe_cast(t: &str) -> bool {
     ]
     .contains(&t.to_ascii_uppercase().as_str())
 }
+#[derive(Debug)]
 struct Checked {
     tables: BTreeSet<String>,
     ordered: bool,
@@ -2825,6 +2826,64 @@ mod tests {
         );
         for table in ["\"Customers\"", "private.orders", "db.public.orders"] {
             assert!(check_sql(&format!("SELECT * FROM {table}"), false).is_err());
+        }
+    }
+    #[test]
+    fn ctes_resolve_nested_and_forward_relation_scopes() {
+        for code in [
+            "WITH x AS (SELECT id FROM orders), y AS (SELECT id FROM x) SELECT * FROM y",
+            "WITH x AS (WITH y AS (SELECT id FROM orders) SELECT * FROM y) SELECT * FROM x",
+            "WITH x AS (SELECT id FROM x) SELECT * FROM x",
+            "WITH x AS (SELECT id FROM y), y AS (SELECT id FROM orders) SELECT * FROM x",
+            "WITH x AS (SELECT id FROM public.x) SELECT * FROM x",
+        ] {
+            let c = check_sql(code, false).unwrap_or_else(|e| panic!("{code}: {e}"));
+            let expected = if code.contains("FROM public.x") || code.contains("FROM x) SELECT") { vec!["x"] }
+                else if code.contains("FROM y),") { vec!["orders", "y"] } else { vec!["orders"] };
+            assert_eq!(c.tables, expected.into_iter().map(String::from).collect(), "{code}");
+        }
+        assert!(check_sql("WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x", false).unwrap_err().contains("RECURSIVE"));
+        let write = "WITH x AS (DELETE FROM orders WHERE id=$1 RETURNING id) SELECT * FROM x";
+        assert!(check_sql(write, false).is_err());
+        assert_eq!(check_sql(write, true).unwrap().tables, BTreeSet::from(["orders".into()]));
+    }
+    #[test]
+    fn inserts_values_select_and_returning_require_writing() {
+        for code in [
+            "INSERT INTO orders (id, customer_id, amount) VALUES ($1, 2, 3) RETURNING id",
+            "INSERT INTO orders (id, customer_id, amount) SELECT $1, 2, 3",
+            "WITH x AS (SELECT id FROM customers) INSERT INTO orders (id) SELECT id FROM x RETURNING id",
+            "WITH x AS (INSERT INTO orders (id) VALUES ($1) RETURNING id) SELECT * FROM x",
+        ] {
+            assert!(check_sql(code, false).is_err());
+            assert!(check_sql(code, true).is_ok(), "{code}");
+        }
+    }
+    #[test]
+    fn deterministic_temporal_and_json_shapes_are_admitted() {
+        for code in [
+            "SELECT date_trunc('day', TIMESTAMP '2024-03-10 01:59:59'), EXTRACT(year FROM DATE '2024-01-01')",
+            "SELECT age(DATE '2024-03-01', DATE '2024-02-01'), make_interval(days => 2)",
+            "SELECT to_char(DATE '2024-01-01', 'YYYY-MM-DD'), to_date('2024-01-01', 'YYYY-MM-DD')",
+            "SELECT TIMESTAMP '2024-01-01 00:00:00' AT TIME ZONE 'UTC'",
+            "SELECT jsonb_build_object('a',1)->>'a', jsonb_agg(id), json_agg(id) FROM orders",
+            "SELECT '{\"a\":1}'::jsonb @> '{\"a\":1}'::jsonb",
+            "SELECT * FROM jsonb_path_query('[1,2]'::jsonb, '$[*]')",
+        ] { assert!(check_sql(code, false).is_ok(), "{code}"); }
+        for code in ["SELECT now()", "SELECT age(DATE '2024-01-01')", "SELECT to_char($1, $2)"] {
+            assert!(check_sql(code, false).is_err(), "{code}");
+        }
+    }
+    #[test]
+    fn configurable_parameter_cap_has_default_and_hard_bounds() {
+        let inputs = Inputs { cases:vec![], generated_sizes:None, types:None, seed:None };
+        for (n, cap, accepted) in [(16,None,true),(17,None,false),(17,Some(32),true),(64,Some(64),true),(65,Some(64),false),(1,Some(65),false),(0,Some(0),false)] {
+            let mut v=serde_json::to_value(options()).unwrap();
+            v["parameters"]=json!(vec![json!({"type":"int"});n]);
+            for scale in v["scales"].as_array_mut().unwrap() { scale["args"]=json!(vec![1;n]); scale["jitter"]=json!(vec![1;n]); }
+            if let Some(cap)=cap {v["max_parameters"]=json!(cap);}
+            let valid=serde_json::from_value::<PostgresOptions>(v).is_ok_and(|p|p.validate(&inputs).is_ok());
+            assert_eq!(valid,accepted,"n={n} cap={cap:?}");
         }
     }
     #[test]
