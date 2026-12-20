@@ -124,7 +124,7 @@ pub fn compile(text: &str) -> Result<Pattern, Error> {
             max,
         });
     }
-    if result.len() > 32
+    if result.len() > 64
         || result
             .iter()
             .any(|a| a.iter().map(|a| a.max).sum::<usize>() > 4096)
