@@ -3144,6 +3144,31 @@ mod tests {
         }
     }
     #[test]
+    fn temporal_casts_require_fixed_literals_or_known_temporal_values() {
+        for code in [
+            "SELECT ('now')::timestamptz",
+            "SELECT 'now'::text::timestamptz",
+            "SELECT ('to'||'day')::date",
+            "SELECT (SELECT v::date FROM (VALUES ('today'::text)) AS t(v))",
+            "SELECT (SELECT 'today'::text)::date",
+            "SELECT value::date FROM fixture_rows",
+            "SELECT $1::date",
+            "SELECT age('today','yesterday')",
+            "SELECT EXTRACT(YEAR FROM 'now')",
+            "SELECT 'now' AT TIME ZONE 'UTC'",
+            "SELECT '12:00'::timestamp",
+        ] {assert!(check_sql(code,false).is_err(),"{code}");}
+        for code in [
+            "SELECT ('2024-01-01')::date",
+            "SELECT (DATE '2024-01-01')::timestamp",
+            "SELECT '2024-01-01'::date::timestamp",
+            "SELECT to_date('2024-01-01','YYYY-MM-DD')::timestamp",
+            "SELECT to_timestamp('2024-01-01','YYYY-MM-DD')::date",
+            "SELECT TIME '12:00:00', '12:00:00'::time",
+            "SELECT 'infinity'::date, '-infinity'::timestamp",
+        ] {assert!(check_sql(code,false).is_ok(),"{code}");}
+    }
+    #[test]
     fn configurable_parameter_cap_has_default_and_hard_bounds() {
         let inputs = Inputs {
             cases: vec![],
