@@ -129,6 +129,7 @@ before support (exit 3). Targeted passes: 30.77 s uniqueness, 3.99 s pattern,
 entry; that assertion failed before the label fix (6.02 s), then passed (6.78 s).
 Grammar/placement unit tests cover unsupported patterns, samples outside a
 pattern, enum domains and unknown unique fields. No containment probes added.
-The first full gate exposed a nested-default-string bound regression from a new
-long edge. Long built-in string edges now apply only on the selected string;
-caller-supplied samples still deliberately override that default bound.
+The first full gate exposed default-string bound and post-timing fixture
+regressions from an unnecessary new built-in long edge. Built-in edges stay
+unchanged; explicit samples provide empty/Unicode/long content without changing
+the default bounded-string contract.

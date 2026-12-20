@@ -399,8 +399,7 @@ bytes). Each sample gets a dedicated untimed check through present wrappers.
 Fresh timed batches rotate literal samples and ordinary generated strings using
 `(batch + call) % (samples.length + 1)`, identically for original, oracle and
 candidates. Samples are literal, not padded to the selected size; they can include
-empty, Unicode and long strings. Built-in unconstrained edges on the selected string also include a long
-Unicode string; nested default strings retain their existing small bound. These are deterministic coverage rules, not distribution weights
+empty, Unicode and long strings. Default generated string edges and nested string bounds stay unchanged. These are deterministic coverage rules, not distribution weights
 for production traffic.
 
 Optional `pattern` constrains the **entire** generated string and every sample.

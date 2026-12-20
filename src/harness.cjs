@@ -378,7 +378,7 @@ function generate(t,index,size,edge,benchmark=false,coverage=null) {
       if(samples.length && ordinal%(samples.length+1)<samples.length) return samples[ordinal%(samples.length+1)];
       if(t.pattern!==undefined) return patternString(t,index,target?size:4,edge);
       const length=target?size:4;
-      return edge?(target && index%12===11?repeat('長',2048):stringEdges[index%stringEdges.length]):repeat(index%3===0?'e\u0301':index%3===1?'😀':'שלום',length)+S(random(index));
+      return edge?stringEdges[index%stringEdges.length]:repeat(index%3===0?'e\u0301':index%3===1?'😀':'שלום',length)+S(random(index));
     }
     case 'enum': return t.values[index%t.values.length];
     case 'boolean': return !!(index%2);
