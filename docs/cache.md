@@ -93,3 +93,10 @@ post-check/report time apply to confirmation as well.
 Detected repository Prettier formats candidates before cache session/key creation.
 Candidate code identity is the formatted code, not a cosmetic post-selection
 rewrite. Formatting failures cannot load/cache/authorize candidate timings.
+
+A cached loser that fails the ordinary gain/regression floors keeps that actual
+reason (for example, `largest size: ... slower`); it does not need fresh winner
+confirmation. Only a candidate qualifying on the imported comparison is rejected
+as `unconfirmed cached timing` when fresh confirmation fails or is incomplete.
+Virtual enum definitions and the complete generated-input contract enter cache
+identity.

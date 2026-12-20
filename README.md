@@ -142,3 +142,7 @@ Cached timing may order/prune work, but never alone selects a winner: any reused
 comparison needs a short fresh alternating confirmation at the largest size,
 inside the same budget and with unchanged gain floors. Reports distinguish
 `timings: measured`, `cached (confirmed)` and `cached (unconfirmed, not selected)`.
+
+Generated input contracts include unique object-key tuples, string samples/simple
+patterns and enum values with virtual named enum imports; see
+[the contract reference](docs/manifest.md#generated-input-contracts).

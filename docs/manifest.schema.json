@@ -444,6 +444,32 @@
         "minLength": 1
       },
       "description": "Exact installed CommonJS package specifiers; subpaths must be separately listed. TS/JS only; no installs."
+    },
+    "imports": {
+      "type": "object",
+      "maxProperties": 32,
+      "propertyNames": {
+        "pattern": "^\\./[A-Za-z0-9_.\\-/]+$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "minProperties": 1,
+        "propertyNames": {
+          "pattern": "^[A-Za-z_$][A-Za-z0-9_$]*$"
+        },
+        "additionalProperties": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 256,
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number"
+            ]
+          }
+        }
+      },
+      "description": "Virtual named enum exports, not filesystem imports; total serialized size <=64 KiB."
     }
   },
   "required": [
@@ -511,6 +537,9 @@
                 "type": "null"
               }
             }
+          },
+          "imports": {
+            "maxProperties": 0
           }
         }
       }
@@ -546,6 +575,9 @@
           },
           "repo": {
             "type": "null"
+          },
+          "imports": {
+            "maxProperties": 0
           }
         }
       },
@@ -592,6 +624,19 @@
             "scale": {
               "type": "boolean",
               "description": "Select this one collection with true, or exclude it from default scaling with false. At most one true, never inside another array."
+            },
+            "samples": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "string",
+                "maxLength": 65536
+              }
+            },
+            "pattern": {
+              "type": "string",
+              "maxLength": 256,
+              "description": "Bounded literal/class/quantifier/top-level-alternation subset; validated by CLI."
             }
           },
           "required": [
@@ -659,11 +704,33 @@
             "scale": {
               "type": "boolean",
               "description": "Select this one collection with true, or exclude it from default scaling with false. At most one true, never inside another array."
+            },
+            "of": {
+              "$ref": "#/$defs/typeDescription"
+            },
+            "unique_by": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string"
+              },
+              "description": "Names of object item fields; generated tuples never repeat."
             }
           },
           "required": [
-            "type",
-            "items"
+            "type"
+          ],
+          "oneOf": [
+            {
+              "required": [
+                "items"
+              ]
+            },
+            {
+              "required": [
+                "of"
+              ]
+            }
           ]
         },
         {
@@ -715,6 +782,41 @@
           "required": [
             "type",
             "of"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "enum"
+            },
+            "values": {
+              "oneOf": [
+                {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 256,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 256,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "number"
+                  }
+                }
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "values"
           ]
         }
       ]

@@ -92,7 +92,7 @@ pub fn keys(parsed: &ParsedManifest, runtime: &str, data: Option<&str>, mode: Mo
             "thresholds":[m.thresholds.min_relative_gain,m.thresholds.min_absolute_gain_us],
             "mode":mode, "postgres":m.postgres, "data":data,
             "repo":m.repo, "known_fixes":m.known_fixes,
-            "packages":m.packages, "resolved_packages":parsed.resolved_packages.provenance
+            "imports":m.imports, "packages":m.packages, "resolved_packages":parsed.resolved_packages.provenance
         }))
         .expect("serializable cache context"),
     );

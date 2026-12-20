@@ -2627,9 +2627,7 @@ fn evaluate_queries(
         .enumerate()
         .map(|(i, c)| Evaluation {
             id: c.id.into(),
-            passed: active[i + 1]
-                && c.measurements.timings_per_size.len() == 3
-                && cache.permits_selection(i + 1, &c.measurements),
+            passed: active[i + 1] && c.measurements.timings_per_size.len() == 3,
             timings: c.measurements.timings_per_size.clone(),
         })
         .collect();
@@ -2654,7 +2652,15 @@ fn evaluate_queries(
     }
     for (offset, (c, e)) in report.candidates.iter_mut().zip(&evaluations).enumerate() {
         c.not_selected_reason = c.reason.clone().or_else(|| {
-            if !cache.permits_selection(offset + 1, &c.measurements) {
+            if !cache.permits_selection(offset + 1, &c.measurements)
+                && selection::select(
+                    &report.original_measurements.timings_per_size,
+                    std::slice::from_ref(e),
+                    parsed.manifest.thresholds,
+                )
+                .winner
+                    == e.id
+            {
                 return Some("not selected: unconfirmed cached timing".into());
             }
             selection::not_selected_reason(

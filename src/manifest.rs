@@ -26,6 +26,8 @@ pub struct Manifest {
     pub packages: Vec<String>,
     #[serde(default)]
     pub mocks: Vec<Mock>,
+    #[serde(default)]
+    pub imports: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Value>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -84,6 +86,10 @@ pub enum TypeDescription {
         domain: NumberDomain,
     },
     String {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        samples: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pattern: Option<String>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -95,7 +101,13 @@ pub enum TypeDescription {
     Null {},
     Undefined {},
     Date {},
+    Enum {
+        values: Vec<Value>,
+    },
     Array {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unique_by: Vec<String>,
+        #[serde(alias = "of")]
         items: Box<TypeDescription>,
         #[serde(
             default,
@@ -138,7 +150,24 @@ impl TypeDescription {
         marked: &mut usize,
     ) -> Result<(), Error> {
         match self {
-            Self::Array { items, scale } => {
+            Self::Array {
+                items,
+                scale,
+                unique_by,
+            } => {
+                if !unique_by.is_empty() {
+                    let Self::Object { fields } = &**items else {
+                        return Err(Error::invalid("unique_by requires object array items"));
+                    };
+                    let mut seen = HashSet::new();
+                    for name in unique_by {
+                        if !seen.insert(name) || !fields.contains_key(name) {
+                            return Err(Error::invalid(
+                                "unique_by names an unknown or duplicate field",
+                            ));
+                        }
+                    }
+                }
                 if *scale == Some(true) {
                     *marked += 1;
                     if inside_array {
@@ -147,12 +176,47 @@ impl TypeDescription {
                 }
                 items.validate_placement(false, true, marked)?;
             }
-            Self::String { scale } => {
+            Self::String {
+                scale,
+                samples,
+                pattern,
+            } => {
+                if samples.len() > 64 || samples.iter().any(|s| s.len() > 65536) {
+                    return Err(Error::invalid(
+                        "string samples: at most 64 strings of <=65536 bytes",
+                    ));
+                }
+                if let Some(p) = pattern {
+                    let compiled = crate::string_pattern::compile(p)?;
+                    // Identical literals need only one validation per type.
+                    if samples
+                        .iter()
+                        .collect::<HashSet<_>>()
+                        .into_iter()
+                        .any(|s| !crate::string_pattern::matches(&compiled, s))
+                    {
+                        return Err(Error::invalid("string sample does not match pattern"));
+                    }
+                }
                 if *scale == Some(true) {
                     *marked += 1;
                     if inside_array {
                         return Err(Error::invalid("scale:true cannot be inside an array"));
                     }
+                }
+            }
+            Self::Enum { values } => {
+                if values.is_empty()
+                    || values.len() > 256
+                    || values.iter().any(|v| !v.is_string() && !v.is_number())
+                    || values
+                        .iter()
+                        .any(|v| v.is_string() != values[0].is_string())
+                    || values.iter().collect::<HashSet<_>>().len() != values.len()
+                {
+                    return Err(Error::invalid(
+                        "enum requires 1..256 distinct string values or numeric values",
+                    ));
                 }
             }
             Self::Optional { of } => {
@@ -291,6 +355,49 @@ pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedMan
 impl Manifest {
     pub fn validate(&self) -> Result<(), Error> {
         crate::packages::validate_names(&self.packages, &self.language)?;
+        if self.imports.len() > 32
+            || (self.language == "sql" && !self.imports.is_empty())
+            || serde_json::to_vec(&self.imports).unwrap().len() > 65536
+        {
+            return Err(Error::invalid(
+                "imports supports at most 32 TS/JS virtual modules and 64 KiB",
+            ));
+        }
+        for (module, exports) in &self.imports {
+            if !module.starts_with("./")
+                || module.len() > 128
+                || module[2..].split('/').any(|p| {
+                    p.is_empty()
+                        || p == "."
+                        || p == ".."
+                        || !p
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+                })
+                || exports.is_empty()
+            {
+                return Err(Error::invalid(
+                    "virtual imports require exact ./module names and named enum exports",
+                ));
+            }
+            for (name, value) in exports {
+                if !is_identifier(name)
+                    || ["__proto__", "constructor", "prototype"].contains(&name.as_str())
+                    || value.as_object().is_none_or(|v| {
+                        v.is_empty()
+                            || v.len() > 256
+                            || v.keys().any(|key| {
+                                ["__proto__", "constructor", "prototype"].contains(&key.as_str())
+                            })
+                            || v.values().any(|v| !v.is_string() && !v.is_number())
+                    })
+                {
+                    return Err(Error::invalid(
+                        "virtual import exports must be named string/numeric enum objects",
+                    ));
+                }
+            }
+        }
         if let Some(pg) = &self.postgres {
             if self.language != "sql" {
                 return Err(Error::invalid("postgres is only valid for SQL"));
@@ -591,6 +698,50 @@ mod tests {
 
     fn parse_value(value: Value) -> Result<ParsedManifest, Error> {
         parse(&serde_json::to_vec(&value).unwrap())
+    }
+
+    #[test]
+    fn virtual_enum_exports_refuse_reserved_object_names() {
+        for name in ["__proto__", "constructor", "prototype"] {
+            for export in [true, false] {
+                let mut v = valid();
+                let mut exports = serde_json::Map::new();
+                if export {
+                    exports.insert(name.into(), json!({"A":"A"}));
+                } else {
+                    let mut members = serde_json::Map::new();
+                    members.insert(name.into(), json!("A"));
+                    exports.insert("Status".into(), Value::Object(members));
+                }
+                v["imports"] = json!({"./status":exports});
+                assert_eq!(
+                    parse_value(v).err().unwrap().code,
+                    ExitCode::InvalidManifest
+                );
+            }
+        }
+    }
+    #[test]
+    fn input_contract_extensions_are_strict() {
+        let mut v = valid();
+        for bad in [
+            json!({"type":"array","of":{"type":"object","fields":{"x":{"type":"number"}}},"unique_by":["missing"]}),
+            json!({"type":"array","of":{"type":"number"},"unique_by":["x"]}),
+            json!({"type":"enum","values":[]}),
+            json!({"type":"enum","values":[1,"A"]}),
+            json!({"type":"enum","values":[1,1]}),
+            json!({"type":"enum","values":[true]}),
+            json!({"type":"string","pattern":"(x)"}),
+            json!({"type":"string","pattern":"[a-z]+","samples":["1"]}),
+        ] {
+            v["inputs"]["types"] = json!([bad]);
+            assert!(parse_value(v.clone()).is_err(), "{v}");
+        }
+        v = valid();
+        v["imports"] = json!({"../status":{"Status":{"A":"A"}}});
+        assert!(parse_value(v.clone()).is_err());
+        v["imports"] = json!({"./status":{"Status":{"A":{"nested":true}}}});
+        assert!(parse_value(v).is_err());
     }
 
     #[test]
