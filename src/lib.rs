@@ -49,3 +49,5 @@ mod tests {
 }
 
 mod source_lex;
+
+mod string_pattern;

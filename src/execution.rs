@@ -733,12 +733,19 @@ pub fn evaluate_cached<'a>(
     let directory = RunDirectory::create(workspace.root())?;
     let root = &directory.0;
     let stripped = strip_variant_types("admission", parsed, &node, root, deadline)?;
-    crate::packages::prepare_code(&stripped[0], &parsed.manifest.packages)?;
+    let allowed: Vec<_> = parsed
+        .manifest
+        .packages
+        .iter()
+        .cloned()
+        .chain(parsed.manifest.imports.keys().cloned())
+        .collect();
+    crate::packages::prepare_code(&stripped[0], &allowed)?;
     let admission_errors: Vec<_> = stripped
         .iter()
         .skip(1)
         .map(|code| {
-            crate::packages::prepare_code(code, &parsed.manifest.packages)
+            crate::packages::prepare_code(code, &allowed)
                 .err()
                 .map(|e| e.to_string())
         })
@@ -807,6 +814,7 @@ pub fn evaluate_cached<'a>(
             "language": parsed.manifest.language, "entry": parsed.manifest.original.entry,
             "inputs": parsed.manifest.inputs, "mocks": parsed.manifest.mocks,
             "sizes": sizes, "seed": parsed.generation_seed,
+            "imports": parsed.manifest.imports, "patterns": crate::string_pattern::plans(&parsed.manifest.inputs.types),
             "package_entries": parsed.resolved_packages.entries, "package_modules": parsed.resolved_packages.modules,
         }))
         .map_err(|e| Error::internal("cannot encode plan", e))?,
@@ -885,7 +893,7 @@ pub fn evaluate_cached<'a>(
     // Formatting is trusted but admission is repeated on the measured bytes.
     let codes = stripped
         .iter()
-        .map(|code| crate::packages::prepare_code(code, &parsed.manifest.packages))
+        .map(|code| crate::packages::prepare_code(code, &allowed))
         .collect::<Vec<_>>();
     for (index, code) in codes.iter().enumerate() {
         let error = if index > 0 {
@@ -1523,8 +1531,7 @@ pub fn evaluate_cached<'a>(
         evaluations.push(Evaluation {
             id: candidate.id.to_owned(),
             passed: candidate.status == "passed"
-                && candidate.measurements.post_timing_checks_passed
-                && cache.permits_selection(index, &candidate.measurements),
+                && candidate.measurements.post_timing_checks_passed,
             timings: candidate.measurements.timings_per_size.clone(),
         });
     }
@@ -1561,7 +1568,15 @@ pub fn evaluate_cached<'a>(
             candidate.reason = Some(report.decision.reason.clone());
         } else {
             candidate.not_selected_reason = candidate.reason.clone().or_else(|| {
-                if !cache.permits_selection(offset + 1, &candidate.measurements) {
+                if !cache.permits_selection(offset + 1, &candidate.measurements)
+                    && selection::select(
+                        &report.original_measurements.timings_per_size,
+                        std::slice::from_ref(evaluation),
+                        parsed.manifest.thresholds,
+                    )
+                    .winner
+                        == evaluation.id
+                {
                     return Some("not selected: unconfirmed cached timing".into());
                 }
                 if report

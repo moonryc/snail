@@ -299,3 +299,10 @@ Execution caps **exit 4**: >16 candidates, >256 explicit cases, >256 KiB code pe
 variant, sizes >1,000,000. These execution caps do not alter old v1 parsing.
 [SQL execution](sql.md) is implemented separately in step 3; known fixes step 4; cache/further quick
 policy step 5. General union generation remains unsupported.
+
+Generated contracts additionally support object-array `unique_by`, literal string
+samples, bounded simple patterns, and string/numeric enum types. See
+[generated input contracts](manifest.md#generated-input-contracts) for exact
+bounds, timed sample scheduling and exhausted uniqueness-domain behavior. Virtual
+`imports` are JSON-only enum objects created and frozen in the candidate realm;
+no file capabilities are added. Constraints can cap effective generated sizes.

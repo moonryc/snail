@@ -202,3 +202,7 @@ metadata, and lockfile). `excluded_read_dirs` is retained as an empty compatibil
 field: no package-directory grants remain. An empty
 allowlist has empty arrays/null lockfile fields. These paths stay in the report,
 never the usage journal or unhashed cache metadata.
+
+`not selected: unconfirmed cached timing` applies only to a would-be cached
+winner. Cached losers keep the selector's actual gain/regression reason; their
+unconfirmed provenance does not mean confirmation was necessary or attempted.

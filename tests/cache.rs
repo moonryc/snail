@@ -415,6 +415,15 @@ fn edited_precise_cache_cannot_crown_a_slower_correct_rewrite() {
         }
         fs::write(path, serde_json::to_vec(&entry).unwrap()).unwrap();
     };
+    let loser = run(dir.path(), &m, "quick", &[]);
+    assert!(
+        loser["candidates"][0]["not_selected_reason"]
+            .as_str()
+            .unwrap()
+            .contains("slower"),
+        "{loser}"
+    );
+    assert!(loser["candidates"][0]["measurements"]["cache_confirmation"].is_null());
     tamper(&keys[1], 0.001);
     let hit = run(dir.path(), &m, "quick", &[]);
     assert_ne!(hit["decision"]["winner"], "rewrite", "{hit:#}");

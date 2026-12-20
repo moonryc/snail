@@ -984,10 +984,11 @@ fn unique_key_tuples_hold_in_edges_long_arrays_and_timed_batches() {
         &["function f(xs){return true;}"],
         json!([{"type":"array","of":{"type":"object","fields":{"system":{"type":"string"},"metric":{"type":"number","domain":"integer"}}},"unique_by":["system","metric"]}]),
     );
-    input["inputs"]["generated_sizes"] = json!([9,64,4096]);
+    input["inputs"]["generated_sizes"] = json!([9, 64, 4096]);
     let output = invoke(dir.path(), &input, "precise");
     assert!(output.status.success(), "{output:?}");
-    let report: Value = serde_json::from_slice(&fs::read(dir.path().join("work/report.json")).unwrap()).unwrap();
+    let report: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("work/report.json")).unwrap()).unwrap();
     let m = &report["candidates"][0]["measurements"];
     assert!(m["edge_cases_failed"].as_array().unwrap().is_empty(), "{m}");
     assert_eq!(m["post_timing_checks_passed"], true, "{m}");
@@ -1005,9 +1006,16 @@ fn samples_are_checked_at_edges_and_in_fresh_timed_calls() {
     );
     let output = invoke(dir.path(), &input, "precise");
     assert!(output.status.success(), "{output:?}");
-    let report: Value = serde_json::from_slice(&fs::read(dir.path().join("work/report.json")).unwrap()).unwrap();
+    let report: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("work/report.json")).unwrap()).unwrap();
     failed(&report, 0);
-    assert!(report["candidates"][0]["reason"].as_str().unwrap().contains("timed"), "{report}");
+    assert!(
+        report["candidates"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("timed"),
+        "{report}"
+    );
 }
 
 #[test]
@@ -1020,7 +1028,8 @@ fn simple_patterns_constrain_all_generated_strings() {
     );
     let output = invoke(dir.path(), &input, "precise");
     assert!(output.status.success(), "{output:?}");
-    let report: Value = serde_json::from_slice(&fs::read(dir.path().join("work/report.json")).unwrap()).unwrap();
+    let report: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("work/report.json")).unwrap()).unwrap();
     let m = &report["candidates"][0]["measurements"];
     assert!(m["edge_cases_failed"].as_array().unwrap().is_empty(), "{m}");
     assert_eq!(m["post_timing_checks_passed"], true);
@@ -1037,7 +1046,16 @@ fn virtual_named_enum_imports_and_numeric_enum_inputs_work() {
     );
     input["imports"] = json!({"./status":{"Status":{"A":"A","B":"B"}}});
     let (_, report) = run(dir.path(), &input);
-    assert!(report["candidates"][0]["measurements"]["edge_cases_failed"].as_array().unwrap().is_empty(), "{report}");
-    assert_eq!(report["candidates"][0]["measurements"]["post_timing_checks_passed"], true);
+    assert!(
+        report["candidates"][0]["measurements"]["edge_cases_failed"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{report}"
+    );
+    assert_eq!(
+        report["candidates"][0]["measurements"]["post_timing_checks_passed"],
+        true
+    );
     assert_eq!(report["memo_sensitive"], true);
 }

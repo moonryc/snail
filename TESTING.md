@@ -118,3 +118,17 @@ allocated loopback port; it was stopped afterward. Both pinned package and real
 Prettier fixtures were provisioned offline with lifecycle scripts disabled.
 Slowest group: known-fix correctness/selection contracts, 76.377 s. These are
 test wall-time records, not performance benchmark claims.
+
+## Generated-input contract regressions
+
+`tests/execution.rs` adds uniqueness (including long arrays), whole-string
+patterns, literal samples in timed calls and virtual enum imports. Each failed
+before support (exit 3). Targeted passes: 30.77 s uniqueness, 3.99 s pattern,
+3.73 s timed samples, 1.38 s virtual imports; Node invocation/checking dominates.
+`tests/cache.rs` now checks the actual slowdown reason before editing a cached
+entry; that assertion failed before the label fix (6.02 s), then passed (6.78 s).
+Grammar/placement unit tests cover unsupported patterns, samples outside a
+pattern, enum domains and unknown unique fields. No containment probes added.
+The first full gate exposed a nested-default-string bound regression from a new
+long edge. Long built-in string edges now apply only on the selected string;
+caller-supplied samples still deliberately override that default bound.

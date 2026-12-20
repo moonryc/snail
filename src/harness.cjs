@@ -97,7 +97,11 @@ const bootstrap = `((bridge, info, factories) => {
     catch (e) { delete cache[id]; throw e; }
     return module.exports;
   }
+  const virtuals=runtime.imports || {};
+  for(const name of keys(virtuals)) { for(const key of keys(virtuals[name])) freeze(virtuals[name][key]); freeze(virtuals[name]); }
+  freeze(virtuals);
   const require = name => {
+    if(typeof name === 'string' && own(virtuals,name)) return virtuals[name];
     if (typeof name !== 'string' || !own(runtime.entries,name)) return deny('dependency not allowlisted: ' + StringCtor(name));
     return load(runtime.entries[name]);
   };
@@ -236,7 +240,7 @@ for (const id of keys(packageModules)) {
 }
 factorySource += '})';
 const factories = runScript(new Script(factorySource),context,{timeout:500});
-const api = runInContext(bootstrap,context)(bridge,stringify({version,platform,entries:plan.package_entries || {},modules:moduleInfo}),factories);
+const api = runInContext(bootstrap,context)(bridge,stringify({version,platform,entries:plan.package_entries || {},modules:moduleInfo,imports:plan.imports || {}}),factories);
 try { api.preload(); } catch (e) { reply({ready:false,error:S(e.message)}); exit(0); }
 if (plan.package_discovery) { reply({loaded:parse(api.loaded())}); exit(0); }
 reply({ready:true});
@@ -290,7 +294,7 @@ const scaling={status:scaled?'scaled':'unscaled',path:scaled?.path??null,collect
 // remain covered by untimed checks. One distinct leaf makes the tuple distinct.
 const freshAncestors=new SetCtor();
 function markFresh(t) {
-  let found=t.type==='number' || t.type==='string' || t.type==='date';
+  let found=t.type==='number' || (t.type==='string' && !t.pattern) || t.type==='date';
   if(t.type==='nullable' || t.type==='optional') found=markFresh(t.of);
   else if(t.type==='array') found=markFresh(t.items);
   else if(t.type==='object') {
@@ -303,10 +307,12 @@ scaling.memo_sensitive=!scaled && !types.some(markFresh);
 scaling.correctness_nested_array_lengths=[9,17,64];
 const coveragePlans=[];
 function cover(t) {
+  if(t.type==='string') for(const sample of t.samples || []) push(coveragePlans,{string:t,sample});
   if(t.type==='nullable' || t.type==='optional') {
     for(const branch of t.type==='nullable'?['null']:['missing','undefined']) push(coveragePlans,{wrapper:t,branch});
     cover(t.of);
   } else if(t.type==='array') {
+    if(t.unique_by?.length) push(coveragePlans,{array:t,length:4093});
     if(t!==scaled?.t) for(const length of [9,17,64]) push(coveragePlans,{array:t,length});
     cover(t.items);
   } else if(t.type==='object') for(const k of sort(keys(t.fields))) cover(t.fields[k]);
@@ -333,6 +339,18 @@ function position(index,part) { return (imul(index+1,31)+part+17)>>>0; }
 function fieldIndex(index,key) { let h=index;for(let i=0;i<key.length;i++) h=position(h,charCodeAt(key,i));return h; }
 const OMIT=Symbol('omitted field');
 function wrapperIndex(index) { return random(position(index,0x4f1bbc)); }
+let stringOrdinal=null;
+function patternString(t,index,size,edge) {
+  const branches=plan.patterns[t.pattern],branch=branches[index%branches.length];
+  let out='';
+  for(let i=0;i<branch.length;i++) {
+    const atom=branch[i],r=random(position(index,i));
+    const cap=min(atom.max,max(atom.min,size));
+    const n=edge?(index%2?atom.max:atom.min):atom.min+r%(cap-atom.min+1);
+    for(let j=0;j<n;j++) out+=atom.chars[random(position(r,j))%atom.chars.length];
+  }
+  return out;
+}
 function generate(t,index,size,edge,benchmark=false,coverage=null) {
   const target=scaled && t===scaled.t;
   const present=coverage || (benchmark && (setHas(scaleAncestors,t) || setHas(freshAncestors,t)));
@@ -354,7 +372,15 @@ function generate(t,index,size,edge,benchmark=false,coverage=null) {
       const value=(random(index)%max(3,size*2))-size;
       return t.domain==='integer'?value:index%4===0?value/8:index%4===1?value+0.5:value;
     }
-    case 'string': {const length=target?size:4;return edge?stringEdges[index%stringEdges.length]:repeat(index%3===0?'e\u0301':index%3===1?'😀':'שלום',length)+S(random(index));}
+    case 'string': {
+      if(coverage?.string===t) return coverage.sample;
+      const samples=t.samples || [],ordinal=benchmark?stringOrdinal:index;
+      if(samples.length && ordinal%(samples.length+1)<samples.length) return samples[ordinal%(samples.length+1)];
+      if(t.pattern!==undefined) return patternString(t,index,target?size:4,edge);
+      const length=target?size:4;
+      return edge?(target && index%12===11?repeat('長',2048):stringEdges[index%stringEdges.length]):repeat(index%3===0?'e\u0301':index%3===1?'😀':'שלום',length)+S(random(index));
+    }
+    case 'enum': return t.values[index%t.values.length];
     case 'boolean': return !!(index%2);
     case 'null': return null;
     case 'undefined': return undefined;
@@ -363,7 +389,19 @@ function generate(t,index,size,edge,benchmark=false,coverage=null) {
       // Correctness-only expansion tests one node at a time; other arrays
       // stay length two, avoiding multiplicative growth through ancestors.
       const length=coverage?(coverage.array===t?coverage.length:2):edge?min(target?12:8,[0,1,2,5,11,3,8,4,6,7,12][index%11]):target?size:4;
-      return from({length},(_,j)=>generate(t.items,edge&&index%3===0?index:position(index,j),size,edge,benchmark,coverage));
+      if(!t.unique_by?.length) return from({length},(_,j)=>generate(t.items,edge&&index%3===0?index:position(index,j),size,edge,benchmark,coverage));
+      const out=[],seen=new SetCtor();
+      let attempt=0;
+      for(let j=0;j<length;j++) {
+        let added=false;
+        for(let retry=0;retry<64;retry++) {
+          const value=generate(t.items,position(index,attempt++),size,edge,benchmark,coverage);
+          const key=stringify(arrayMap(t.unique_by,k=>canonical(value[k])));
+          if(!setHas(seen,key)) {setAdd(seen,key);push(out,value);added=true;break;}
+        }
+        if(!added) break; // Finite/exhausted key domains never introduce duplicates.
+      }
+      return out;
     }
     case 'object': {
       const fields=[];
@@ -490,7 +528,7 @@ async function check() {
     if(types.length) for(let i=0;i<33;i++) {progress(`${tz}:edge:${i}`);push(checks,checked(`${tz}:edge:${i}`,await diagnosticInvoke(arrayMap(types,(t,p)=>generate(t,position(i,p),12,true)))));}
     if(types.length) for(let i=0;i<16;i++) {progress(`${tz}:seeded:${i}`);push(checks,checked(`${tz}:seeded:${i}`,await diagnosticInvoke(arrayMap(types,(t,p)=>generate(t,position(random(i)%10000,p),1+random(i+16)%16,false)))));}
     for(let i=0;i<coveragePlans.length;i++) {
-      const c=coveragePlans[i],name=`${tz}:${c.array?'nested-array':'wrapper'}:${i}:${c.length??c.branch}`;
+      const c=coveragePlans[i],name=`${tz}:${c.array?'nested-array':c.string?'sample':'wrapper'}:${i}:${c.length??c.branch??'literal'}`;
       progress(name);
       push(checks,checked(name,await diagnosticInvoke(arrayMap(types,(t,p)=>generate(t,position(i,p),4,false,false,c)))));
     }
@@ -504,6 +542,7 @@ async function check() {
 function batchArgs(index,batch,call) {
   // Coprime strides are collision-free over 30 rounds x 65536 calls before
   // the invertible per-position/per-field 32-bit mapping (range < 2^32).
+  stringOrdinal=(batch+call)>>>0;
   const derived=imul(batch+1,104729)+imul(call+1,7919)+19;
   return types.length?arrayMap(types,(t,i)=>generate(t,position(derived,i),plan.sizes[index],false,true)):(plan.inputs.cases[0]?.args??[]);
 }
