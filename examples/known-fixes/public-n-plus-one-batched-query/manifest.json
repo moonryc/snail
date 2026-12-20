@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "language": "js",
+  "original": {
+    "code": "function fakeQuery(ids) { let tax = 0; for (let i = 0; i < 5000; i++) tax += i; return ids.map(id => id); }\nfunction load(ids) { const out = []; for (const id of ids) out.push(...fakeQuery([id])); return out; }",
+    "entry": "load"
+  },
+  "candidates": [
+    {
+      "id": "rewrite",
+      "code": "function fakeQuery(ids) { let tax = 0; for (let i = 0; i < 5000; i++) tax += i; return ids.map(id => id); }\nfunction load(ids) { return fakeQuery(ids); }",
+      "source": "agent"
+    },
+    {
+      "id": "looks-equivalent",
+      "code": "function fakeQuery(ids) { let tax = 0; for (let i = 0; i < 5000; i++) tax += i; return ids.map(id => id); }\nfunction load(ids) { return [...new Set(fakeQuery(ids))]; }",
+      "source": "agent"
+    }
+  ],
+  "inputs": {
+    "cases": [
+      {
+        "args": [
+          [
+            3,
+            1,
+            3,
+            2
+          ]
+        ]
+      },
+      {
+        "args": [
+          []
+        ]
+      }
+    ],
+    "generated_sizes": [
+      8,
+      32,
+      128
+    ],
+    "types": [
+      {
+        "type": "array",
+        "items": {
+          "type": "number",
+          "domain": "integer"
+        }
+      }
+    ]
+  },
+  "mocks": []
+}

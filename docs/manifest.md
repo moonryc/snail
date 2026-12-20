@@ -1,0 +1,378 @@
+# Manifest v1
+
+`snail --workdir ./work [--report report.json] [--mode quick|precise]` reads one
+UTF-8 JSON object on stdin (maximum 8 MiB; excess is exit 3). Unknown fields are rejected on **every schema
+object**; test argument objects and mock return values are arbitrary JSON data.
+Rust validation is authoritative for cross-field rules, unique IDs, depth/node
+limits and UI detection. [Machine-readable schema](manifest.schema.json).
+
+Step 2 **extends v1 additively** with optional `inputs.types`, `inputs.seed`,
+`mocks`, and `repo`. Existing step-1 manifests still parse; explicit cases and
+fallback type inference need no migration. Execution has separate safety limits
+(exit 4). Step 3 adds the strict optional `postgres` section and SQL execution;
+SQL now requires that section at evaluation plus `--pg-url`. See [SQL](sql.md).
+
+Report paths are relative to workdir: `snail --workdir ./run --report report.json`
+writes `./run/report.json`. Passing `--report ./run/report.json` instead writes
+`./run/run/report.json`. The report's `report_path` records the resolved location.
+
+## Example
+
+```sh
+snail --workdir ./run --report report.json --mode quick < manifest.json
+# Report: ./run/report.json. --report is relative to --workdir, not cwd;
+# do not repeat the workdir as --report run/report.json.
+```
+
+```json
+{
+  "version": 1,
+  "language": "ts",
+  "original": {
+    "code": "function sum(xs: number[]): number { return xs.reduce((a, x) => a + x, 0); }",
+    "entry": "sum"
+  },
+  "candidates": [{
+    "id": "loop",
+    "code": "function sum(xs: number[]): number { let total = 0; for (const x of xs) total += x; return total; }",
+    "source": "agent"
+  }],
+  "inputs": {
+    "cases": [{"name": "empty", "args": [[]]}, {"name": "mixed", "args": [[1, -2, 3]]}],
+    "types": [{"type": "array", "items": {"type": "number"}}],
+    "generated_sizes": [10, 1000, 100000],
+    "seed": 42
+  }
+}
+```
+
+The example is not a promised performance win; correctness includes NaN/-0 and
+floating-point edges, then the measured selection rule decides. The fixture
+`tests/fixtures/full.json` also exercises advisory requested-runtime metadata.
+
+## Read-only source ranges
+
+Use `--manifest path/to/manifest.json` instead of stdin to resolve relative source
+paths against that manifest's directory. For stdin manifests, the base is cwd.
+Absolute paths also work. No source file is modified, copied back or reformatted. Source paths may not
+overlap the report destination or the reserved workdir cache directory.
+Replace **either** an original's or a candidate's `code` with:
+
+```json
+"code_file": {"path":"src/math.ts", "start_line":10, "end_line":16}
+```
+
+Exactly one of `code` / `code_file` is required per variant. Lines are 1-based
+and inclusive; CRLF and the selected bytes are preserved. The UTF-8 regular file
+must be at most 8 MiB and the selected range at most 256 KiB. Missing files,
+unknown fields, zero/reversed/out-of-file ranges, partial functions and multiple
+statements are manifest errors (exit 3). Paths/errors from source reads are not
+copied into diagnostics or the usage journal.
+
+TS/JS ranges must be one self-contained function declaration or one const/let/var
+function binding. A conservative lexical gate refuses neighboring statements;
+Node strips types and V8 compiles (never executes) the full range and its function
+expression before evaluation. Ambiguous constructs (e.g. object return-type
+literals before a declaration body, complex typed bindings) may be refused;
+use an inline snippet for those. The usual official Node/macOS requirements still
+apply. SQL uses the PostgreSQL parser and must be exactly one statement; all
+existing allowlist/transaction checks still apply afterward.
+
+`report.code_files` lists variant ID, SHA-256 `file_hash` of the **whole file**,
+`start_line`, and `end_line`, not the file path or contents. Manifest identity
+includes resolved code and source hash/range, so changing even unselected lines
+changes the manifest hash. Generated-input seed still derives from resolved
+original/inputs/mocks, never the path. Inline-only manifest hashes are unchanged.
+
+## Fields
+
+- Required: integer `version: 1`, `language` (`ts`, `js`, `sql`), `original`,
+  `candidates` (possibly empty), and `inputs`.
+- `original.code` and candidate `code`: nonblank strings. TS/JS require
+  `original.entry` matching `[A-Za-z_$][A-Za-z0-9_$]*`; every rewrite exposes that
+  same identifier. SQL must omit/null `entry`.
+- Candidate `id`: unique, nonblank, case-sensitive, no normalization; `original`
+  is reserved. `source` is `agent` or `known-fix`. No built-in fixes until step 4.
+- `runtime`: optional/null object with optional/null nonblank `node` or `postgres`
+  version strings. Node applies only to TS/JS; Postgres only to SQL. These are
+  **advisory caller metadata**, not interpreted semver constraints. Detected
+  versions are reported separately. Actual TS/JS execution requires Node 24+.
+- `inputs.cases`: required array (may be empty). Each has required positional
+  `args` array and optional/null string `name`. JSON cannot encode NaN, Infinity,
+  undefined or Date; use type descriptions for their generated coverage.
+- `inputs.generated_sizes`: optional/null, exactly three increasing positive u64
+  integers if provided. Defaults to `[10,1000,100000]` at execution. Sizes drive
+  generated benchmark inputs and are also checked once outside timing.
+- `inputs.types`: optional/null array of recursive descriptions, one per ordinary
+  argument. If missing/null, infer from the first explicit case; empty arrays
+  infer number items. `[]` explicitly describes zero ordinary arguments.
+- `inputs.seed`: optional/null u32; default first 32 big-endian bits of canonical
+  hash of `{original,inputs,mocks}` (absent mocks become `[]`). Candidate/repo/
+  threshold changes do not change cases. Generation is repeatable for the same
+  source/inputs/mocks/seed and tool.
+- `mocks`: optional array (default `[]`, maximum eight). Each strict object has
+  required simple-identifier `name` (unique), arbitrary optional `returns`
+  (default null), and optional boolean `asynchronous` (default false). Append one
+  named spy function to the args per mock, in manifest order; compare canonical
+  arguments and global call order as well as result/error. Example:
+  `"mocks":[{"name":"save","returns":7,"asynchronous":true}]` for
+  `async function f(x, save) { return await save(x); }`.
+- `repo`: optional/null nonempty path to a **trusted** target repo. Use its already
+  installed tsc/eslint/prettier in one temporary copy under workdir. Only **new**
+  diagnostics versus the original disqualify; unavailable tools/config/copy
+  limits are skipped. Overlapping workdir/repo is exit 2. Never installs or
+  writes the target repo. [Details and integration limitations](execution.md#repository-checks).
+- `postgres`: SQL-only strict configuration for a marked tool-only template,
+  parameter types, three parameter scales, optional `writing` and timeouts.
+  No connection URL/credentials in the manifest. See [SQL manifest](sql.md#manifest).
+- `thresholds`: optional strict object; fields independently default to
+  `min_relative_gain: 0.10`, `min_absolute_gain_us: 1.0`. They can only be stricter:
+  relative finite in `[0.10,1]`; absolute finite and ≥1 microsecond. Lower floors
+  are manifest errors (exit 3).
+
+### Type description grammar
+
+```text
+{"type":"number","domain":"any" | "finite" | "integer"} | {"type":"string","scale": true | false} | {"type":"boolean"}
+| {"type":"null"} | {"type":"undefined"} | {"type":"date"}
+| {"type":"array","items": <description>,"scale": true | false}
+| {"type":"object","fields":{"key": <description>, ...}}
+| {"type":"nullable","of": <description>}
+| {"type":"optional","of": <description>}  // on object fields (possibly wrapped) only
+```
+
+Number `domain` is optional, default `any`: includes -0/NaN/±Infinity. `finite`
+retains -0/fractions, excludes nonfinite values; `integer` uses safe integers
+and excludes -0. Domains recursively constrain **generated** values; explicit
+cases are never filtered. Defaults/inference are recorded in the report.
+
+`scale` is optional on arrays/strings. Exactly one collection scales: the one
+marked `scale: true`, otherwise the first eligible array in a depth-first walk
+(argument order, sorted object field keys), falling back to the first string.
+`scale: false` excludes a collection. At most one `true` is allowed; a marker
+inside another array is refused to avoid multiplying size at nested levels.
+The selected path and `scaled`/`unscaled` status are reported in
+`execution.scaling`. Arrays scale their **element count**, strings their Unicode
+base repeat count (not bytes/code units). Other arrays use four elements (up to
+eight for edges); other strings use four repeats plus a bounded seed suffix
+(edges use a fixed Unicode list). Objects do not attenuate the selected size.
+Numbers may vary magnitude with size; scalars do not scale the amount of work.
+If there is no eligible collection, measure only the first generated size and
+allow a winner using the same ≥10% relative and ≥1 µs absolute floors there.
+The report labels `verdict_basis: "unscaled"` with the note
+"no input scaling: the gain is measured at a single input size"; this is not a
+size-scaling claim. Scaled runs keep all three size comparisons.
+
+`nullable` generates null for one quarter of deterministic generated indexes,
+including explicit null coverage in the edge suite; otherwise it generates `of`.
+`optional` is allowed on object fields, including under other wrappers: one quarter of indexes omit the
+key, one quarter include it as undefined, and half include a generated `of`.
+Both `optional(nullable(T))` and `nullable(optional(T))` are supported on fields.
+Each wrapper derives its own index before descending, so its child's branches
+are not suppressed by the parent's residue filter. Untimed checks also force
+every wrapper's null/missing/undefined branch separately through present ancestors.
+This tests missing versus own-undefined distinctly. Shares are generator-index
+rules, not promises about every small finite sample. Wrappers on the selected
+scaling path are always present/non-null **in benchmark-size inputs** so all three
+sizes exercise that collection. On unscaled inputs, wrappers along a selected
+number/string/Date freshness path also stay present for distinct timed content;
+all untimed wrapper checks still exercise null/missing/undefined.
+Use explicit cases for application-specific combinations. For example:
+`{"type":"object","fields":{"rows":{"type":"nullable","of":{"type":"array","items":{"type":"number"}}},"label":{"type":"optional","of":{"type":"string"}}}}`.
+
+Maximum depth five (root zero: six levels, including wrappers), 128 nodes across
+arguments, at most eight mocks: violations are **exit 3**, not execution-cap exit
+4. No unknown fields even on leaf types. Objects have all listed fields except
+those explicitly described as optional.
+General unions remain unsupported. SQL has its separate scalar/array/nullable
+grammar under `postgres.parameters`. No arbitrary class instances, shrinking,
+or exhaustive combinations. Choose a suitable domain; the generator does not
+learn a function's implicit preconditions. See [coverage and equality](execution.md#deterministic-cases-and-equality).
+
+Execution limits are separately refused with exit 4: >16 candidates, >256
+explicit cases, >256 KiB code per variant, or generated sizes >1,000,000. These
+limits do not change the old v1 manifest parser's accepted size/code values.
+
+### UI restriction
+
+React/JSX/TSX remains unsupported (exit 4), including UI in candidates. A small
+lexical heuristic masks quoted string literals, template literals (including
+interpolations), comments, and common regex literals before looking for React/ReactDOM identifiers,
+fragments, named closing tags, and self-closing tags. Actual React module
+imports/requires are detected separately at real string-token positions.
+`return "<b>" + x + "</b>"` and JSX-looking comments/templates pass; ordinary TS
+generics/comparisons also pass. Real closing/self-closing JSX still fails.
+
+This is not a parser or a security boundary: complex regex/division ambiguities, nested template syntax, incomplete/obfuscated JSX and JSX inside template interpolations have
+heuristic limitations. Sandbox enforcement is independent of this check.
+Node strips erasable TS only; enums/value namespaces/parameter properties return
+exit 4. Exports and ESM-only packages are outside the snippet contract; static
+imports from exact allowlisted CommonJS packages are supported (see below).
+
+## Stdout, exits, determinism
+
+Success stdout is **only selected code**, preserving the decoded code's UTF-8
+bytes, with one LF appended only if missing. No trimming, CRLF conversion, labels,
+logs, or timestamps. Help/version are conventional informational exceptions.
+Write the atomic report before emitting code. Original retained is exit 0,
+including no candidates or all candidates failed; inspect the report rather
+than interpreting stdout as a correctness certificate. Exit 5 stays reserved.
+
+Case generation, hashing, equality and the pure selection rule are deterministic.
+Timing and measured winner/report bytes are **not** globally deterministic under
+runtime noise; exact timing ties use manifest order. Clear-fixture quick tests
+check the same stdout on repeated runs. Default mode is precise; quick is
+bounded exploratory sampling. Cache remains step 5.
+
+## Pure selection rule
+
+`selection::select` receives actual baseline/candidate timings in manifest order.
+Require nonempty, strictly increasing positive sizes, finite positive medians,
+finite confidence bounds `0 <= lower <= median <= upper`, and matching sizes.
+Failed/invalid/incomplete candidates cannot win. Measured execution additionally
+requires all three sizes for scaled inputs (one for unscaled inputs). Confidence
+is descriptive, not a significance gate.
+
+Require both floors at the **largest size**, inclusively:
+
+```text
+original_median - candidate_median >= original_median * min_relative_gain
+original_median - candidate_median >= min_absolute_gain_us
+```
+
+A **smaller** size disqualifies only when **both** allowances are exceeded:
+
+```text
+candidate_median > original_median * 1.05
+AND candidate_median - original_median > min_absolute_gain_us
+```
+
+Thus a sub-microsecond increase alone cannot disqualify a candidate under the
+default 1 µs floor. The inclusive absolute allowance follows a stricter manifest
+absolute threshold too.
+
+Use relative roundoff tolerance `1e-9` times the larger compared magnitude
+(gains for gain floors, medians for regression). This handles 10.1 → 9.09 μs
+without permission to lower schema floors. Among qualifiers, lowest largest-size
+median wins; exact ties keep the first in manifest order. Otherwise original.
+[Sampling and interval interpretation](execution.md#three-size-timing-and-selection).
+
+SQL URLs default to explicit local hosts/Unix sockets only. Non-local NoTls
+connections require `--pg-allow-remote-plaintext` (unencrypted credentials/data).
+Use a dedicated CREATEDB role without superuser; see [SQL setup](sql.md).
+
+
+## Additive known-fix fields
+
+`known_fixes` defaults to `{enabled:true, disabled_rules:[], unique_keys:[]}`.
+`enabled:false` opts out even if the CLI says `--known-fixes on`. `disabled_rules`
+selectively opts out by rule ID. `unique_keys` contains at most 16 unquoted,
+lowercase `{table,column}` pairs declaring unique NOT NULL SQL ORDER BY keys;
+the scratch database validates their indexes before the generated query is used.
+
+A mock may declare `batch_of:"scalarMockName"`: both must be asynchronous,
+non-nested declarations. The batch has no independent return behavior; omit its
+`returns` (or use null). It expands its input array into the scalar logical trace
+and returns an ordered array of independently decoded scalar return values.
+Optional async `delay_ms` is an integer 0..5, default 0; it models latency in the
+timer. A batch uses the scalar's delay once. These are explicit mock contracts,
+not guesses about an arbitrary production dependency. See
+[the exact rule preconditions and binding adapters](known-fixes.md).
+
+Source ranges are checked in the **whole file lexical context**, not merely as
+an isolated substring. Boundaries inside TS/JS comments, strings or templates
+(including nested `${}`), or SQL comments/quoted/dollar-quoted text, are refused.
+TS/JS uses previous-token context to distinguish division from regex literals
+(including character classes/escapes). Parser-context-dependent cases branch
+into both readings; a boundary must be live in every valid lexical reading.
+Ambiguity that changes boundary liveness is refused, not guessed. Unclosed literals/comments
+and excessive template nesting are refused. Same-name TS overload signatures
+may precede the implementation; signatures for another name are refused.
+
+For `.tsx`, `.jsx`, `.js`, `.mjs` and `.cjs`, JSX before the end of a range is refused with `unsupported source context: JSX
+before the range`: JSX text (including apostrophes) is not ordinary JS lexical
+context. JSX only after a range is allowed; a pure helper above a component can
+be extracted, including after normal React imports. For `.tsx`/`.jsx` inputs the
+range must also begin at brace depth zero in every valid lexical reading.
+Neither a nested helper nor function-looking JSX text can be promoted into an
+original. The lexer uses bounded nesting/work/branch counts and fails closed
+when source context is too complex. A helper below a component is refused. In `.ts`, `.mts` and `.cts`, angle
+assertions such as `<T>x` are not treated as JSX.
+
+JS/TS source files with legacy `<!--`/`-->` markers outside strings, template
+text or comments are unsupported. Raw U+2028/U+2029 outside strings/template
+text (including in comments) are also unsupported; ordinary LF/CRLF is fine.
+When JSX prevents ordinary lexing of a later suffix, these special markers in
+that suffix are conservatively unsupported regardless of quoting.
+
+## Installed package allowlist
+
+Optional TS/JS field **`"packages": ["lodash", "luxon", "lodash/fp"]`** grants
+exact, case-sensitive module specifiers (at most 32, no duplicates, paths,
+`..`, URLs, built-ins or wildcards). Omission means no packages. Listing
+`lodash` does **not** authorize `lodash/fp`, or vice versa. SQL accepts only an
+empty list. Both original and candidate snippets have the same capabilities.
+
+```json
+{
+  "version": 1,
+  "language": "js",
+  "packages": ["lodash"],
+  "original": {"code": "import _ from 'lodash'; function f(xs) { return _.sum(xs); }", "entry": "f"},
+  "candidates": [],
+  "inputs": {"cases": [{"args": [[1, 2, 3]]}], "types": [{"type": "array", "items": {"type": "number", "domain": "integer"}}]}
+}
+```
+
+Set `repo` in the manifest or **`--repo /path/to/target`** on the CLI (overrides
+`repo`). Otherwise package resolution starts at the CLI's current directory.
+Node's own CommonJS resolution is used from that directory, including hoisted
+and symlinked installs and package exports. A self-reference resolving to the
+target repository (or its ancestor) is refused rather than granting that tree. The CLI **never installs or downloads**.
+Missing packages/dependencies return exit **6** naming the package. The original
+cannot execute an unlisted import/require (exit **4**); an unlisted candidate
+is marked failed **before that candidate runs**, with a named refusal reason.
+Literal `require('name')`, static default imports, named imports (including
+`as` aliases), namespace imports and side-effect imports are supported. Imports
+are lowered to the resolved CommonJS exports in the snippet's realm; exports,
+ESM-only packages, combined default/named bindings, dynamic/computed module
+requests and escaped identifiers are unsupported. Module operations in template
+substitutions are conservatively refused. This is not a general application
+module loader, TS transpiler or Node API grant.
+
+Installed package code is evaluated in the worker's own realm and cached once
+per worker, **before checks/timing**, including when a snippet calls require
+inside its function. Mocks remain realm-local and work with package callbacks.
+Packages must be pure and deterministic. Internal static CommonJS requests are
+resolved by Node ahead of evaluation and restricted to the resolved dependency
+closure. Optional missing dependencies and unsupported built-ins throw locally;
+a package that requires them cannot load. Computed internal requests are refused
+locally. Native `.node` files, `binding.gyp`, and packages declaring install or
+postinstall hooks are refused (exit **6**, `native addon not supported`). No
+lifecycle scripts run. Bounds: 128 dependency roots, 30,000 scanned files,
+4,096 loaded modules and 16 MiB of module source or lockfile bytes (the existing
+8 MiB worker protocol limit can refuse a large serialized graph earlier).
+
+`report.packages` records every allowlisted specifier and resolved transitive
+package's `name`, `version`, canonical `root`, `dependency` flag and
+`lockfile_hash`. The nearest target/ancestor lockfile is selected in order
+`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`; its SHA-256 and canonical path
+are reported, or null if absent. `read_allowlist` lists only canonical files:
+source files initialized by a bounded isolated package-preload worker, their
+`package.json` metadata, and the lockfile. Node receives one `--allow-fs-read`
+grant per file; Seatbelt adds the same literal files, never package trees.
+Unreferenced dependencies (including optional installs) are not visited or granted.
+The sealed plan may also contain statically discovered lazy CommonJS modules;
+they execute from those in-memory sources without gaining filesystem access.
+An unresolved/unsupported speculative require is refused only if actually loaded.
+`__filename` and `__dirname` inside packages are root-relative, not install paths.
+Existing harness/variant and runtime/system startup allowances are
+unchanged; network and writes remain denied. Trusted repo formatting/checking
+uses its existing separate copied-repo profile, not candidate capabilities.
+
+Cache identity includes exact requested names, all resolved package versions
+and roots, the lockfile hash, and `module_graph_hash` (SHA-256 of the resolved
+module sources and edges, including valid discoverable lazy modules). Editing
+installed source invalidates cached timings even without a version/lockfile bump.
+Packages are read-only, caller-trusted installed inputs: do not modify them or
+the lockfile during a run.

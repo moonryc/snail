@@ -1,0 +1,96 @@
+# Changelog
+
+## 1.2.0
+
+- Renamed from codeopt to snail. Crate, binary, commands, environment variables,
+  scratch/template prefixes and local file identifiers use the new name.
+- Default the local usage journal to `$XDG_STATE_HOME/snail/usage.jsonl`, falling
+  back to `~/.local/state/snail/usage.jsonl`; `SNAIL_USAGE_LOG` overrides it and
+  `off` disables it. Old environment variables are not aliases.
+- For this release, stale-clone cleanup also recognizes the legacy
+  `codeopt_run_` prefix, with the same exact-name, same-owner, no-connections and
+  older-than-one-hour guards. New clones always use `snail_run_`.
+- Prepare standalone public documentation and generic fixtures; keep private
+  code in private workdirs.
+
+- Review hardening: preserve TS diagnostics and ordinary module-named properties;
+  bind package caches to source contents; defer unused require-discovery errors;
+  use relative package filenames, named built-in errors and exact-file read grants.
+
+- Add exact TS/JS `packages` capabilities and `--repo`: resolve installed packages
+  and dependency closures using Node without installing or executing package code
+  during resolution. Load CommonJS packages once per realm-local worker before
+  timing; retain mocks, timezone checks and the no-network/no-write boundaries.
+- Report versions, resolved roots, lockfile SHA-256 and exact package read grants;
+  include package provenance in cache identity. Refuse missing, native and
+  install-built packages and unlisted module requests before submitted code runs.
+- Add pinned test-only lodash/luxon fixtures with lifecycle scripts disabled.
+- Document Prettier ancestor config search through `/`, matching native Prettier.
+- Diagnose missing Node with the searched PATH entry count; doctor skips the
+  dependent sandbox check rather than reporting a second failure.
+
+## codeopt 1.1.0
+
+- Resolve Prettier config/overrides/editorconfig with the real repository path;
+  explicitly skip/refuse ignored candidates, preserve bounded sanitized failure
+  diagnostics, and document deterministic formatting as a requirement.
+- Give scratch DROP its own 30-second forced-checkpoint budget while retaining
+  the 500 ms lock timeout, ordinary non-FORCE semantics and existing retry.
+  Prevent same-process scratch-name collisions on repeated wall-clock ticks.
+
+- Format every TS/JS candidate with detected repo Prettier before correctness,
+  style, cache and timing checks. Refuse formatter failures; stdout winners are
+  exactly the measured formatted bytes. Formatting uses the same no-network,
+  copied-repository trusted-tool profile and preserves the original repository.
+
+- Protect source/manifest inodes; include held-lock read-only regressions. Reset per-record dropped counts using race-safe
+  acknowledgements in existing lock metadata.
+
+- Reject nonlive lexical source ranges and unrelated overloads; protect source
+  and manifest inodes from all usage targets. Completed test reports require
+  exact size coverage; positive winner tests run precise, separate from budget tests.
+
+- Add `snail init --lang ts|sql`, stdout or contained atomic `--out`, optional
+  read-only source ranges, and conservative simple parameter scaffolding.
+- Document unsalted usage-hash privacy limits; retry journal lock contention for
+  ~50 ms and report dropped records since the prior successful append in the next successful entry.
+
+- Quick-mode regression tests now accept safe, explicitly budget-limited runs
+  instead of requiring exactly three samples under host load; correctness and
+  unverified-winner refusals remain asserted.
+
+- Accept read-only `code_file` inclusive line ranges for original/candidates,
+  with file-hash/range report provenance and strict one-function/statement gates.
+  `--manifest FILE` resolves ranges against the manifest directory.
+
+- Add bounded `snail doctor [--pg-url URL] [--json]` readiness checks (exit 7).
+- Add opt-out, private, size-capped local metadata-only usage journaling; no
+  source, paths, names, URLs or error text. Logging never changes the exit code.
+
+## codeopt 1.0.0
+
+The five v1 implementation steps, shipped together as the first stable CLI:
+
+1. **Manifest and reports:** strict JSON manifest v1, fixed exit codes, required
+   workdir, deterministic hashing, atomic contained reports, code-only stdout
+   and pure largest-size gain selection (>=10% and >=1 µs, with small-size guards).
+2. **TS/JS execution:** macOS Seatbelt + official Node 24+ permission boundary,
+   deterministic explicit/generated typed checks, sync/async/error/mock equality,
+   fresh per-batch inputs, every timed output checked, calibrated timing,
+   same-context post-checks and copied-repository style checks. Added recursive
+   optional/nullable and nested-array correctness coverage and scalar freshness.
+3. **PostgreSQL:** caller-provisioned tool-only templates, isolated scratch clones,
+   allowlisted SQL, rollback-only evaluation, exact NULL/type/state comparisons,
+   peer ordering, long-array checks, owned signal cleanup, scoped stale cleanup,
+   plaintext-remote opt-in and SQL timing/EXPLAIN reports.
+4. **Known fixes and diagnostics:** conservative async-loop/batch, keyset and
+   IN-to-ANY proposals, ordinary untrusted-candidate checks, binding adapters,
+   opt-outs and readable first-difference paths. Public runnable fixtures.
+5. **Quick/cache/release:** shared quick wall budget with exploratory verdicts,
+   complete-round retention and mandatory checks; 2 ms exploratory sample targets;
+   contained atomic hash/timing-only cache with precise-to-quick reuse, explicit
+   precise timing opt-in, no-cache/clear-cache flags, SQL data fingerprints and
+   bounded LRU; statement-boundary matcher fix, hashed bounded diagnostics,
+   correctness-not-winner regression assertions; discovered/count-reconciled test
+   groups with parallel isolated refusals and serial timing/DB work; quick start,
+   stable version string and release documentation. No release tag is created.

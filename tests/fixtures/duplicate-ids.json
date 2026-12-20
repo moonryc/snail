@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "language": "ts",
+  "original": {
+    "code": "function sum(xs: number[]): number { return xs.reduce((a, x) => a + x, 0); }",
+    "entry": "sum"
+  },
+  "candidates": [
+    {
+      "id": "loop",
+      "code": "function sum(xs: number[]): number { let total = 0; for (const x of xs) total += x; return total; }",
+      "source": "agent"
+    },
+    {
+      "id": "loop",
+      "code": "function sum(xs: number[]): number { let total = 0; for (const x of xs) total += x; return total; }",
+      "source": "agent"
+    }
+  ],
+  "inputs": {
+    "cases": [
+      {
+        "name": "empty",
+        "args": [
+          []
+        ]
+      },
+      {
+        "name": "mixed",
+        "args": [
+          [
+            1,
+            -2,
+            3
+          ]
+        ]
+      }
+    ],
+    "generated_sizes": [
+      10,
+      1000,
+      100000
+    ]
+  },
+  "runtime": {
+    "node": "22"
+  },
+  "thresholds": {
+    "min_relative_gain": 0.1,
+    "min_absolute_gain_us": 1.0
+  }
+}

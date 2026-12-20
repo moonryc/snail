@@ -1,0 +1,67 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      SNAIL_TEST_PRETTIER_PACKAGE: ${{ github.workspace }}/tests/tools/node_modules/prettier
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Provision pinned real Prettier test fixture (no lifecycle scripts)
+        run: npm ci --prefix tests/tools --ignore-scripts --no-audit --no-fund
+      - name: Provision pinned package fixture (test setup only, no lifecycle scripts)
+        run: npm ci --prefix tests/package-fixture --ignore-scripts --no-audit --no-fund
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fetch --locked
+      - run: cargo fmt --check
+      - run: cargo build --locked --offline
+      - run: cargo clippy --locked --offline --all-targets -- -D warnings
+      - run: python3 scripts/test.py
+      - name: Retain failed test evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-test-logs
+          path: target/test-groups/*.log
+          retention-days: 7
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18-bookworm
+        env:
+          POSTGRES_PASSWORD: snail_ci_fixture_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      SNAIL_TEST_PG_DIAGNOSTICS: '1'
+      SNAIL_TEST_PG_URL: postgres://postgres:snail_ci_fixture_only@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fetch --locked
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --offline --all-targets -- -D warnings
+      # Seatbelt unit tests belong to the macOS job; Linux exercises SQL here.
+      - run: cargo test --locked --offline --lib sql::tests
+      - run: cargo test --locked --offline --test postgres --test postgres_review --test known_fixes --test cache -- --nocapture
+      - run: cargo build --locked --offline

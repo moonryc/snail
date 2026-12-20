@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "language": "js",
+  "original": {
+    "code": "function sum() { return <div>Hello</div>; }",
+    "entry": "sum"
+  },
+  "candidates": [],
+  "inputs": {
+    "cases": [
+      {
+        "name": "empty",
+        "args": [
+          []
+        ]
+      },
+      {
+        "name": "mixed",
+        "args": [
+          [
+            1,
+            -2,
+            3
+          ]
+        ]
+      }
+    ]
+  }
+}

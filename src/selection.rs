@@ -1,0 +1,507 @@
+//! Pure selection seam: no execution, I/O, clocks, or randomness.
+use serde::{Deserialize, Serialize};
+
+use crate::manifest::Thresholds;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConfidenceRange {
+    pub lower: f64,
+    pub upper: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Timing {
+    pub size: u64,
+    pub median_us: f64,
+    pub confidence_us: ConfidenceRange,
+}
+
+#[derive(Debug)]
+pub struct Evaluation {
+    pub id: String,
+    pub passed: bool,
+    pub timings: Vec<Timing>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Decision {
+    pub winner: String,
+    pub reason: String,
+}
+
+impl Decision {
+    pub fn original(reason: &str) -> Self {
+        Self {
+            winner: "original".to_owned(),
+            reason: reason.to_owned(),
+        }
+    }
+}
+
+fn valid_timings(timings: &[Timing]) -> bool {
+    !timings.is_empty()
+        && timings.windows(2).all(|w| w[0].size < w[1].size)
+        && timings.iter().all(|t| {
+            t.size > 0
+                && t.median_us.is_finite()
+                && t.median_us > 0.0
+                && t.confidence_us.lower.is_finite()
+                && t.confidence_us.upper.is_finite()
+                && t.confidence_us.lower >= 0.0
+                && t.confidence_us.lower <= t.median_us
+                && t.median_us <= t.confidence_us.upper
+        })
+}
+
+/// Fixed relative small-size allowance, paired with the absolute gain floor.
+pub const MAX_SMALL_SIZE_REGRESSION: f64 = 0.05;
+
+/// Relative numerical tolerance for inclusive timing comparisons, not permission
+/// to lower the manifest's plan floors. Scaling to the compared gains avoids
+/// making the absolute floor depend on the baseline's magnitude.
+const COMPARISON_RELATIVE_TOLERANCE: f64 = 1e-9;
+
+fn at_least(actual: f64, required: f64) -> bool {
+    actual >= required
+        || required - actual <= actual.abs().max(required.abs()) * COMPARISON_RELATIVE_TOLERANCE
+}
+
+/// One qualification path for selection and diagnostic explanations. An absolute
+/// allowance prevents tiny, relatively large regressions from rejecting wins.
+fn qualification_failure(
+    original: &[Timing],
+    candidate: &Evaluation,
+    thresholds: Thresholds,
+) -> Option<String> {
+    if !thresholds.is_valid() || !valid_timings(original) {
+        return Some("baseline timings or thresholds invalid/unavailable".to_owned());
+    }
+    if !candidate.passed {
+        return Some("candidate failed correctness, style, or sampling".to_owned());
+    }
+    if candidate.id.trim().is_empty() || candidate.id == "original" {
+        return Some("invalid candidate id".to_owned());
+    }
+    if !valid_timings(&candidate.timings)
+        || candidate.timings.len() != original.len()
+        || original
+            .iter()
+            .zip(&candidate.timings)
+            .any(|(b, t)| b.size != t.size)
+    {
+        return Some("incomplete, invalid, or mismatched timings".to_owned());
+    }
+    for (base, measured) in original
+        .iter()
+        .zip(&candidate.timings)
+        .take(original.len() - 1)
+    {
+        let regression = measured.median_us - base.median_us;
+        if !at_least(
+            base.median_us * (1.0 + MAX_SMALL_SIZE_REGRESSION),
+            measured.median_us,
+        ) && !at_least(thresholds.min_absolute_gain_us, regression)
+        {
+            return Some(format!(
+                "regression at size {}: +{:.3} us (+{:.2}%) exceeds 5% AND {:.3} us",
+                base.size,
+                regression,
+                regression / base.median_us * 100.0,
+                thresholds.min_absolute_gain_us
+            ));
+        }
+    }
+    let base = original.last().unwrap(); // Nonempty, valid, matching sets above.
+    let measured = candidate.timings.last().unwrap();
+    let gain = base.median_us - measured.median_us;
+    if base.median_us < thresholds.min_absolute_gain_us
+        && measured.median_us < thresholds.min_absolute_gain_us
+    {
+        return Some(format!(
+            "largest size below the measurable floor ({:.3} us); no speedup verdict",
+            thresholds.min_absolute_gain_us
+        ));
+    }
+    if gain <= 0.0 {
+        return Some(if gain == 0.0 {
+            "largest size: no measured speedup".to_owned()
+        } else {
+            format!(
+                "largest size: {:.2}× slower ({:+.2}% time)",
+                measured.median_us / base.median_us,
+                (measured.median_us / base.median_us - 1.0) * 100.0
+            )
+        });
+    }
+    if !at_least(gain, base.median_us * thresholds.min_relative_gain) {
+        return Some(format!(
+            "largest size gain {:.2}% < {:.2}%",
+            gain / base.median_us * 100.0,
+            thresholds.min_relative_gain * 100.0
+        ));
+    }
+    if !at_least(gain, thresholds.min_absolute_gain_us) {
+        return Some(format!(
+            "largest size gain {:.3} us < {:.3} us",
+            gain, thresholds.min_absolute_gain_us
+        ));
+    }
+    None
+}
+
+/// Explain a non-winner using exactly the selector's qualification predicates.
+/// Failed execution's more specific diagnostic may be supplied by the caller.
+pub fn not_selected_reason(
+    original: &[Timing],
+    candidate: &Evaluation,
+    thresholds: Thresholds,
+    decision: &Decision,
+) -> Option<String> {
+    if candidate.id == decision.winner {
+        return None;
+    }
+    qualification_failure(original, candidate, thresholds).or_else(|| {
+        Some(if decision.winner == "original" {
+            format!("selection unavailable: {}", decision.reason)
+        } else {
+            format!(
+                "slower than winner {} at largest size, or tied and later in manifest order",
+                decision.winner
+            )
+        })
+    })
+}
+
+/// Require both median gains at the largest size, inclusively. A smaller-size
+/// regression disqualifies only when BOTH >5% and >min_absolute_gain_us.
+/// Confidence intervals are descriptive, not a significance gate. Among
+/// qualifiers, lowest largest-size median wins; manifest order breaks ties.
+pub fn select(original: &[Timing], candidates: &[Evaluation], thresholds: Thresholds) -> Decision {
+    if !thresholds.is_valid() || !valid_timings(original) {
+        return Decision::original("invalid_baseline_or_thresholds");
+    }
+    let mut winner = None;
+    let mut best_largest_median = f64::INFINITY;
+    for candidate in candidates {
+        if qualification_failure(original, candidate, thresholds).is_some() {
+            continue;
+        }
+        let largest_median = candidate.timings.last().unwrap().median_us;
+        if largest_median < best_largest_median {
+            winner = Some(candidate.id.clone());
+            best_largest_median = largest_median;
+        }
+    }
+    match winner {
+        Some(winner) => Decision {
+            winner,
+            reason: "gain_thresholds_met_at_largest_size".to_owned(),
+        },
+        None => Decision::original("no_qualifying_candidate"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn timings(medians: [f64; 3]) -> Vec<Timing> {
+        medians
+            .into_iter()
+            .enumerate()
+            .map(|(i, median)| Timing {
+                size: 10_u64.pow(i as u32 + 1),
+                median_us: median,
+                confidence_us: ConfidenceRange {
+                    lower: median * 0.9,
+                    upper: median * 1.1,
+                },
+            })
+            .collect()
+    }
+
+    fn candidate(id: &str, medians: [f64; 3]) -> Evaluation {
+        Evaluation {
+            id: id.to_owned(),
+            passed: true,
+            timings: timings(medians),
+        }
+    }
+
+    fn choose(candidates: &[Evaluation]) -> Decision {
+        select(
+            &timings([100.0, 200.0, 300.0]),
+            candidates,
+            Thresholds::default(),
+        )
+    }
+
+    #[test]
+    fn slowdown_and_noise_are_not_negative_percent_gains() {
+        for (a, b, expected) in [
+            (0.2, 0.45, "below the measurable floor"),
+            (10.0, 22.4, "2.24× slower"),
+            (10.0, 10.0, "no measured speedup"),
+        ] {
+            let base = timings([10.0, 10.0, a]);
+            let rewrite = candidate("rewrite", [10.0, 10.0, b]);
+            let decision = select(&base, std::slice::from_ref(&rewrite), Thresholds::default());
+            let reason =
+                not_selected_reason(&base, &rewrite, Thresholds::default(), &decision).unwrap();
+            assert!(reason.contains(expected), "{reason}");
+            assert!(!reason.contains("gain -"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn exact_threshold_is_inclusive() {
+        assert_eq!(choose(&[candidate("a", [90.0, 180.0, 270.0])]).winner, "a");
+    }
+
+    #[test]
+    fn fractional_threshold_boundaries_are_inclusive_but_not_materially_lower() {
+        for (baseline, rewritten, expected) in [
+            (10.1, 9.09, "a"),           // exactly 10%, just over 1us
+            (3.3, 2.3, "a"),             // exactly 1us, over 10%
+            (10.1, 9.09001, "original"), // below relative floor beyond roundoff
+            (3.3, 2.30001, "original"),  // below absolute floor beyond roundoff
+        ] {
+            assert_eq!(
+                select(
+                    &timings([baseline; 3]),
+                    &[candidate("a", [rewritten; 3])],
+                    Thresholds::default()
+                )
+                .winner,
+                expected,
+                "{baseline} -> {rewritten}"
+            );
+        }
+    }
+
+    #[test]
+    fn largest_size_only_win_is_selected() {
+        let decision = choose(&[candidate("a", [100.0, 205.0, 6.0])]);
+        assert_eq!(decision.winner, "a");
+        assert_eq!(decision.reason, "gain_thresholds_met_at_largest_size");
+    }
+
+    #[test]
+    fn smaller_sizes_accept_relative_or_absolute_allowance() {
+        assert_eq!(choose(&[candidate("a", [105.0, 210.0, 6.0])]).winner, "a");
+        for medians in [[105.001, 200.0, 6.0], [100.0, 210.001, 6.0]] {
+            assert_eq!(choose(&[candidate("a", medians)]).winner, "original");
+        }
+    }
+
+    #[test]
+    fn hand_measured_dedupe_win_allows_sub_microsecond_small_regression() {
+        let mut base = timings([0.49, 106.0, 8078.0]);
+        let mut rewrite = candidate("set", [1.35, 34.6, 473.0]);
+        for (b, size) in base.iter_mut().zip([10, 1000, 10000]) {
+            b.size = size;
+        }
+        for (t, size) in rewrite.timings.iter_mut().zip([10, 1000, 10000]) {
+            t.size = size;
+        }
+        let decision = select(&base, std::slice::from_ref(&rewrite), Thresholds::default());
+        assert_eq!(decision.winner, "set");
+        assert_eq!(
+            not_selected_reason(&base, &rewrite, Thresholds::default(), &decision),
+            None
+        );
+    }
+
+    #[test]
+    fn two_microseconds_and_fifty_percent_small_regression_still_loses() {
+        let base = timings([4.0, 106.0, 8078.0]);
+        let rewrite = candidate("set", [6.0, 34.6, 473.0]);
+        let decision = select(&base, std::slice::from_ref(&rewrite), Thresholds::default());
+        assert_eq!(decision.winner, "original");
+        let reason =
+            not_selected_reason(&base, &rewrite, Thresholds::default(), &decision).unwrap();
+        assert!(
+            reason.contains("regression at size 10: +2.000 us (+50.00%)"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn absolute_regression_allowance_is_inclusive_configured_and_tolerant() {
+        for (base, rewrite, allowance, winner) in [
+            (1.0, 2.0, 1.0, "a"),
+            (3.3, 4.3, 1.0, "a"),
+            (3.3, 4.30001, 1.0, "original"),
+            (4.0, 6.0, 2.0, "a"),
+            (4.0, 6.00001, 2.0, "original"),
+        ] {
+            let decision = select(
+                &timings([base, 100.0, 300.0]),
+                &[candidate("a", [rewrite, 100.0, 200.0])],
+                Thresholds {
+                    min_relative_gain: 0.1,
+                    min_absolute_gain_us: allowance,
+                },
+            );
+            assert_eq!(
+                decision.winner, winner,
+                "{base} -> {rewrite}, allowance {allowance}"
+            );
+        }
+    }
+
+    #[test]
+    fn losers_have_specific_gain_or_winner_reasons() {
+        let base = timings([100.0, 200.0, 300.0]);
+        let insufficient = candidate("low-gain", [100.0, 200.0, 287.4]);
+        let decision = select(
+            &base,
+            std::slice::from_ref(&insufficient),
+            Thresholds::default(),
+        );
+        assert_eq!(
+            not_selected_reason(&base, &insufficient, Thresholds::default(), &decision).unwrap(),
+            "largest size gain 4.20% < 10.00%"
+        );
+        let small = timings([1.0; 3]);
+        let insufficient = candidate("low-absolute-gain", [0.5; 3]);
+        let decision = select(
+            &small,
+            std::slice::from_ref(&insufficient),
+            Thresholds::default(),
+        );
+        assert!(
+            not_selected_reason(&small, &insufficient, Thresholds::default(), &decision)
+                .unwrap()
+                .contains("0.500 us < 1.000 us")
+        );
+        let fast = candidate("fast", [10.0, 20.0, 100.0]);
+        let slower = candidate("slower", [10.0, 20.0, 200.0]);
+        let decision = select(&base, &[fast], Thresholds::default());
+        assert!(
+            not_selected_reason(&base, &slower, Thresholds::default(), &decision)
+                .unwrap()
+                .contains("slower than winner fast")
+        );
+    }
+
+    #[test]
+    fn smaller_gains_cannot_replace_largest_size_gain_floor() {
+        assert_eq!(
+            choose(&[candidate("a", [1.0, 2.0, 271.0])]).winner,
+            "original"
+        );
+    }
+
+    #[test]
+    fn single_supplied_size_is_the_largest_size() {
+        let base = timings([100.0; 3]);
+        let mut rewrite = candidate("a", [90.0; 3]);
+        rewrite.timings.truncate(1);
+        assert_eq!(
+            select(&base[..1], &[rewrite], Thresholds::default()).winner,
+            "a"
+        );
+    }
+
+    #[test]
+    fn requires_absolute_gain_too() {
+        assert_eq!(
+            select(
+                &timings([1.0; 3]),
+                &[candidate("a", [0.5; 3])],
+                Thresholds::default()
+            )
+            .winner,
+            "original"
+        );
+        let thresholds = Thresholds {
+            min_relative_gain: 0.10,
+            min_absolute_gain_us: 1.0,
+        };
+        assert_eq!(
+            select(&timings([10.0; 3]), &[candidate("a", [9.0; 3])], thresholds).winner,
+            "a"
+        );
+    }
+
+    #[test]
+    fn failed_and_empty_keep_original() {
+        assert_eq!(choose(&[]).winner, "original");
+        let mut failed = candidate("a", [1.0; 3]);
+        failed.passed = false;
+        assert_eq!(choose(&[failed]).winner, "original");
+    }
+
+    #[test]
+    fn fastest_largest_size_wins_and_ties_keep_first() {
+        assert_eq!(
+            choose(&[
+                candidate("a", [50.0, 80.0, 200.0]),
+                candidate("b", [80.0, 100.0, 190.0]),
+                candidate("c", [10.0, 20.0, 190.0])
+            ])
+            .winner,
+            "b"
+        );
+    }
+
+    #[test]
+    fn invalid_or_mismatched_measurements_never_win() {
+        for median in [f64::NAN, f64::INFINITY, -1.0, 0.0] {
+            assert_eq!(choose(&[candidate("a", [median; 3])]).winner, "original");
+        }
+        let mut bad = candidate("a", [1.0; 3]);
+        bad.timings.pop();
+        assert_eq!(choose(&[bad]).winner, "original");
+        let mut bad = candidate("a", [1.0; 3]);
+        bad.timings[0].size = 2;
+        assert_eq!(choose(&[bad]).winner, "original");
+        let mut bad = candidate("a", [1.0; 3]);
+        bad.timings[0].confidence_us.lower = 2.0;
+        assert_eq!(choose(&[bad]).winner, "original");
+        let mut bad = candidate("a", [1.0; 3]);
+        bad.timings[0].confidence_us.upper = f64::INFINITY;
+        assert_eq!(choose(&[bad]).winner, "original");
+    }
+
+    #[test]
+    fn invalid_baseline_or_thresholds_keep_original() {
+        assert_eq!(select(&[], &[], Thresholds::default()).winner, "original");
+        assert_eq!(
+            select(&timings([f64::NAN; 3]), &[], Thresholds::default()).reason,
+            "invalid_baseline_or_thresholds"
+        );
+        assert_eq!(
+            select(
+                &timings([100.0; 3]),
+                &[candidate("a", [1.0; 3])],
+                Thresholds {
+                    min_relative_gain: f64::NAN,
+                    min_absolute_gain_us: 1.0
+                }
+            )
+            .winner,
+            "original"
+        );
+    }
+
+    #[test]
+    fn lower_thresholds_cannot_bypass_plan_floors() {
+        for thresholds in [
+            Thresholds {
+                min_relative_gain: 0.0,
+                min_absolute_gain_us: 1.0,
+            },
+            Thresholds {
+                min_relative_gain: 0.1,
+                min_absolute_gain_us: 0.0,
+            },
+        ] {
+            assert_eq!(
+                select(&timings([10.0; 3]), &[candidate("a", [1.0; 3])], thresholds).reason,
+                "invalid_baseline_or_thresholds"
+            );
+        }
+    }
+}

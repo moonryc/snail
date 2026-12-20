@@ -1,0 +1,321 @@
+# PostgreSQL candidates (step 3)
+
+SQL runs on Linux or macOS; it does not need Node or Seatbelt. Supply an existing,
+**caller-controlled, trusted** PostgreSQL server. snail never starts/stops a
+server, installs anything, connects to a discovery service, terminates sessions,
+or reads an application's database. Its network client connects only to the
+server(s) explicitly named in `--pg-url`.
+
+## Template provisioning and lifecycle
+
+Use a **dedicated LOGIN CREATEDB role without superuser** for both import and
+execution, owning only its tool-only templates/clones. For example, an
+administrator can provision `CREATE ROLE snail LOGIN CREATEDB NOSUPERUSER
+NOCREATEROLE NOREPLICATION NOBYPASSRLS;` and set its login secret separately.
+Do not benchmark as postgres/superuser: privilege restrictions are defense in
+depth in addition to the query allowlist. The disposable test fixture's postgres
+account is not a production role recommendation.
+Do not give it access to unrelated application databases. PostgreSQL database
+cloning needs an administrative connection to a maintenance database (usually
+`postgres`), not to the template. The current synchronous client uses `NoTls`:
+only explicit localhost/127.0.0.1/::1 addresses or a Unix socket are accepted by
+default (every multi-host/hostaddr entry is checked). Use a local disposable
+server or an explicitly established encrypted tunnel. Non-local hosts are
+refused **before connecting** unless `--pg-allow-remote-plaintext` is supplied.
+That flag knowingly permits unencrypted login credentials, parameters and rows
+on the network; it does not enable TLS. URLs requiring TLS fail closed; native
+TLS support is deferred. URLs/passwords are
+not included in reports or connection errors. Command-line arguments may still
+be visible to other local processes; protect your host and credentials.
+
+```sh
+# Only if YOU want a local throwaway test server (not done by snail):
+docker run --rm -d --name snail-pg-test -p 55432:5432 \
+  -e POSTGRES_PASSWORD=snail_fixture_only postgres:18-bookworm
+export PG_URL=postgres://postgres:snail_fixture_only@localhost:55432/postgres
+
+# Explicit, once per data revision. Only trusted, transaction-compatible plain
+# SQL is accepted: CREATE TABLE / INSERT / COPY-less SQL data scripts, optional
+# DROP TABLE IF EXISTS for refresh. Not psql \commands or pg_restore archives.
+snail --workdir ./run --pg-url "$PG_URL" pg-template \
+  --template snail_tpl_orders --from ./public-fixture.sql
+
+snail --workdir ./run --report report.json --mode quick \
+  --pg-url "$PG_URL" < orders-candidates.json
+# stdout: SQL only; report: ./run/report.json
+# When you are finished with your throwaway test server:
+docker stop snail-pg-test
+```
+
+The import subcommand creates only `snail_tpl_<name>` (lowercase ASCII letters,
+digits and underscores, maximum 63 bytes), and marks it with database comment
+`snail tool-only template v1`. It refuses to overwrite an unmarked database.
+An explicit refresh applies the supplied script in a transaction on the marked
+template; include your schema/data replacement SQL. Failed refresh rolls back,
+leaving the previous template intact. A failed initial import drops its new DB.
+The dump is **trusted schema/data input**, not an untrusted candidate. An AST
+allowlist permits only public CREATE TABLE/INDEX, INSERT, SELECT and DROP
+TABLE/INDEX with the safe expression subset (plus generate_series for fixtures).
+Database/role/server management, transaction/session control, external I/O and
+arbitrary functions are refused before connecting. Defaults/DDL remain trusted
+input; supply transaction-compatible replacement schema/data, not application
+migrations. This is not a general pg_dump/psql restore frontend.
+
+Before import/refresh and before every run, snail checks `pg_stat_activity` for
+connections to the template. If any exist, it refuses and asks you to close them.
+It never calls `pg_terminate_backend`, DROP ... FORCE, or disconnects other users.
+PostgreSQL's own CREATE DATABASE check closes the inspection/clone race safely.
+
+Every evaluation creates a unique `snail_run_<pid>_<nanoseconds>` database
+using `CREATE DATABASE ... TEMPLATE`, connects only to that clone, validates
+relations, then ANALYZEs it before preparing/evaluating candidates. Normal
+completion, prepare/validation failure, SQL timeout and report-independent error
+paths close the owned connection and DROP the clone. SIGINT/SIGTERM are handled:
+a signal-safe notification wakes an ordinary thread, which cancels only the
+owned query (never terminates a session); normal unwinding rolls back, closes
+the owned connection and drops its clone, then exits 130/143 without winner code.
+Maintenance cleanup is never a cancellation target. Scratch `DROP DATABASE`
+forces a PostgreSQL checkpoint, so its separate statement timeout is 30 seconds;
+its lock timeout remains 500 ms and it never uses `FORCE` or terminates sessions.
+The existing destructor retry remains. Query statement limits are unchanged.
+Explicit cleanup failure returns exit 6 instead. `--pg-progress` optionally emits the owned scratch
+creation/readiness event on stderr for lifecycle monitoring; stdout stays code.
+
+At SQL startup (evaluation or template refresh), stale cleanup considers only
+current-role-owned `snail_run_<decimal-pid>_<decimal-nanoseconds>` names,
+with an encoded creation timestamp more than one hour old and **no connections**.
+The `snail_run_` namespace is reserved for tool clones. PostgreSQL DROP without
+FORCE rechecks connections, so a connection/lock race preserves the database.
+Malformed names, other prefixes, other owners, active and recent clones are
+untouched. SIGKILL, crashes, network loss/server failure or lost DROP permission
+can still leave a clone; inspect it manually or let the bounded-scope startup
+sweep remove it after an hour. There is no broad janitor or forced disconnect.
+
+## Manifest
+
+SQL requires `postgres` and a `--pg-url`. `original.entry` must be omitted/null.
+`inputs.cases` is still required; it supplies explicit typed positional values.
+`inputs.seed` works as for TS/JS. SQL uses its own scales/types, not
+`inputs.generated_sizes`, `inputs.types`, `repo` tooling or mocks.
+
+```json
+{
+  "version": 1,
+  "language": "sql",
+  "original": {"code": "SELECT id FROM orders WHERE id > $1 ORDER BY id LIMIT 10"},
+  "candidates": [],
+  "inputs": {"cases": [{"args": [0]}, {"args": [50]}], "seed": 42},
+  "postgres": {
+    "template": "snail_tpl_orders",
+    "writing": false,
+    "parameters": [{"type": "int"}],
+    "scales": [
+      {"size": 100, "args": [100], "jitter": [10]},
+      {"size": 1000, "args": [1000], "jitter": [10]},
+      {"size": 90000, "args": [90000], "jitter": [10]}
+    ],
+    "statement_timeout_ms": 500
+  }
+}
+```
+
+Exactly three scales, strictly increasing positive `size` labels. You define
+what grows: offset, tenant size, date-range endpoint, LIMIT, etc. The template's
+physical data is fixed for the entire run; snail never silently resizes it.
+`args` gives one base value per parameter for that scale, and `jitter` gives one
+nonnegative integer per parameter (at most 1,000,000). Every batch/call mixes the
+seed, batch, call and argument positions independently. Numeric jitter adds a
+seeded integer in `[0,jitter]` to an **integer** base; text jitter appends a seeded
+`_<integer>` suffix; timestamptz/date jitter adds seconds to an RFC3339 base.
+Array/boolean parameters use jitter 0. At least one parameter per nonempty scale
+must have positive, valid jitter. Zero-parameter queries are allowed but of
+course cannot receive fresh parameters. Small domains may repeat generated
+values; generation is not a proof of uniqueness or exhaustive coverage.
+
+The shared scalar/array description grammar is extended for SQL, under
+`postgres.parameters` (strict objects; depth at most five, at most 16 parameters):
+
+```text
+{"type":"int"} | {"type":"bigint"} | {"type":"numeric"}
+| {"type":"text"} | {"type":"timestamptz"}
+| {"type":"number"} | {"type":"string"} | {"type":"boolean"} | {"type":"date"}
+| {"type":"array","items": <scalar-or-nullable-scalar>}
+| {"type":"nullable","items": <description>}
+```
+
+Aliases: number = float8, string = text, date = timestamptz. `int` is signed
+32-bit; bigint signed 64-bit (use decimal JSON strings beyond exact JSON-number
+precision). Numeric accepts finite numbers or decimal strings of at most 256
+bytes; **strings preserve decimal precision**. Text is exact UTF-8, no NUL,
+maximum 64 KiB. Timestamps are typed PostgreSQL strings; generated cases include
+leap day and both UTC instants of US DST fall overlap, plus the spring gap edges.
+Nullable wraps any supported type and generates SQL NULL. Arrays are one-level,
+at most 4096 elements; nullable elements differ from the text `"NULL"`.
+
+Values are bound, never interpolated: one prepared statement per variant,
+explicit PostgreSQL parameter type OIDs, text-format parameter encoding, binary
+result decoding. PostgreSQL performs final type/value validation. Explicit cases
+plus 12 independently indexed typed edge cases plus all three scales run before
+sampling and again afterward. Edges deliberately include negative/boundary ints,
+fractions, Unicode and NULL. Queries with a narrower domain must safely clamp or
+handle those inputs (e.g. clamp an OFFSET); baseline errors fail closed, not an
+assumption that an error is a valid expected result.
+
+## Safety contract and intentionally narrow SQL subset
+
+Every invocation (including original, warmup, oracle and EXPLAIN) runs inside a
+transaction, always explicitly ROLLED BACK. A dropped connection is a backstop.
+Default is `SET TRANSACTION READ ONLY`. `postgres.writing: true` admits UPDATE
+and DELETE, still rolled back; INSERT/MERGE/default expressions are deferred
+because sequences/defaults can have nontransactional effects. Writing equality
+also snapshots and compares the final contents of every referenced table after
+each invocation, outside its timer; matching RETURNING rows alone is not enough.
+
+Each transaction sets statement_timeout (default 500 ms, configurable 1–2000),
+lock_timeout 100 ms and idle_in_transaction_session_timeout 2000 ms. Statements
+are also bounded by the remaining evaluation budget. Setup/ANALYZE has a separate
+2-second statement limit. Search path is `pg_catalog,public`, standard_conforming_strings is forced on
+before PostgreSQL prepares statements, for parser/execution alignment, timezone UTC and
+work_mem 16 MiB. Prepared execution is serial, not concurrent across variants.
+
+`sqlparser`'s PostgreSQL AST must contain exactly one statement (one optional
+trailing semicolon and comments are fine). SQL is executed as supplied, not
+rewritten or reprinted by the parser. A fail-closed AST allowlist admits SELECT,
+VALUES, subqueries, ordinary joins/set operations, basic expressions/casts and
+these built-ins: count/sum/avg/min/max/coalesce/nullif/lower/upper/length/abs/round/
+array_agg/cardinality/unnest/greatest/least. No arbitrary routines or operators.
+Only unquoted lowercase public ordinary tables are supported. Refuse DDL,
+SELECT INTO, COPY (including PROGRAM), ALTER SYSTEM, session/transaction control,
+multiple statements, file/server/network functions, dblink, catalog/other-schema/
+other-database relations, table functions, locking SELECT, WITH/CTEs and unknown
+AST expression forms. Rejection is **exit 4 before any database is cloned**.
+
+The template is trusted data, not an executable application schema. User or
+extension routines, custom types/operators, views, foreign/partitioned tables,
+inheritance (including child tables), RLS, rules, user triggers and generated/
+custom-type columns are refused. Inheritance would hide uninspected descendant
+relations/constraints, even when the parsed parent looks safe.
+Writing queries additionally refuse all triggers, FKs/check constraints and
+partial/expression indexes. These conservative refusals prevent hidden work or
+side effects that the candidate AST cannot describe. Do not install hostile
+objects in pg_catalog or modify the template concurrently. This is not a SQL
+sandbox against a malicious PostgreSQL administrator, nor CPU/RSS/storage
+containment; use a disposable server for adversarial workloads.
+
+Every referenced physical table must be nonempty; otherwise exit 4 explains
+which table is empty. A parameter producing zero matching result rows is fine.
+At most 16 distinct tables may be referenced across all variants.
+Each query/state result is capped at 200,000 rows and 32 MiB (not a server memory
+limit). Resource failures never qualify a candidate.
+
+## Equality, timing and reports
+
+Before timing, each array parameter also gets independent correctness-only
+lengths **5, 9, 17, 64, 4093 and 4096**, with non-zero values beyond short prefixes
+and NULL suffixes when the item type is nullable. Nullable arrays are forced
+present for these checks. These cases never enlarge timed arrays: timing still
+uses the manifest's bounded base shapes and fresh batches. The postcheck repeats
+the boundary suite. A first-four-elements aggregate rewrite must fail, not win.
+
+Result column names, PostgreSQL type OIDs and type modifiers (including numeric
+precision/scale and varchar length) must match exactly, positionally.
+NULL is distinct from any non-NULL value. Binary cell values compare exactly:
+integers/text/booleans/arrays/timestamps are exact; timestamps compare UTC
+instants. Floats use exact wire bits (signed zero differs; no epsilon); numeric
+uses exact PostgreSQL binary representation, including scale. This deliberately
+rejects some mathematically equivalent numeric rewrites rather than hiding a
+wrong result. 
+
+Rows are compared as **multisets**, retaining duplicate counts, unless the
+**original's outer Query AST** has ORDER BY. Outer wrapping parentheses are
+unwrapped; ORDER BY inside a FROM/scalar subquery, window or literal/comment does
+not count. If every sort key can be identified in the output, rows are compared
+as **ordered peer groups**: exact group sequence, multiset (including duplicate
+counts) within a contiguous group of equal sort keys. Simple output names,
+ordinals and exact projected expressions/qualified columns are recognized;
+ambiguous/wildcard projections fail closed. NULL keys are peers. Built-in scalar
+sort semantics (including numeric scale, float zero/NaN, bpchar spaces and
+interval equivalence) and arrays of these scalars are used only to find peers;
+returned cells still compare as exact original wire values. Exotic key types
+whose sort equivalence cannot be reconstructed conservatively remain exact.
+If a key is hidden, ambiguous or unsupported, keep exact row order and report
+`order_note: "order not total: peers compared exactly"`. Candidate ORDER BY does
+not change the original's rule. LIMIT still compares the observed row multiset,
+not every possible legal tie-boundary subset.
+Canonical binary rows are sorted (globally when unordered, within peers when
+applicable), length/tag encoded and SHA-256 digested **outside each call's timer**.
+Every timed call, including the
+original and calibration, is compared with an independently run original oracle
+for the same fresh parameters. The same parameters go to all variants in a round.
+
+Calibration targets 2 ms quick / 20 ms precise measured time per sample, clamped to 1–64 calls and
+remaining wall budget. The client timer includes query dispatch, execution,
+network transfer, row decoding/collection; excludes BEGIN/SET/ROLLBACK, input
+generation, state snapshots, sorting/digest and comparison. Round order rotates
+A/B/C, B/C/A, C/A/B. Quick uses three exploratory rounds and an eight-second
+evaluation budget plus two seconds reserved for report/cleanup; precise uses adaptive
+8–28 rounds (until stable or a cap) and 60 seconds. Reserve budget
+for postchecks/EXPLAIN; retain only complete rounds on sampling exhaustion.
+Fewer than three samples at any scale cannot win. A slow/unreachable server,
+connection/cleanup and OS scheduling mean these are not hard real-time process
+limits (TCP connect timeout is one second per address).
+
+Median + `[min,max]` sample range are reported. Fixed-n IID median coverage is
+`1 - 2^(1-n)` (75% at n=3); these are descriptive, **not significance or adaptive
+coverage guarantees**. The shared selector requires >=10% AND >=1 µs gain at the
+largest size; a smaller size fails only if BOTH >5% AND >the absolute floor
+slower. Every loser has `not_selected_reason`. An original failure/incomplete
+sampling retains the original, explicitly unverified, with exit 0.
+
+`report.postgres` records timeouts, seed, ordering/writing policy, calibrated
+counts, total wall time and successful cleanup. It includes EXPLAIN (ANALYZE,
+BUFFERS) lines for original and selected winner at the largest scale's base
+parameters, never stdout. EXPLAIN errors are explicit lines rather than invented
+plans. `execution` stays the TS/JS-specific field and is null for SQL.
+
+## Tests and CI
+
+`tests/fixtures/postgres.sql` is a self-written public 100k-order/100-customer
+schema, imported once per suite, then cloned per CLI run. `tests/postgres.rs`
+covers correlated subquery/JOIN and OFFSET/keyset wins, IN-list vs ANY (the list expands all array entries with SELECT unnest($1)), real typed bigint/numeric/
+text/timestamptz/DST/NULL values, inheritance refusal,
+duplicates, ordered/unordered rows, result type/type-modifier mismatch, writing/state equality,
+SQL refusal, open-template session preservation, session string-setting independence, real timeout cleanup, empty
+tables transactional refresh and database-management dump refusal. No real application data or shared DBs.
+
+```sh
+SNAIL_TEST_PG_URL="$PG_URL" cargo test --locked --offline --test postgres -- --nocapture
+```
+
+Without that variable, real-server tests print a clear SKIP line. The separate
+Ubuntu CI job sets it and runs against its own postgres:18 service. macOS CI
+keeps the TS/JS/Seatbelt suite. AST/parameter/hash unit tests need no server.
+
+`tests/postgres_review.rs` adds the review's first-four false-win regression,
+ordered peer/fallback policies, preconnection remote-plaintext refusal,
+event-synchronized SIGINT/SIGTERM cleanup, and stale-sweep scope/active-session
+preservation. Lifecycle tests synchronize on `--pg-progress`, not readiness
+sleeps/polling. Both SQL integration binaries run in the Ubuntu PostgreSQL job.
+
+
+## Known-fix SQL proposals
+
+[Known-fix rules](known-fixes.md) conservatively propose boundary-key paging and
+IN-to-ANY changes. A key declaration is verified against the scratch database's
+unique NOT NULL index, not trusted on assertion. IN scalar-list packing is an
+internal per-candidate binding adapter applied to every argument vector and
+EXPLAIN. The report states the array binding required when adopting printed SQL.
+All checks, every timed output, row-order/NULL/type/state equality and rollback
+requirements are unchanged. Readable failures name paths such as
+`$.rows[0].total: expected NULL, actual 0`.
+
+## 1.2 migration cleanup
+
+New databases use `snail_tpl_` (tool-only templates) and `snail_run_` (scratch
+clones). Recreate templates with `snail pg-template`; old templates are not
+adopted or deleted automatically. For this release only, the stale-clone sweep
+also recognizes `codeopt_run_`. Both scratch namespaces require the exact
+`<pid>_<epoch-nanoseconds>` suffix, an age strictly greater than one hour,
+ownership by the connected role and no open connections. DROP never uses FORCE
+and never terminates sessions. Other names, fresh clones and other owners are
+untouched. Rename any environment overrides to `SNAIL_*`; old names are not read.

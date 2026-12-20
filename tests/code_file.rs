@@ -1,0 +1,490 @@
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::process::{Command, Stdio};
+
+fn manifest(path: &str, start: usize, end: usize) -> Value {
+    json!({"version":1,"language":"ts","original":{"code_file":{"path":path,"start_line":start,"end_line":end},"entry":"f"},"candidates":[],"inputs":{"cases":[{"args":[2]}],"types":[{"type":"number"}]}})
+}
+
+#[test]
+fn ranges_are_read_only_relative_to_manifest_and_report_only_hash_range() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("manifest-dir");
+    fs::create_dir(&nested).unwrap();
+    let source =
+        "// SOURCE_PATH_SENTINEL\nfunction f(x: number) {\n  return x * 2;\n}\n// outside range\n";
+    let file = nested.join("SOURCE_PATH_SENTINEL.ts");
+    fs::write(&file, source).unwrap();
+    let mut permissions = fs::metadata(&file).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&file, permissions).unwrap();
+    let path = nested.join("manifest.json");
+    fs::write(&path, manifest("SOURCE_PATH_SENTINEL.ts", 2, 4).to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_snail"))
+        .current_dir(dir.path())
+        .env("SNAIL_USAGE_LOG", "off")
+        .args([
+            "--manifest",
+            path.to_str().unwrap(),
+            "--workdir",
+            "run",
+            "--mode",
+            "quick",
+            "--known-fixes",
+            "off",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "function f(x: number) {\n  return x * 2;\n}\n"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), source);
+    let report: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("run/report.json")).unwrap()).unwrap();
+    let record = &report["code_files"][0];
+    assert_eq!(record.as_object().unwrap().len(), 4);
+    assert_eq!(record["start_line"], 2);
+    assert_eq!(record["end_line"], 4);
+    assert_eq!(
+        record["file_hash"],
+        format!("{:x}", Sha256::digest(source.as_bytes()))
+    );
+    assert!(
+        !serde_json::to_string(record)
+            .unwrap()
+            .contains("SOURCE_PATH_SENTINEL")
+    );
+}
+
+#[test]
+fn strict_ranges_paths_hashes_and_candidate_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.ts");
+    fs::write(
+        &source,
+        "function f(x: number){return x}\nconst f = (x: number) => x;\n",
+    )
+    .unwrap();
+    let mut value = manifest("source.ts", 1, 1);
+    value["candidates"] = json!([{"id":"candidate","code_file":{"path":source,"start_line":2,"end_line":2},"source":"agent"}]);
+    let parse = |v: &Value| snail::manifest::parse_with_base(v.to_string().as_bytes(), dir.path());
+    let parsed = parse(&value).unwrap();
+    assert_eq!(parsed.code_files.len(), 2);
+    assert!(parsed.manifest.candidates[0].code.contains("=>"));
+    let hash = parsed.hash;
+    fs::write(
+        &source,
+        "function f(x: number){return x}\nconst f = (x: number) => x;\n// change outside range\n",
+    )
+    .unwrap();
+    assert_ne!(parse(&value).unwrap().hash, hash);
+    for (start, end) in [(0, 1), (2, 1), (1, 99), (1, 2)] {
+        assert!(parse(&manifest("source.ts", start, end)).is_err());
+    }
+    value["original"]["code"] = json!("function f(){}");
+    assert!(parse(&value).is_err());
+    let mut value = manifest("source.ts", 1, 1);
+    value["original"]["code_file"]["unknown"] = json!(true);
+    assert!(parse(&value).is_err());
+    assert!(parse(&manifest("missing.ts", 1, 1)).is_err());
+    assert!(parse(&manifest(".", 1, 1)).is_err());
+    fs::write(&source, [0xff, 0xfe]).unwrap();
+    assert!(parse(&manifest("source.ts", 1, 1)).is_err());
+}
+
+#[test]
+fn source_sql_requires_one_real_statement() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.sql");
+    let mut value = json!({"language":"sql","original":{"code_file":{"path":"source.sql","start_line":1,"end_line":1}}});
+    for sql in ["SELECT 1; SELECT 2;", "SELECT (", "-- just a comment"] {
+        fs::write(&source, sql).unwrap();
+        assert!(snail::code_file::resolve(&mut value.clone(), dir.path()).is_err());
+    }
+    fs::write(&source, "SELECT 1; -- one statement").unwrap();
+    let records = snail::code_file::resolve(&mut value, dir.path()).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(value["original"]["code"], "SELECT 1; -- one statement");
+}
+
+#[test]
+fn v8_refuses_bad_syntax_and_asi_neighbor_before_any_evaluation() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for source in ["function f(x){let = ;}", "const f = x => x\nfunction g(){}"] {
+        fs::write(dir.path().join("source.ts"), source).unwrap();
+        let mut m = manifest("source.ts", 1, source.lines().count());
+        // The declaration is lexically balanced; compilation must still refuse it.
+        m["candidates"] = json!([]);
+        fs::write(dir.path().join("manifest.json"), m.to_string()).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_snail"))
+            .current_dir(dir.path())
+            .env("SNAIL_USAGE_LOG", "off")
+            .args([
+                "--manifest",
+                "manifest.json",
+                "--workdir",
+                "run",
+                "--mode",
+                "quick",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(!dir.path().join("run/report.json").exists());
+    }
+}
+
+#[test]
+fn read_only_sources_cannot_be_report_or_cache_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("source.ts"), "function f(x){return x}").unwrap();
+    let parsed = snail::manifest::parse_with_base(
+        manifest("source.ts", 1, 1).to_string().as_bytes(),
+        dir.path(),
+    )
+    .unwrap();
+    let workspace = snail::report::Workspace::create(dir.path()).unwrap();
+    assert!(
+        workspace
+            .protect_code_files(Some(std::path::Path::new("source.ts")), &parsed.code_files)
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("source.ts")).unwrap(),
+        "function f(x){return x}"
+    );
+}
+
+#[test]
+fn whole_file_lexical_context_refuses_nonlive_or_partial_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    for (text, start, end, lang) in [
+        (
+            "// line comment\u{2028}/*\nfunction f(x){return x}\n*/\n",
+            2,
+            2,
+            "js",
+        ),
+        (
+            "/*\nfunction f(x){for(let i=0;i<5000;i++)Math.sqrt(i);return x}\n*/\nfunction f(x){return x+1000}\n",
+            2,
+            2,
+            "js",
+        ),
+        (
+            "const s = `outer ${`nested ${1}`}\nfunction f(x){return x}\n`;\n",
+            2,
+            2,
+            "js",
+        ),
+        ("const s = '\\\nfunction f(x){return x}\\\n';\n", 2, 2, "js"),
+        ("function f(x){return x} /*\nmore\n*/\n", 1, 1, "js"),
+        ("const f=x=>`\nhello\n`\n", 1, 2, "js"),
+        ("/*\nSELECT 1;\n*/\n", 2, 2, "sql"),
+        ("SELECT $tag$\nSELECT 1;\n$tag$;\n", 2, 2, "sql"),
+        ("SELECT 'a\nSELECT 1;\nb';\n", 2, 2, "sql"),
+        ("SELECT \"a\nSELECT 1;\nb\";\n", 2, 2, "sql"),
+    ] {
+        fs::write(dir.path().join("source"), text).unwrap();
+        let mut m = manifest("source", start, end);
+        m["language"] = json!(lang);
+        assert!(
+            snail::manifest::parse_with_base(m.to_string().as_bytes(), dir.path()).is_err(),
+            "accepted nonlive {lang}: {text}"
+        );
+    }
+}
+#[test]
+fn unrelated_overloads_are_not_one_function() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("source"),
+        "function g(x:number):number;\nfunction f(x:number){return x}\n",
+    )
+    .unwrap();
+    assert!(
+        snail::manifest::parse_with_base(
+            manifest("source", 1, 2).to_string().as_bytes(),
+            dir.path()
+        )
+        .is_err()
+    );
+    fs::write(
+        dir.path().join("source"),
+        "function f(x:number):number;\nfunction f(x:number){return x}\n",
+    )
+    .unwrap();
+    assert!(
+        snail::manifest::parse_with_base(
+            manifest("source", 1, 2).to_string().as_bytes(),
+            dir.path()
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn usage_targets_cannot_alias_any_source_or_manifest_even_on_validation_error() {
+    use std::{
+        io::Write,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
+    for target in ["usage.jsonl", "usage.jsonl.lock", "usage.jsonl.1"] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.ts");
+        fs::write(&source, "function f(x: number){return x}\n").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::hard_link(&source, dir.path().join(target)).unwrap();
+        let log = dir.path().join("usage.jsonl");
+        if target.ends_with(".1") {
+            fs::write(&log, vec![b'x'; 5 * 1024 * 1024]).unwrap();
+            fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let before = fs::read(&source).unwrap();
+        let meta = fs::metadata(&source).unwrap();
+        let before_log = fs::read(&log).ok();
+        let mut m = manifest("source.ts", 1, 1);
+        m["invalid_root_field"] = json!(true);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_snail"))
+            .current_dir(dir.path())
+            .env("SNAIL_USAGE_LOG", &log)
+            .args(["--workdir", "run"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(m.to_string().as_bytes())
+            .unwrap();
+        assert_eq!(child.wait_with_output().unwrap().status.code(), Some(3));
+        let after = fs::metadata(&source).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), before, "{target}");
+        assert_eq!(
+            (
+                after.dev(),
+                after.ino(),
+                after.modified().unwrap(),
+                after.mode()
+            ),
+            (
+                meta.dev(),
+                meta.ino(),
+                meta.modified().unwrap(),
+                meta.mode()
+            )
+        );
+        assert_eq!(
+            fs::read(&log).ok(),
+            before_log,
+            "logging was not skipped for {target}"
+        );
+        assert!(fs::exists(dir.path().join(target)).unwrap());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("manifest.json");
+    fs::write(&manifest, "{}").unwrap();
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&manifest, dir.path().join("usage.jsonl")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_snail"))
+        .current_dir(dir.path())
+        .env("SNAIL_USAGE_LOG", dir.path().join("usage.jsonl"))
+        .args(["--manifest", "manifest.json", "--workdir", "run"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(fs::read_to_string(manifest).unwrap(), "{}");
+}
+
+#[test]
+fn division_and_regex_tokens_are_accepted_but_boundary_ambiguity_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "const ratio=10 / 2;\nconst re = /[/'\"`*]+/g;\nfunction f(x: number) {\n const re = /a{1,2}[/]/;\n return x / 2 + (re.test('a/') ? 1 : 0);\n}\n";
+    fs::write(dir.path().join("source.ts"), text).unwrap();
+    assert!(
+        snail::manifest::parse_with_base(
+            manifest("source.ts", 3, 6).to_string().as_bytes(),
+            dir.path()
+        )
+        .is_ok()
+    );
+    let ambiguous = "const a = {} / identifier /*\nfunction f(x){return x}\n*/ tail / x;\n";
+    fs::write(dir.path().join("source.ts"), ambiguous).unwrap();
+    assert!(
+        snail::manifest::parse_with_base(
+            manifest("source.ts", 2, 2).to_string().as_bytes(),
+            dir.path()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn jsx_context_is_refused_before_range_but_top_level_helper_above_is_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    for extension in ["tsx", "jsx"] {
+        let name = format!("source.{extension}");
+        for (text, start, accepted) in [
+            (
+                "import React from 'react';\nfunction f(x){return x}\nconst C=()=> <div>don't stop</div>;\n",
+                2,
+                true,
+            ),
+            (
+                "const C=()=> <div>don't stop</div>;\nfunction f(x){return x}\n",
+                2,
+                false,
+            ),
+            (
+                "const C=()=> <div>\nfunction f(x){return x}\n</div>;\n",
+                2,
+                false,
+            ),
+            (
+                "function wrapper(){\nfunction f(x){return x}\n}\n",
+                2,
+                false,
+            ),
+            (
+                "const example='<div/>';\n// <div/>\nfunction f(x){return x}\nconst C=()=> <div/>;\n",
+                3,
+                true,
+            ),
+        ] {
+            fs::write(dir.path().join(&name), text).unwrap();
+            let result = snail::manifest::parse_with_base(
+                manifest(&name, start, start).to_string().as_bytes(),
+                dir.path(),
+            );
+            assert_eq!(result.is_ok(), accepted, "{name}: {text}");
+            if !accepted && text.contains("const C") {
+                assert!(
+                    result
+                        .err()
+                        .unwrap()
+                        .message
+                        .contains("unsupported source context: JSX before the range")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn reviewer_legacy_comments_and_raw_unicode_separators_are_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut unexpected = Vec::new();
+    {
+        let name = "html_template_dead.source.js";
+        fs::write(
+            dir.path().join(name),
+            include_str!("fixtures/source-context/html_template_dead.source.js"),
+        )
+        .unwrap();
+        let result = snail::manifest::parse_with_base(
+            manifest(name, 3, 3).to_string().as_bytes(),
+            dir.path(),
+        );
+        if !result.is_err_and(|e| e.message.contains("unsupported source context")) {
+            unexpected.push(name);
+        }
+    }
+    {
+        let name = "html_end_template_dead.source.js";
+        fs::write(
+            dir.path().join(name),
+            include_str!("fixtures/source-context/html_end_template_dead.source.js"),
+        )
+        .unwrap();
+        let result = snail::manifest::parse_with_base(
+            manifest(name, 3, 3).to_string().as_bytes(),
+            dir.path(),
+        );
+        if !result.is_err_and(|e| e.message.contains("unsupported source context")) {
+            unexpected.push(name);
+        }
+    }
+    {
+        let name = "u2028_comment_regex_tick_dead.source.js";
+        fs::write(
+            dir.path().join(name),
+            include_str!("fixtures/source-context/u2028_comment_regex_tick_dead.source.js"),
+        )
+        .unwrap();
+        let result = snail::manifest::parse_with_base(
+            manifest(name, 3, 3).to_string().as_bytes(),
+            dir.path(),
+        );
+        if !result.is_err_and(|e| e.message.contains("unsupported source context")) {
+            unexpected.push(name);
+        }
+    }
+    {
+        let name = "u2029_comment_regex_tick_dead.source.js";
+        fs::write(
+            dir.path().join(name),
+            include_str!("fixtures/source-context/u2029_comment_regex_tick_dead.source.js"),
+        )
+        .unwrap();
+        let result = snail::manifest::parse_with_base(
+            manifest(name, 3, 3).to_string().as_bytes(),
+            dir.path(),
+        );
+        if !result.is_err_and(|e| e.message.contains("unsupported source context")) {
+            unexpected.push(name);
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "reviewer nonlive ranges must be refused: {unexpected:?}"
+    );
+}
+#[test]
+fn angle_assertions_before_helpers_in_ts_mts_cts_are_not_jsx() {
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["ts", "mts", "cts"] {
+        let name = format!("source.{ext}");
+        fs::write(
+            dir.path().join(&name),
+            "const y = <T>x;\nfunction f(x){return x}\n",
+        )
+        .unwrap();
+        assert!(
+            snail::manifest::parse_with_base(
+                manifest(&name, 2, 2).to_string().as_bytes(),
+                dir.path()
+            )
+            .is_ok(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn special_markers_inside_strings_templates_and_html_markers_in_comments_are_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "const s='<!-- -->\u{2028}\u{2029}'; const t=`<!-- -->\u{2028}\u{2029}`; /* <!-- --> */ // <!-- -->\nfunction f(x){return x}\n";
+    fs::write(dir.path().join("source.js"), source).unwrap();
+    assert!(
+        snail::manifest::parse_with_base(
+            manifest("source.js", 2, 2).to_string().as_bytes(),
+            dir.path()
+        )
+        .is_ok()
+    );
+}

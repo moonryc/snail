@@ -1,0 +1,3189 @@
+//! PostgreSQL evaluation. SQL is parsed before connection and an intentionally
+//! narrow AST allowlist fails closed. The caller's server/template are trusted.
+use std::collections::BTreeSet;
+use std::ops::ControlFlow;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use bytes::BytesMut;
+use fallible_iterator::FallibleIterator;
+use postgres::types::{Format, FromSql, IsNull, ToSql, Type, to_sql_checked};
+use postgres::{Client, Config, NoTls, Statement as PgPrepared};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use sqlparser::ast::{self, Expr, ObjectName, SetExpr, Statement, TableFactor, Visit, Visitor};
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::Parser;
+
+use crate::Mode;
+use crate::error::{Error, ExitCode};
+use crate::manifest::{Inputs, ParsedManifest};
+use crate::report::{Measurements, Report};
+use crate::selection::{self, ConfidenceRange, Evaluation, Timing};
+
+type SqlResult<T> = Result<T, String>;
+const MARKER: &str = "snail tool-only template v1";
+const MAX_ROWS: usize = 200_000;
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresOptions {
+    pub template: String,
+    #[serde(default)]
+    pub writing: bool,
+    pub parameters: Vec<ParameterType>,
+    pub scales: Vec<Scale>,
+    #[serde(default = "default_timeout")]
+    pub statement_timeout_ms: u64,
+}
+fn default_timeout() -> u64 {
+    500
+}
+
+/// SQL extends the ordinary scalar/array type grammar, with explicit nullability.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum ParameterType {
+    Int {},
+    Bigint {},
+    Numeric {},
+    Text {},
+    Timestamptz {},
+    Number {},
+    String {},
+    Boolean {},
+    Date {},
+    Array { items: Box<ParameterType> },
+    Nullable { items: Box<ParameterType> },
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scale {
+    pub size: u64,
+    /// Base typed parameter values. Each batch gets independent deterministic jitter.
+    pub args: Vec<Value>,
+    /// Nonnegative integer jitter for numeric parameters (0 keeps a fixed value).
+    pub jitter: Vec<u32>,
+}
+impl PostgresOptions {
+    pub fn validate(&self, inputs: &Inputs) -> Result<(), Error> {
+        template_name(&self.template)?;
+        if !(1..=2000).contains(&self.statement_timeout_ms)
+            || self.parameters.len() > 16
+            || self.scales.len() != 3
+            || self.scales.iter().any(|s| s.size == 0)
+            || self.scales.windows(2).any(|w| w[0].size >= w[1].size)
+            || inputs.cases.len() > 256
+            || inputs.types.is_some()
+            || inputs.generated_sizes.is_some()
+        {
+            return Err(Error::invalid(
+                "SQL requires three increasing postgres.scales, <=16 parameters, <=256 cases, timeout 1..2000ms; inputs.types/generated_sizes are TS/JS-only",
+            ));
+        }
+        for t in &self.parameters {
+            t.pg_type(0).map_err(Error::invalid)?;
+        }
+        for s in &self.scales {
+            if s.args.len() != self.parameters.len() || s.jitter.len() != s.args.len() {
+                return Err(Error::invalid(
+                    "each SQL scale needs one arg and jitter per parameter",
+                ));
+            }
+            for ((t, v), j) in self.parameters.iter().zip(&s.args).zip(&s.jitter) {
+                t.encode(v).map_err(Error::invalid)?;
+                if *j > 1_000_000 {
+                    return Err(Error::invalid("SQL jitter must be <=1000000"));
+                }
+                if *j > 0 {
+                    t.jitter(v, *j as i64).map_err(Error::invalid)?;
+                }
+            }
+            if !s.args.is_empty() && !s.jitter.iter().any(|j| *j > 0) {
+                return Err(Error::invalid(
+                    "each parameterized scale needs positive jitter for fresh batch inputs",
+                ));
+            }
+        }
+        for case in &inputs.cases {
+            encode_args(&self.parameters, &case.args).map_err(Error::invalid)?;
+        }
+        Ok(())
+    }
+}
+impl ParameterType {
+    fn jitter(&self, v: &Value, delta: i64) -> SqlResult<Value> {
+        let out = match self {
+            Self::Nullable { items } => return items.jitter(v, delta),
+            Self::Int {} | Self::Bigint {} | Self::Numeric {} | Self::Number {} => {
+                let n = v
+                    .as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                    .ok_or("numeric jitter requires a non-null integer base")?;
+                let n = n.checked_add(delta).ok_or("SQL jitter overflow")?;
+                if v.is_string() {
+                    Value::String(n.to_string())
+                } else {
+                    serde_json::json!(n)
+                }
+            }
+            Self::Text {} | Self::String {} => Value::String(format!(
+                "{}_{delta}",
+                v.as_str().ok_or("text jitter needs a string")?
+            )),
+            Self::Timestamptz {} | Self::Date {} => {
+                let t = chrono::DateTime::parse_from_rfc3339(
+                    v.as_str()
+                        .ok_or("timestamp jitter needs an RFC3339 string")?,
+                )
+                .map_err(|_| "timestamp jitter needs an RFC3339 string")?;
+                Value::String(
+                    t.checked_add_signed(chrono::TimeDelta::seconds(delta))
+                        .ok_or("timestamp jitter overflow")?
+                        .to_rfc3339(),
+                )
+            }
+            Self::Array { .. } | Self::Boolean {} => {
+                return Err(
+                    "array/boolean values must use jitter 0; vary another scalar parameter".into(),
+                );
+            }
+        };
+        self.encode(&out)?;
+        Ok(out)
+    }
+    fn pg_type(&self, depth: usize) -> SqlResult<Type> {
+        if depth > 5 {
+            return Err("SQL parameter depth exceeds 5".into());
+        }
+        Ok(match self {
+            Self::Int {} => Type::INT4,
+            Self::Bigint {} => Type::INT8,
+            Self::Numeric {} => Type::NUMERIC,
+            Self::Number {} => Type::FLOAT8,
+            Self::Text {} | Self::String {} => Type::TEXT,
+            Self::Timestamptz {} | Self::Date {} => Type::TIMESTAMPTZ,
+            Self::Boolean {} => Type::BOOL,
+            Self::Nullable { items } => return items.pg_type(depth + 1),
+            Self::Array { items } => match items.pg_type(depth + 1)? {
+                Type::INT4 => Type::INT4_ARRAY,
+                Type::INT8 => Type::INT8_ARRAY,
+                Type::NUMERIC => Type::NUMERIC_ARRAY,
+                Type::FLOAT8 => Type::FLOAT8_ARRAY,
+                Type::TEXT => Type::TEXT_ARRAY,
+                Type::TIMESTAMPTZ => Type::TIMESTAMPTZ_ARRAY,
+                Type::BOOL => Type::BOOL_ARRAY,
+                _ => return Err("nested SQL arrays unsupported".into()),
+            },
+        })
+    }
+    fn encode(&self, v: &Value) -> SqlResult<Option<String>> {
+        if let Self::Nullable { items } = self {
+            return if v.is_null() {
+                Ok(None)
+            } else {
+                items.encode(v)
+            };
+        }
+        let invalid = || {
+            format!(
+                "invalid value for SQL type {}",
+                serde_json::to_string(self).unwrap()
+            )
+        };
+        let out = match self {
+            Self::Int {} => v
+                .as_i64()
+                .filter(|n| i32::try_from(*n).is_ok())
+                .map(|n| n.to_string()),
+            Self::Bigint {} => v.as_i64().map(|n| n.to_string()).or_else(|| {
+                v.as_str()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .map(|n| n.to_string())
+            }),
+            Self::Numeric {} => v
+                .as_str()
+                .filter(|s| s.len() <= 256 && s.parse::<f64>().is_ok_and(f64::is_finite))
+                .map(str::to_owned)
+                .or_else(|| v.as_number().map(ToString::to_string)),
+            Self::Number {} => v.as_f64().filter(|n| n.is_finite()).map(|n| n.to_string()),
+            Self::Text {} | Self::String {} | Self::Timestamptz {} | Self::Date {} => v
+                .as_str()
+                .filter(|s| s.len() <= 65536 && !s.contains('\0'))
+                .map(str::to_owned),
+            Self::Boolean {} => v.as_bool().map(|b| b.to_string()),
+            Self::Array { items } => {
+                let a = v
+                    .as_array()
+                    .filter(|a| a.len() <= 4096)
+                    .ok_or_else(invalid)?;
+                let values: SqlResult<Vec<_>> = a
+                    .iter()
+                    .map(|v| {
+                        Ok(match items.encode(v)? {
+                            None => "NULL".into(),
+                            Some(s) => {
+                                format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+                            }
+                        })
+                    })
+                    .collect();
+                Some(format!("{{{}}}", values?.join(",")))
+            }
+            Self::Nullable { .. } => unreachable!(),
+        };
+        out.map(Some).ok_or_else(invalid)
+    }
+    // Correctness-only boundary inputs: timed array shape remains caller-owned.
+    fn array_boundaries(&self) -> Vec<Value> {
+        match self {
+            Self::Nullable { items } => items.array_boundaries(),
+            Self::Array { items } => [5, 9, 17, 64, 4093, 4096]
+                .into_iter()
+                .flat_map(|n| {
+                    (0..2).map(move |pattern| {
+                        Value::Array(
+                            (0..n)
+                                .map(|i| {
+                                    if matches!(&**items, Self::Nullable { .. })
+                                        && ((pattern == 1 && i < 4)
+                                            || (i >= 4 && i % 7 == pattern + 3))
+                                    {
+                                        Value::Null
+                                    } else {
+                                        items.nonzero_value(i)
+                                    }
+                                })
+                                .collect(),
+                        )
+                    })
+                })
+                .collect(),
+            _ => vec![],
+        }
+    }
+    fn nonzero_value(&self, index: usize) -> Value {
+        match self {
+            Self::Nullable { items } => items.nonzero_value(index),
+            Self::Int {} => serde_json::json!(1 + (index % 7) as i32),
+            Self::Bigint {} => Value::String((1 + index % 7).to_string()),
+            Self::Numeric {} | Self::Number {} => serde_json::json!(1.25 + (index % 3) as f64),
+            Self::Text {} | Self::String {} => Value::String(format!("tail_{index}_雪")),
+            Self::Boolean {} => Value::Bool(true),
+            Self::Timestamptz {} | Self::Date {} => {
+                Value::String("2024-11-03T01:30:00-05:00".into())
+            }
+            Self::Array { .. } => unreachable!("nested arrays rejected by validation"),
+        }
+    }
+    fn edge(&self, index: usize) -> Value {
+        match self {
+            Self::Nullable { items } => {
+                if index.is_multiple_of(4) {
+                    Value::Null
+                } else {
+                    items.edge(index)
+                }
+            }
+            Self::Int {} => serde_json::json!([0, -1, 1, i32::MIN, i32::MAX][index % 5]),
+            Self::Bigint {} => Value::String(
+                [
+                    "0",
+                    "-1",
+                    "1",
+                    "-9223372036854775808",
+                    "9223372036854775807",
+                ][index % 5]
+                    .into(),
+            ),
+            Self::Numeric {} | Self::Number {} => {
+                serde_json::json!([0.0, -0.5, 1.25, -2147483648.0, 2147483648.0][index % 5])
+            }
+            Self::Text {} | Self::String {} => {
+                Value::String(["", "é", "e\u{301}", "🦀", "NULL", "אב"][index % 6].into())
+            }
+            Self::Boolean {} => Value::Bool(index.is_multiple_of(2)),
+            Self::Date {} | Self::Timestamptz {} => Value::String(
+                [
+                    "1970-01-01T00:00:00Z",
+                    "2024-03-10T01:59:59-05:00",
+                    "2024-03-10T03:00:00-04:00",
+                    "2024-11-03T01:30:00-04:00",
+                    "2024-11-03T01:30:00-05:00",
+                    "2024-02-29T00:00:00Z",
+                ][index % 6]
+                    .into(),
+            ),
+            Self::Array { items } => {
+                Value::Array((0..index % 5).map(|i| items.edge(index + i)).collect())
+            }
+        }
+    }
+}
+
+fn template_name(name: &str) -> Result<(), Error> {
+    if !name.starts_with("snail_tpl_") || !identifier(name) {
+        return Err(Error::invalid(
+            "template must be a tool-only snail_tpl_<name> identifier (<=63 bytes)",
+        ));
+    }
+    Ok(())
+}
+fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+fn quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+fn pg_error(e: postgres::Error) -> String {
+    // Never include the URL or server DETAIL/context (which can contain secrets).
+    e.as_db_error()
+        .map(|e| format!("PostgreSQL {}: {}", e.code().code(), e.message()))
+        .unwrap_or_else(|| "PostgreSQL connection/protocol failure".into())
+}
+fn runtime(s: impl Into<String>) -> Error {
+    Error::new(ExitCode::RuntimeUnavailable, s)
+}
+#[derive(Clone, Copy, Default)]
+pub struct RunOptions {
+    pub allow_remote_plaintext: bool,
+    pub progress: bool,
+}
+#[cfg(test)]
+fn config(url: &str) -> Result<Config, Error> {
+    config_with_options(url, RunOptions::default())
+}
+struct InterruptState {
+    signal: std::sync::atomic::AtomicI32,
+    target: std::sync::Mutex<Option<postgres::CancelToken>>,
+}
+static INTERRUPTS: std::sync::OnceLock<Result<std::sync::Arc<InterruptState>, String>> =
+    std::sync::OnceLock::new();
+fn install_interrupts() -> Result<(), Error> {
+    INTERRUPTS
+        .get_or_init(|| {
+            let mut signals = signal_hook::iterator::Signals::new([
+                signal_hook::consts::SIGINT,
+                signal_hook::consts::SIGTERM,
+            ])
+            .map_err(|e| e.to_string())?;
+            let state = std::sync::Arc::new(InterruptState {
+                signal: std::sync::atomic::AtomicI32::new(0),
+                target: std::sync::Mutex::new(None),
+            });
+            let thread_state = state.clone();
+            std::thread::Builder::new()
+                .name("postgres-interrupt".into())
+                .spawn(move || {
+                    for signal in signals.forever() {
+                        thread_state
+                            .signal
+                            .store(signal, std::sync::atomic::Ordering::SeqCst);
+                        let target = thread_state
+                            .target
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        // Ordinary thread context, never the async signal handler. Never cancel
+                        // the maintenance connection used for DROP, and never terminate sessions.
+                        if let Some(token) = target {
+                            let _ = token.cancel_query(NoTls);
+                        }
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(state)
+        })
+        .as_ref()
+        .map(|_| ())
+        .map_err(|e| runtime(format!("cannot install PostgreSQL signal handling: {e}")))
+}
+fn interrupt_state() -> Option<&'static std::sync::Arc<InterruptState>> {
+    INTERRUPTS.get().and_then(|s| s.as_ref().ok())
+}
+pub fn check_interrupted() -> Result<(), Error> {
+    let signal =
+        interrupt_state().map_or(0, |s| s.signal.load(std::sync::atomic::Ordering::SeqCst));
+    if signal == 0 {
+        Ok(())
+    } else {
+        Err(Error::new(
+            if signal == signal_hook::consts::SIGINT {
+                ExitCode::Interrupted
+            } else {
+                ExitCode::Terminated
+            },
+            "PostgreSQL run interrupted; no winner emitted",
+        ))
+    }
+}
+struct CancelTarget;
+impl CancelTarget {
+    fn set(client: &Client) -> Self {
+        if let Some(s) = interrupt_state() {
+            *s.target.lock().unwrap_or_else(|p| p.into_inner()) = Some(client.cancel_token());
+        }
+        Self
+    }
+}
+impl Drop for CancelTarget {
+    fn drop(&mut self) {
+        if let Some(s) = interrupt_state() {
+            *s.target.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+}
+
+// An evaluation deadline spans transactions and state/fingerprint queries, not
+// just one SQL statement. Owned cancellation never targets maintenance cleanup.
+struct BudgetCancel {
+    stop: std::sync::mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl BudgetCancel {
+    fn new(client: &Client, deadline: Option<Instant>) -> Option<Self> {
+        let deadline = deadline?;
+        let token = client.cancel_token();
+        let (stop, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            if matches!(
+                rx.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                let _ = token.cancel_query(NoTls);
+            }
+        });
+        Some(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+impl Drop for BudgetCancel {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn stale_scratch_name(name: &str, now: u128) -> bool {
+    // v1.2 migration only: retain the old namespace's exact safety guards.
+    let Some(suffix) = name
+        .strip_prefix("snail_run_")
+        .or_else(|| name.strip_prefix("codeopt_run_"))
+    else {
+        return false;
+    };
+    let Some((pid, stamp)) = suffix.split_once('_') else {
+        return false;
+    };
+    if !identifier(name)
+        || pid.is_empty()
+        || stamp.is_empty()
+        || !pid.bytes().all(|b| b.is_ascii_digit())
+        || !stamp.bytes().all(|b| b.is_ascii_digit())
+        || pid.parse::<u32>().is_err()
+    {
+        return false;
+    }
+    stamp
+        .parse::<u128>()
+        .ok()
+        .and_then(|t| now.checked_sub(t))
+        .is_some_and(|age| age > 3_600_000_000_000)
+}
+fn sweep_stale(admin: &mut Client) -> Result<(), Error> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| Error::internal("clock", e))?
+        .as_nanos();
+    let rows=admin.query("SELECT datname FROM pg_database d WHERE datdba=(SELECT oid FROM pg_roles WHERE rolname=current_user) AND NOT EXISTS(SELECT 1 FROM pg_stat_activity a WHERE a.datid=d.oid)",&[]).map_err(|e|runtime(pg_error(e)))?;
+    for row in rows {
+        check_interrupted()?;
+        let name: String = row.get(0);
+        if stale_scratch_name(&name, now) {
+            // DROP (never FORCE) checks sessions again under PostgreSQL's DB lock.
+            if let Err(e) = admin.batch_execute(&format!("DROP DATABASE {}", quote(&name))) {
+                if e.code() == Some(&postgres::error::SqlState::OBJECT_IN_USE)
+                    || e.code() == Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+                {
+                    continue;
+                }
+                return Err(runtime(format!(
+                    "stale scratch cleanup failed for {name}: {}",
+                    pg_error(e)
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn config_with_options(url: &str, options: RunOptions) -> Result<Config, Error> {
+    let mut c: Config = url.parse().map_err(|_| runtime("invalid --pg-url"))?;
+    if !options.allow_remote_plaintext {
+        let local_host = |h: &postgres::config::Host| match h {
+            postgres::config::Host::Tcp(s) => {
+                s.eq_ignore_ascii_case("localhost") || s == "127.0.0.1" || s == "::1"
+            }
+            #[cfg(unix)]
+            postgres::config::Host::Unix(_) => true,
+        };
+        let local_ip = |a: &std::net::IpAddr| {
+            *a == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                || *a == std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        };
+        if (c.get_hosts().is_empty() && c.get_hostaddrs().is_empty())
+            || !c.get_hosts().iter().all(local_host)
+            || !c.get_hostaddrs().iter().all(local_ip)
+        {
+            return Err(Error::new(
+                ExitCode::Usage,
+                "NoTls requires localhost/127.0.0.1/::1 or a Unix socket; remote plaintext requires explicit --pg-allow-remote-plaintext (credentials and data are unencrypted)",
+            ));
+        }
+    }
+    c.connect_timeout(Duration::from_secs(1));
+    c.application_name("snail");
+    Ok(c)
+}
+/// Read-only catalog diagnostic; the caller bounds connection/query wall time.
+pub fn doctor_postgres(url: &str, allow_remote_plaintext: bool) -> Result<bool, Error> {
+    let config = config_with_options(
+        url,
+        RunOptions {
+            allow_remote_plaintext,
+            progress: false,
+        },
+    )?;
+    let mut client = config
+        .connect(NoTls)
+        .map_err(|_| runtime("PostgreSQL connection failed"))?;
+    client
+        .batch_execute("SET statement_timeout='1s'; SET default_transaction_read_only=on")
+        .map_err(|_| runtime("PostgreSQL setup failed"))?;
+    client
+        .query_one(
+            "SELECT rolcreatedb OR rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user",
+            &[],
+        )
+        .map(|r| r.get(0))
+        .map_err(|_| runtime("PostgreSQL role check failed"))
+}
+
+fn admin(c: &Config, template: &str) -> Result<Client, Error> {
+    if c.get_dbname()
+        .is_none_or(|db| db == template || db.starts_with("snail_run_"))
+    {
+        return Err(Error::new(
+            ExitCode::Usage,
+            "--pg-url must name a maintenance database, not the template/scratch",
+        ));
+    }
+    let mut client = c.connect(NoTls).map_err(|e| runtime(pg_error(e)))?;
+    client
+        .batch_execute("SET statement_timeout='2s'; SET lock_timeout='500ms'")
+        .map_err(|e| runtime(pg_error(e)))?;
+    Ok(client)
+}
+fn idle_template(client: &mut Client, name: &str) -> Result<(), Error> {
+    let row = client
+        .query_one(
+            "SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE datname=$1",
+            &[&name],
+        )
+        .map_err(|e| runtime(pg_error(e)))?;
+    if row.get::<_, i64>(0) > 0 {
+        return Err(runtime(
+            "template has open connections; close them yourself; snail never terminates sessions",
+        ));
+    }
+    Ok(())
+}
+
+// Dumps are trusted schema/data, not an escape hatch to database, role, server,
+// filesystem or network administration. This is intentionally not a psql parser.
+fn validate_import(dump: &str) -> Result<(), Error> {
+    struct ImportPolicy;
+    impl Visitor for ImportPolicy {
+        type Break = String;
+        fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<String> {
+            let safe = matches!(
+                s,
+                Statement::CreateTable(_)
+                    | Statement::CreateIndex(_)
+                    | Statement::Insert(_)
+                    | Statement::Query(_)
+            ) || matches!(
+                s,
+                Statement::Drop {
+                    object_type: ast::ObjectType::Table | ast::ObjectType::Index,
+                    ..
+                }
+            );
+            if safe {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break("template import accepts only public CREATE TABLE/INDEX, INSERT, SELECT and DROP TABLE/INDEX".into())
+            }
+        }
+        fn pre_visit_relation(&mut self, n: &ObjectName) -> ControlFlow<String> {
+            Policy {
+                tables: BTreeSet::new(),
+                writing: false,
+            }
+            .pre_visit_relation(n)
+        }
+        fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<String> {
+            Policy {
+                tables: BTreeSet::new(),
+                writing: false,
+            }
+            .pre_visit_query(q)
+        }
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<String> {
+            if matches!(e,Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("generate_series"))
+            {
+                return ControlFlow::Continue(());
+            }
+            Policy {
+                tables: BTreeSet::new(),
+                writing: false,
+            }
+            .pre_visit_expr(e)
+        }
+        fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<String> {
+            if matches!(t,TableFactor::Table{name,args:Some(_),..} if name.to_string().eq_ignore_ascii_case("generate_series"))
+            {
+                return ControlFlow::Continue(());
+            }
+            Policy {
+                tables: BTreeSet::new(),
+                writing: false,
+            }
+            .pre_visit_table_factor(t)
+        }
+    }
+    let statements = Parser::parse_sql(&PostgreSqlDialect {}, dump)
+        .map_err(|e| Error::new(ExitCode::Unsupported, format!("template SQL parse: {e}")))?;
+    for stmt in statements {
+        if let ControlFlow::Break(e) = stmt.visit(&mut ImportPolicy) {
+            return Err(Error::new(ExitCode::Unsupported, e));
+        }
+    }
+    Ok(())
+}
+
+/// Explicit trusted plain-SQL dump import. Never automatic, and never overwrites
+/// an unmarked database. All dump commands execute only on this template.
+pub fn refresh_template(url: &str, name: &str, dump: &str) -> Result<(), Error> {
+    refresh_template_with_options(url, name, dump, RunOptions::default())
+}
+pub fn refresh_template_with_options(
+    url: &str,
+    name: &str,
+    dump: &str,
+    options: RunOptions,
+) -> Result<(), Error> {
+    validate_import(dump)?;
+    template_name(name)?;
+    let c = config_with_options(url, options)?;
+    install_interrupts()?;
+    let mut a = admin(&c, name)?;
+    sweep_stale(&mut a)?;
+    idle_template(&mut a, name)?;
+    let exists = a
+        .query_opt(
+            "SELECT shobj_description(oid,'pg_database') FROM pg_database WHERE datname=$1",
+            &[&name],
+        )
+        .map_err(|e| runtime(pg_error(e)))?;
+    let fresh = exists.is_none();
+    if let Some(row) = exists {
+        if row.get::<_, Option<String>>(0).as_deref() != Some(MARKER) {
+            return Err(runtime("refusing to refresh unmarked database"));
+        }
+    } else {
+        a.batch_execute(&format!(
+            "CREATE DATABASE {} TEMPLATE template0",
+            quote(name)
+        ))
+        .map_err(|e| runtime(pg_error(e)))?;
+    }
+    let result = (|| {
+        let mut target = c.clone();
+        target.dbname(name);
+        let mut target = target.connect(NoTls).map_err(|e| runtime(pg_error(e)))?;
+        let _cancel = CancelTarget::set(&target);
+        check_interrupted()?;
+        let mut tx = target.transaction().map_err(|e| runtime(pg_error(e)))?;
+        tx.batch_execute("SET LOCAL statement_timeout='60s'; SET LOCAL lock_timeout='1s'; SET LOCAL standard_conforming_strings=on; SET LOCAL search_path=public")
+            .map_err(|e| runtime(pg_error(e)))?;
+        tx.batch_execute(dump).map_err(|e| runtime(pg_error(e)))?;
+        tx.batch_execute(&format!(
+            "COMMENT ON DATABASE {} IS '{}'",
+            quote(name),
+            MARKER
+        ))
+        .map_err(|e| runtime(pg_error(e)))?;
+        check_interrupted()?;
+        tx.commit().map_err(|e| runtime(pg_error(e)))?;
+        Ok(())
+    })();
+    let result = check_interrupted().and(result);
+    if result.is_err() && fresh {
+        a.batch_execute(&format!("DROP DATABASE {}", quote(name)))
+            .map_err(|e| {
+                runtime(format!(
+                    "template import failed and cleanup failed: {}",
+                    pg_error(e)
+                ))
+            })?;
+    }
+    result
+}
+
+// Same-process clones may observe the same wall-clock tick (macOS clocks
+// commonly resolve to microseconds). Preserve the pid_epoch-nanos namespace,
+// but never reuse a timestamp within this process, even after clock rollback.
+fn next_scratch_nonce(counter: &std::sync::atomic::AtomicU64, now: u64) -> Result<u64, Error> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut previous = counter.load(Relaxed);
+    loop {
+        let next = previous
+            .checked_add(1)
+            .ok_or_else(|| runtime("scratch name sequence exhausted"))?
+            .max(now);
+        match counter.compare_exchange_weak(previous, next, Relaxed, Relaxed) {
+            Ok(_) => return Ok(next),
+            Err(actual) => previous = actual,
+        }
+    }
+}
+static SCRATCH_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct Scratch {
+    cleaned: bool,
+    admin: Client,
+    name: String,
+    config: Config,
+}
+impl Scratch {
+    fn create(c: Config, template: &str, deadline: Option<Instant>) -> Result<Self, Error> {
+        let mut a = admin(&c, template)?;
+        let _budget = BudgetCancel::new(&a, deadline);
+        sweep_stale(&mut a)?;
+        idle_template(&mut a, template)?;
+        let row = a
+            .query_opt(
+                "SELECT shobj_description(oid,'pg_database') FROM pg_database WHERE datname=$1",
+                &[&template],
+            )
+            .map_err(|e| runtime(pg_error(e)))?
+            .ok_or_else(|| {
+                runtime("tool-only template does not exist; import it explicitly with pg-template")
+            })?;
+        if row.get::<_, Option<String>>(0).as_deref() != Some(MARKER) {
+            return Err(runtime(
+                "template is not marked tool-only; use pg-template to create it",
+            ));
+        }
+        let clock = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| Error::internal("clock", e))?
+            .as_nanos()
+            .try_into()
+            .map_err(|_| runtime("scratch name clock exhausted"))?;
+        let nonce = next_scratch_nonce(&SCRATCH_NONCE, clock)?;
+        let name = format!("snail_run_{}_{nonce}", std::process::id());
+        a.batch_execute(&format!(
+            "CREATE DATABASE {} TEMPLATE {}",
+            quote(&name),
+            quote(template)
+        ))
+        .map_err(|e| {
+            runtime(format!(
+                "cannot clone template (it must have no connections): {}",
+                pg_error(e)
+            ))
+        })?;
+        let mut target = c;
+        target.dbname(&name);
+        Ok(Self {
+            cleaned: false,
+            admin: a,
+            name,
+            config: target,
+        })
+    }
+    fn cleanup(&mut self) -> Result<(), Error> {
+        if self.cleaned {
+            return Ok(());
+        }
+        // DROP DATABASE synchronously forces a checkpoint. Its storage-I/O
+        // budget is independent of query timing; contention still fails fast,
+        // and ordinary non-FORCE DROP never terminates other sessions.
+        self.admin
+            .batch_execute("SET statement_timeout='30s'; SET lock_timeout='500ms'")
+            .map_err(|e| runtime(pg_error(e)))?;
+        self.admin
+            .batch_execute(&format!("DROP DATABASE IF EXISTS {}", quote(&self.name)))
+            .map_err(|e| {
+                runtime(format!(
+                    "scratch cleanup failed for {}: {}",
+                    self.name,
+                    pg_error(e)
+                ))
+            })?;
+        self.cleaned = true;
+        Ok(())
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+
+struct Policy {
+    writing: bool,
+    tables: BTreeSet<String>,
+}
+impl Visitor for Policy {
+    type Break = String;
+    fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<String> {
+        if !matches!(s, Statement::Query(_))
+            && !(self.writing && matches!(s, Statement::Update { .. } | Statement::Delete(_)))
+        {
+            return ControlFlow::Break("only SELECT (or explicit writing UPDATE/DELETE) is permitted; DDL/COPY/multiple statements forbidden".into());
+        }
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<String> {
+        if q.with.is_some()
+            || !q.locks.is_empty()
+            || q.for_clause.is_some()
+            || q.settings.is_some()
+            || q.format_clause.is_some()
+            || !q.pipe_operators.is_empty()
+        {
+            return ControlFlow::Break(
+                "WITH, locking clauses and non-PostgreSQL query extensions are unsupported".into(),
+            );
+        }
+        fn safe_set(s: &SetExpr) -> bool {
+            match s {
+                SetExpr::Select(s) => s.into.is_none(),
+                SetExpr::Query(_) => true,
+                SetExpr::SetOperation { left, right, .. } => safe_set(left) && safe_set(right),
+                SetExpr::Values(_) => true,
+                _ => false,
+            }
+        }
+        if !safe_set(&q.body) {
+            return ControlFlow::Break("query must be SELECT/VALUES without INTO".into());
+        }
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_relation(&mut self, n: &ObjectName) -> ControlFlow<String> {
+        let name = n.to_string();
+        let table = name.strip_prefix("public.").unwrap_or(&name);
+        if !identifier(table) {
+            return ControlFlow::Break("only unquoted public table identifiers are allowed; cross-database/schema access forbidden".into());
+        }
+        self.tables.insert(table.into());
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<String> {
+        if !matches!(
+            t,
+            TableFactor::Table {
+                args: None,
+                version: None,
+                sample: None,
+                ..
+            } | TableFactor::Derived { .. }
+                | TableFactor::NestedJoin { .. }
+        ) {
+            return ControlFlow::Break(
+                "table functions, samples and foreign relation forms forbidden".into(),
+            );
+        }
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<String> {
+        let safe = match e {
+            Expr::Function(f) => {
+                let n = f.name.to_string().to_ascii_lowercase();
+                [
+                    "count",
+                    "sum",
+                    "avg",
+                    "min",
+                    "max",
+                    "coalesce",
+                    "nullif",
+                    "lower",
+                    "upper",
+                    "length",
+                    "abs",
+                    "round",
+                    "array_agg",
+                    "cardinality",
+                    "unnest",
+                    "greatest",
+                    "least",
+                ]
+                .contains(&n.as_str())
+            }
+            Expr::Cast { data_type, .. } => safe_cast(&data_type.to_string()),
+            Expr::TypedString(s) => safe_cast(&s.data_type.to_string()),
+            Expr::BinaryOp { op, .. } => [
+                "+", "-", "*", "/", "%", "=", "<>", "!=", "<", ">", "<=", ">=", "AND", "OR", "||",
+            ]
+            .contains(&op.to_string().as_str()),
+            Expr::UnaryOp { op, .. } => ["+", "-", "NOT"].contains(&op.to_string().as_str()),
+            Expr::CompoundFieldAccess { access_chain, .. } => access_chain
+                .iter()
+                .all(|a| matches!(a, ast::AccessExpr::Subscript(_))),
+            Expr::Identifier(i) if i.value.eq_ignore_ascii_case("default") => false,
+            Expr::AnyOp { compare_op, .. } | Expr::AllOp { compare_op, .. } => {
+                ["=", "<>", "!=", "<", ">", "<=", ">="].contains(&compare_op.to_string().as_str())
+            }
+            Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::Value(_)
+            | Expr::Nested(_)
+            | Expr::Case { .. }
+            | Expr::Exists { .. }
+            | Expr::Subquery(_)
+            | Expr::InList { .. }
+            | Expr::InSubquery { .. }
+            | Expr::Between { .. }
+            | Expr::Array(_)
+            | Expr::Tuple(_)
+            | Expr::IsNull(_)
+            | Expr::IsNotNull(_)
+            | Expr::IsTrue(_)
+            | Expr::IsFalse(_)
+            | Expr::IsNotTrue(_)
+            | Expr::IsNotFalse(_)
+            | Expr::IsDistinctFrom(..)
+            | Expr::IsNotDistinctFrom(..)
+            | Expr::Like { .. }
+            | Expr::ILike { .. } => true,
+            _ => false,
+        };
+        if safe {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(
+                "SQL expression/function/operator/type is outside the safe allowlist".into(),
+            )
+        }
+    }
+}
+fn safe_cast(t: &str) -> bool {
+    let upper = t.to_ascii_uppercase();
+    if let Some((base, args)) = upper.split_once('(') {
+        return ["NUMERIC", "DECIMAL"].contains(&base)
+            && args.ends_with(')')
+            && args[..args.len() - 1]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b',' || b == b' ');
+    }
+    [
+        "INT",
+        "INTEGER",
+        "INT4",
+        "BIGINT",
+        "INT8",
+        "NUMERIC",
+        "DECIMAL",
+        "TEXT",
+        "BOOLEAN",
+        "BOOL",
+        "DOUBLE PRECISION",
+        "FLOAT8",
+        "TIMESTAMPTZ",
+        "TIMESTAMP WITH TIME ZONE",
+        "INT[]",
+        "INTEGER[]",
+        "BIGINT[]",
+        "TEXT[]",
+    ]
+    .contains(&t.to_ascii_uppercase().as_str())
+}
+struct Checked {
+    tables: BTreeSet<String>,
+    ordered: bool,
+}
+fn check_sql(code: &str, writing: bool) -> SqlResult<Checked> {
+    if code.len() > 256 * 1024 {
+        return Err("SQL exceeds 256 KiB".into());
+    }
+    let statements = Parser::parse_sql(&PostgreSqlDialect {}, code)
+        .map_err(|e| format!("SQL parse refused: {e}"))?;
+    if statements.len() != 1 {
+        return Err("exactly one SQL statement is required".into());
+    }
+    let mut p = Policy {
+        writing,
+        tables: BTreeSet::new(),
+    };
+    if let ControlFlow::Break(e) = statements.visit(&mut p) {
+        return Err(e);
+    }
+    fn ordered_query(q: &ast::Query) -> bool {
+        q.order_by.is_some() || matches!(&*q.body,SetExpr::Query(inner) if ordered_query(inner))
+    }
+    let ordered = matches!(&statements[0],Statement::Query(q) if ordered_query(q));
+    Ok(Checked {
+        tables: p.tables,
+        ordered,
+    })
+}
+
+struct Prepared {
+    inner: PgPrepared,
+    packed: bool,
+}
+impl Prepared {
+    fn columns(&self) -> &[postgres::Column] {
+        self.inner.columns()
+    }
+}
+fn packed_args(args: &[Parameter]) -> Vec<Parameter> {
+    let values = args
+        .iter()
+        .map(|p| match &p.0 {
+            None => "NULL".to_owned(),
+            Some(v) => format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")),
+        })
+        .collect::<Vec<_>>();
+    vec![Parameter(Some(format!("{{{}}}", values.join(","))))]
+}
+fn variant_types(pg: &PostgresOptions, packed: bool) -> SqlResult<Vec<Type>> {
+    if packed {
+        let item = pg.parameters.first().ok_or("missing IN parameter")?;
+        let json = serde_json::json!({"type":"array","items":item});
+        let array: ParameterType =
+            serde_json::from_value(json).map_err(|_| "invalid IN array type")?;
+        Ok(vec![array.pg_type(0)?])
+    } else {
+        pg.parameters.iter().map(|p| p.pg_type(0)).collect()
+    }
+}
+#[derive(Debug)]
+struct Parameter(Option<String>);
+impl ToSql for Parameter {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        match &self.0 {
+            None => Ok(IsNull::Yes),
+            Some(s) => {
+                out.extend_from_slice(s.as_bytes());
+                Ok(IsNull::No)
+            }
+        }
+    }
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+    fn encode_format(&self, _: &Type) -> Format {
+        Format::Text
+    }
+    to_sql_checked!();
+}
+struct Raw(Vec<u8>);
+impl<'a> FromSql<'a> for Raw {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(raw.to_vec()))
+    }
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+}
+fn encode_args(types: &[ParameterType], values: &[Value]) -> SqlResult<Vec<Parameter>> {
+    if types.len() != values.len() {
+        return Err("SQL argument count does not match parameter types".into());
+    }
+    types
+        .iter()
+        .zip(values)
+        .map(|(t, v)| t.encode(v).map(Parameter))
+        .collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RowOrder {
+    Unordered,
+    Exact,
+    Peers(Vec<usize>),
+}
+impl RowOrder {
+    fn description(&self) -> &'static str {
+        match self {
+            Self::Unordered => "unordered multiset",
+            Self::Exact => "exact row order",
+            Self::Peers(_) => "ordered peer groups; multiset within equal output keys",
+        }
+    }
+}
+fn row_order(code: &str, columns: &[postgres::Column]) -> RowOrder {
+    let Ok(statements) = Parser::parse_sql(&PostgreSqlDialect {}, code) else {
+        return RowOrder::Exact;
+    };
+    let Some(Statement::Query(q)) = statements.first() else {
+        return RowOrder::Unordered;
+    };
+    fn ordered_query(q: &ast::Query) -> Option<&ast::Query> {
+        if q.order_by.is_some() {
+            Some(q)
+        } else if let SetExpr::Query(inner) = &*q.body {
+            ordered_query(inner)
+        } else {
+            None
+        }
+    }
+    let Some(q) = ordered_query(q) else {
+        return RowOrder::Unordered;
+    };
+    let Some(ast::OrderBy {
+        kind: ast::OrderByKind::Expressions(keys),
+        ..
+    }) = &q.order_by
+    else {
+        return RowOrder::Exact;
+    };
+    fn bare(e: &Expr) -> &Expr {
+        if let Expr::Nested(inner) = e {
+            bare(inner)
+        } else {
+            e
+        }
+    }
+    let mut indexes = Vec::new();
+    for key in keys {
+        let expr = bare(&key.expr);
+        let mut index = match expr {
+            Expr::Identifier(id) => {
+                let name = if id.quote_style.is_some() {
+                    id.value.clone()
+                } else {
+                    id.value.to_ascii_lowercase()
+                };
+                let matches: Vec<_> = columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.name() == name)
+                    .map(|(i, _)| i)
+                    .collect();
+                if matches.len() == 1 {
+                    Some(matches[0])
+                } else {
+                    None
+                }
+            }
+            Expr::Value(v) => {
+                if let ast::Value::Number(s, _) = &v.value {
+                    s.parse::<usize>()
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .filter(|i| *i < columns.len())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if index.is_none()
+            && let SetExpr::Select(select) = &*q.body
+        {
+            // A wildcard would invalidate positional correspondence with server columns.
+            let exprs: Option<Vec<&Expr>> = select
+                .projection
+                .iter()
+                .map(|item| match item {
+                    ast::SelectItem::UnnamedExpr(e)
+                    | ast::SelectItem::ExprWithAlias { expr: e, .. } => Some(bare(e)),
+                    _ => None,
+                })
+                .collect();
+            if let Some(exprs) = exprs {
+                index = exprs.iter().position(|e| **e == *expr);
+            }
+        }
+        let Some(index) = index else {
+            return RowOrder::Exact;
+        };
+        // For exotic PostgreSQL sort equivalences we cannot reconstruct peers safely.
+        fn supported(t: &Type) -> bool {
+            matches!(
+                t.oid(),
+                16 | 17
+                    | 18
+                    | 19
+                    | 20
+                    | 21
+                    | 23
+                    | 25
+                    | 26
+                    | 700
+                    | 701
+                    | 790
+                    | 1042
+                    | 1043
+                    | 1082
+                    | 1083
+                    | 1114
+                    | 1184
+                    | 1186
+                    | 1266
+                    | 1700
+                    | 2950
+            ) || matches!(t.kind(),postgres::types::Kind::Array(inner) if supported(inner))
+        }
+        if !supported(columns[index].type_()) {
+            return RowOrder::Exact;
+        }
+        indexes.push(index);
+    }
+    if indexes.is_empty() {
+        RowOrder::Exact
+    } else {
+        RowOrder::Peers(indexes)
+    }
+}
+fn peer_cell(oid: u32, value: &Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let v = value.as_ref()?;
+    let normalized = match oid {
+        700 if v.len() == 4 => {
+            let f = f32::from_be_bytes(v[..].try_into().unwrap());
+            (if f == 0. {
+                0f32
+            } else if f.is_nan() {
+                f32::NAN
+            } else {
+                f
+            })
+            .to_be_bytes()
+            .to_vec()
+        }
+        701 if v.len() == 8 => {
+            let f = f64::from_be_bytes(v[..].try_into().unwrap());
+            (if f == 0. {
+                0f64
+            } else if f.is_nan() {
+                f64::NAN
+            } else {
+                f
+            })
+            .to_be_bytes()
+            .to_vec()
+        }
+        1042 => v[..v.iter().rposition(|b| *b != b' ').map_or(0, |i| i + 1)].to_vec(),
+        1186 if v.len() == 16 => {
+            let time = i64::from_be_bytes(v[..8].try_into().unwrap()) as i128;
+            let days = i32::from_be_bytes(v[8..12].try_into().unwrap()) as i128;
+            let months = i32::from_be_bytes(v[12..].try_into().unwrap()) as i128;
+            (time + (days + months * 30) * 86_400_000_000i128)
+                .to_be_bytes()
+                .to_vec()
+        }
+        1700 if v.len() >= 8 && v.len().is_multiple_of(2) => {
+            let mut weight = i16::from_be_bytes(v[2..4].try_into().unwrap()) as i32;
+            let sign = u16::from_be_bytes(v[4..6].try_into().unwrap());
+            if sign != 0 && sign != 0x4000 {
+                return Some(sign.to_be_bytes().to_vec());
+            }
+            let mut digits = &v[8..];
+            while digits.starts_with(&[0, 0]) {
+                digits = &digits[2..];
+                weight -= 1;
+            }
+            while digits.ends_with(&[0, 0]) {
+                digits = &digits[..digits.len() - 2];
+            }
+            if digits.is_empty() {
+                vec![0]
+            } else {
+                let mut key = vec![1];
+                key.extend(weight.to_be_bytes());
+                key.extend(sign.to_be_bytes());
+                key.extend(digits);
+                key
+            }
+        }
+        _ if Type::from_oid(oid)
+            .is_some_and(|t| matches!(t.kind(), postgres::types::Kind::Array(_))) =>
+        {
+            // PostgreSQL array comparison includes dimensions/lower bounds, but
+            // element peers use their scalar comparator (e.g. numeric scale).
+            if v.len() < 12 {
+                return Some(v.clone());
+            }
+            let ndim = u32::from_be_bytes(v[..4].try_into().unwrap()) as usize;
+            let element_oid = u32::from_be_bytes(v[8..12].try_into().unwrap());
+            let Some(header) = ndim
+                .checked_mul(8)
+                .and_then(|n| n.checked_add(12))
+                .filter(|n| *n <= v.len())
+            else {
+                return Some(v.clone());
+            };
+            let mut key = v[..4].to_vec();
+            key.extend(&v[8..header]);
+            let mut cursor = header;
+            while cursor < v.len() {
+                if v.len() - cursor < 4 {
+                    return Some(v.clone());
+                }
+                let len = i32::from_be_bytes(v[cursor..cursor + 4].try_into().unwrap());
+                cursor += 4;
+                if len == -1 {
+                    key.push(0);
+                } else {
+                    let Ok(len) = usize::try_from(len) else {
+                        return Some(v.clone());
+                    };
+                    if len > v.len() - cursor {
+                        return Some(v.clone());
+                    }
+                    let cell =
+                        peer_cell(element_oid, &Some(v[cursor..cursor + len].to_vec())).unwrap();
+                    cursor += len;
+                    key.push(1);
+                    key.extend((cell.len() as u64).to_be_bytes());
+                    key.extend(cell);
+                }
+            }
+            key
+        }
+        _ => v.clone(),
+    };
+    Some(normalized)
+}
+fn sort_peers(rows: &mut [Vec<Option<Vec<u8>>>], columns: &[(String, u32, i32)], keys: &[usize]) {
+    let mut start = 0;
+    while start < rows.len() {
+        let mut end = start + 1;
+        while end < rows.len()
+            && keys.iter().all(|i| {
+                peer_cell(columns[*i].1, &rows[start][*i])
+                    == peer_cell(columns[*i].1, &rows[end][*i])
+            })
+        {
+            end += 1;
+        }
+        rows[start..end].sort();
+        start = end;
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Output {
+    columns: Vec<(String, u32, i32)>,
+    rows: Vec<Vec<Option<Vec<u8>>>>,
+    affected: u64,
+    state: Vec<[u8; 32]>,
+}
+fn hash_rows(rows: &mut [Vec<Option<Vec<u8>>>], ordered: bool) -> [u8; 32] {
+    if !ordered {
+        rows.sort();
+    }
+    let mut hash = Sha256::new();
+    for row in rows {
+        hash.update((row.len() as u64).to_be_bytes());
+        for col in row {
+            match col {
+                None => hash.update([0]),
+                Some(bytes) => {
+                    hash.update([1]);
+                    hash.update((bytes.len() as u64).to_be_bytes());
+                    hash.update(bytes);
+                }
+            }
+        }
+    }
+    hash.finalize().into()
+}
+#[derive(Debug, PartialEq, Eq)]
+struct Fingerprint {
+    columns: Vec<(String, u32, i32)>,
+    digest: [u8; 32],
+    count: usize,
+    affected: u64,
+    state: Vec<[u8; 32]>,
+}
+impl Output {
+    fn fingerprint(&self, ordering: &RowOrder) -> Fingerprint {
+        let mut rows = self.rows.clone();
+        if let RowOrder::Peers(keys) = ordering {
+            sort_peers(&mut rows, &self.columns, keys);
+        }
+        Fingerprint {
+            digest: hash_rows(&mut rows, !matches!(ordering, RowOrder::Unordered)),
+            count: self.rows.len(),
+            columns: self.columns.clone(),
+            affected: self.affected,
+            state: self.state.clone(),
+        }
+    }
+}
+
+// Diagnostics normalize rows with EXACTLY the original's equality policy, then
+// identify the first wire/metadata difference. Pretty-printing never decides equality.
+fn sql_cell(oid: u32, value: &Option<Vec<u8>>) -> String {
+    let Some(v) = value else { return "NULL".into() };
+    let scalar = match oid {
+        16 if v.len() == 1 => Some((v[0] != 0).to_string()),
+        20 if v.len() == 8 => Some(i64::from_be_bytes(v[..].try_into().unwrap()).to_string()),
+        21 if v.len() == 2 => Some(i16::from_be_bytes(v[..].try_into().unwrap()).to_string()),
+        23 if v.len() == 4 => Some(i32::from_be_bytes(v[..].try_into().unwrap()).to_string()),
+        26 if v.len() == 4 => Some(u32::from_be_bytes(v[..].try_into().unwrap()).to_string()),
+        700 if v.len() == 4 => Some(f32::from_be_bytes(v[..].try_into().unwrap()).to_string()),
+        701 if v.len() == 8 => Some(f64::from_be_bytes(v[..].try_into().unwrap()).to_string()),
+        18 | 19 | 25 | 1042 | 1043 => std::str::from_utf8(v)
+            .ok()
+            .map(|s| serde_json::to_string(s).unwrap()),
+        114 => std::str::from_utf8(v).ok().map(str::to_owned),
+        3802 if v.first() == Some(&1) => std::str::from_utf8(&v[1..]).ok().map(str::to_owned),
+        1700 if v.len() >= 8 && v.len().is_multiple_of(2) => {
+            let n = i16::from_be_bytes(v[..2].try_into().unwrap());
+            let weight = i16::from_be_bytes(v[2..4].try_into().unwrap()) as i32;
+            let sign = u16::from_be_bytes(v[4..6].try_into().unwrap());
+            let scale = u16::from_be_bytes(v[6..8].try_into().unwrap()) as usize;
+            if sign == 0xc000 {
+                Some("NaN".into())
+            } else if sign == 0xd000 {
+                Some("Infinity".into())
+            } else if sign == 0xf000 {
+                Some("-Infinity".into())
+            } else if n >= 0
+                && v.len() == 8 + n as usize * 2
+                && scale <= 16383
+                && weight.abs() < 16384
+            {
+                let digit = |pos: i32| {
+                    let i = weight - pos;
+                    if i >= 0 && i < (n as i32) {
+                        u16::from_be_bytes(
+                            v[8 + i as usize * 2..10 + i as usize * 2]
+                                .try_into()
+                                .unwrap(),
+                        )
+                    } else {
+                        0
+                    }
+                };
+                let mut text = if sign == 0x4000 {
+                    "-".to_owned()
+                } else {
+                    String::new()
+                };
+                if weight < 0 {
+                    text.push('0')
+                } else {
+                    for pos in (0..=weight).rev() {
+                        if pos == weight {
+                            text.push_str(&digit(pos).to_string())
+                        } else {
+                            text.push_str(&format!("{:04}", digit(pos)))
+                        }
+                    }
+                }
+                if scale > 0 {
+                    text.push('.');
+                    let mut fraction = String::new();
+                    for i in 1..=scale.div_ceil(4) {
+                        fraction.push_str(&format!("{:04}", digit(-(i as i32))))
+                    }
+                    text.push_str(&fraction[..scale]);
+                }
+                Some(text)
+            } else {
+                None
+            }
+        }
+        1114 | 1184 if v.len() == 8 => {
+            let micros = i64::from_be_bytes(v[..].try_into().unwrap());
+            let unix = 946_684_800_000_000_i64.checked_add(micros);
+            unix.and_then(|u| {
+                chrono::DateTime::from_timestamp(
+                    u.div_euclid(1000000),
+                    u.rem_euclid(1000000) as u32 * 1000,
+                )
+            })
+            .map(|d| serde_json::to_string(&d.to_rfc3339()).unwrap())
+        }
+        _ => None,
+    };
+    scalar
+        .unwrap_or_else(|| {
+            format!(
+                "binary(oid={oid},hex={})",
+                v.iter()
+                    .take(80)
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            )
+        })
+        .chars()
+        .take(200)
+        .collect()
+}
+fn output_difference(expected: &Output, actual: &Output, ordering: &RowOrder) -> String {
+    let diff = |path: String, e: String, a: String| {
+        crate::diagnostics::bounded(&format!(
+            "{}: expected {}, actual {}",
+            crate::diagnostics::path(&path),
+            e.chars().take(200).collect::<String>(),
+            a.chars().take(200).collect::<String>()
+        ))
+    };
+    for i in 0..expected.columns.len().max(actual.columns.len()) {
+        if expected.columns.get(i) != actual.columns.get(i) {
+            return diff(
+                format!("$.columns[{i}]"),
+                format!("{:?}", expected.columns.get(i)),
+                format!("{:?}", actual.columns.get(i)),
+            );
+        }
+    }
+    let normalize = |o: &Output| {
+        let mut rows = o.rows.clone();
+        match ordering {
+            RowOrder::Unordered => rows.sort(),
+            RowOrder::Exact => (),
+            RowOrder::Peers(keys) => sort_peers(&mut rows, &o.columns, keys),
+        }
+        rows
+    };
+    let e = normalize(expected);
+    let a = normalize(actual);
+    for i in 0..e.len().max(a.len()) {
+        let (Some(er), Some(ar)) = (e.get(i), a.get(i)) else {
+            return diff(
+                format!("$.rows[{i}]"),
+                if e.get(i).is_some() {
+                    "<row>"
+                } else {
+                    "<missing>"
+                }
+                .into(),
+                if a.get(i).is_some() {
+                    "<row>"
+                } else {
+                    "<missing>"
+                }
+                .into(),
+            );
+        };
+        for (j, (ev, av)) in er.iter().zip(ar).enumerate() {
+            if ev != av {
+                let (name, oid, _) = &expected.columns[j];
+                let field = if identifier(name) {
+                    format!(".{name}")
+                } else {
+                    format!("[{}]", serde_json::to_string(name).unwrap())
+                };
+                return diff(
+                    format!("$.rows[{i}]{field}"),
+                    sql_cell(*oid, ev),
+                    sql_cell(*oid, av),
+                );
+            }
+        }
+    }
+    if expected.affected != actual.affected {
+        return diff(
+            "$.affected".into(),
+            expected.affected.to_string(),
+            actual.affected.to_string(),
+        );
+    }
+    for (i, (e, a)) in expected.state.iter().zip(&actual.state).enumerate() {
+        if e != a {
+            return diff(
+                format!("$.state[{i}]"),
+                "<table digest>".into(),
+                "<different table digest>".into(),
+            );
+        }
+    }
+    "$: outputs differ (diagnostic rerun no longer reproduces the mismatch)".into()
+}
+fn collect(iter: &mut postgres::RowIter<'_>) -> SqlResult<Vec<Vec<Option<Vec<u8>>>>> {
+    let mut rows = Vec::new();
+    let mut bytes = 0;
+    while let Some(row) = iter.next().map_err(pg_error)? {
+        if rows.len() >= MAX_ROWS {
+            return Err("SQL result exceeds 200000 rows".into());
+        }
+        let mut r = Vec::new();
+        for i in 0..row.len() {
+            let value = row
+                .try_get::<_, Option<Raw>>(i)
+                .map_err(pg_error)?
+                .map(|r| r.0);
+            bytes += value.as_ref().map_or(1, Vec::len);
+            if bytes > MAX_BYTES {
+                return Err("SQL result exceeds 32 MiB".into());
+            }
+            r.push(value);
+        }
+        rows.push(r);
+    }
+    Ok(rows)
+}
+
+#[derive(Serialize)]
+pub struct SqlDetails {
+    pub template: String,
+    pub scratch_cleaned: bool,
+    pub ordered: bool,
+    pub ordering_policy: String,
+    pub order_note: Option<String>,
+    pub writing: bool,
+    pub statement_timeout_ms: u64,
+    pub lock_timeout_ms: u64,
+    pub idle_in_transaction_session_timeout_ms: u64,
+    pub seed: u32,
+    pub calibrated_iterations_per_size: Vec<usize>,
+    pub target_sample_us: u64,
+    pub total_wall_ms: f64,
+    pub explain_original: Vec<String>,
+    pub explain_winner: Vec<String>,
+}
+
+fn verify_tables(client: &mut Client, tables: &BTreeSet<String>, writing: bool) -> SqlResult<()> {
+    for table in tables {
+        let row=client.query_opt("SELECT c.relkind::text,c.relrowsecurity,c.relhasrules, EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=c.oid AND NOT tgisinternal), EXISTS(SELECT 1 FROM pg_inherits WHERE inhparent=c.oid OR inhrelid=c.oid) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1", &[table]).map_err(pg_error)?.ok_or_else(||format!("table public.{table} does not exist"))?;
+        if row.get::<_, String>(0) != "r"
+            || row.get::<_, bool>(1)
+            || row.get::<_, bool>(2)
+            || row.get::<_, bool>(3)
+            || row.get::<_, bool>(4)
+        {
+            return Err(format!(
+                "public.{table}: only ordinary tables without inheritance/RLS/rules/user triggers are supported"
+            ));
+        }
+        let unsafe_columns:i64=client.query_one("SELECT count(*) FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid JOIN pg_namespace n ON n.oid=t.typnamespace WHERE a.attrelid=('public.' || $1)::regclass AND a.attnum>0 AND NOT a.attisdropped AND (n.nspname<>'pg_catalog' OR a.attgenerated<>'')",&[table]).map_err(pg_error)?.get(0);
+        if unsafe_columns > 0 {
+            return Err(format!(
+                "public.{table}: custom/generated column types unsupported"
+            ));
+        }
+        if writing {
+            let hazards:i64=client.query_one("SELECT (SELECT count(*) FROM pg_trigger WHERE tgrelid=('public.' || $1)::regclass) + (SELECT count(*) FROM pg_constraint WHERE conrelid=('public.' || $1)::regclass AND contype NOT IN ('p','u','n')) + (SELECT count(*) FROM pg_index WHERE indrelid=('public.' || $1)::regclass AND (indexprs IS NOT NULL OR indpred IS NOT NULL))", &[table]).map_err(pg_error)?.get(0);
+            if hazards > 0 {
+                return Err(format!(
+                    "public.{table}: writes with triggers/FKs/checks/expression indexes unsupported"
+                ));
+            }
+        }
+        let nonempty = client
+            .query_one(
+                &format!("SELECT EXISTS(SELECT 1 FROM public.{})", quote(table)),
+                &[],
+            )
+            .map_err(pg_error)?
+            .get::<_, bool>(0);
+        if !nonempty {
+            return Err(format!(
+                "public.{table} is empty; timing empty tables is meaningless"
+            ));
+        }
+    }
+    Ok(())
+}
+fn run_call(
+    client: &mut Client,
+    stmt: &Prepared,
+    args: &[Parameter],
+    pg: &PostgresOptions,
+    tables: &BTreeSet<String>,
+    deadline: Instant,
+) -> SqlResult<(Output, f64)> {
+    check_interrupted().map_err(|e| e.to_string())?;
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis() as u64;
+    if remaining == 0 {
+        return Err("SQL wall budget exhausted".into());
+    }
+    let timeout = pg.statement_timeout_ms.min(remaining);
+    let mut tx = client.transaction().map_err(pg_error)?;
+    let result = (|| {
+        if !pg.writing {
+            tx.batch_execute("SET TRANSACTION READ ONLY")
+                .map_err(pg_error)?;
+        }
+        tx.batch_execute(&format!("SET LOCAL statement_timeout='{timeout}ms'; SET LOCAL lock_timeout='100ms'; SET LOCAL idle_in_transaction_session_timeout='2000ms'; SET LOCAL search_path=pg_catalog,public; SET LOCAL timezone='UTC'; SET LOCAL work_mem='16MB'")).map_err(pg_error)?;
+        let columns = stmt
+            .columns()
+            .iter()
+            .map(|c| (c.name().to_owned(), c.type_().oid(), c.type_modifier()))
+            .collect();
+        let bound = if stmt.packed {
+            packed_args(args)
+        } else {
+            vec![]
+        };
+        let args = if stmt.packed { &bound } else { args };
+        let refs: Vec<&(dyn ToSql + Sync)> = args.iter().map(|p| p as _).collect();
+        let start = Instant::now();
+        let mut iter = tx.query_raw(&stmt.inner, refs).map_err(pg_error)?;
+        let rows = collect(&mut iter)?;
+        let affected = iter.rows_affected().unwrap_or(rows.len() as u64);
+        drop(iter);
+        let elapsed = start.elapsed().as_secs_f64() * 1e6;
+        // State equality is essential for writing queries; RETURNING alone is insufficient.
+        let mut state = Vec::new();
+        if pg.writing {
+            for table in tables {
+                let mut iter = tx
+                    .query_raw(
+                        &format!("SELECT * FROM public.{}", quote(table)),
+                        std::iter::empty::<&(dyn ToSql + Sync)>(),
+                    )
+                    .map_err(pg_error)?;
+                let mut rows = collect(&mut iter)?;
+                state.push(hash_rows(&mut rows, false));
+            }
+        }
+        Ok((
+            Output {
+                columns,
+                rows,
+                affected,
+                state,
+            },
+            elapsed,
+        ))
+    })();
+    // Explicit rollback on every path; connection drop is the final backstop.
+    tx.rollback().map_err(pg_error)?;
+    result
+}
+fn explain(
+    client: &mut Client,
+    code: &str,
+    args: &[Parameter],
+    pg: &PostgresOptions,
+    packed: bool,
+) -> SqlResult<Vec<String>> {
+    let types = variant_types(pg, packed);
+    let bound = if packed { packed_args(args) } else { vec![] };
+    let args = if packed { &bound } else { args };
+    let statement = client
+        .prepare_typed(&format!("EXPLAIN (ANALYZE, BUFFERS) {code}"), &types?)
+        .map_err(pg_error)?;
+    let mut tx = client.transaction().map_err(pg_error)?;
+    let result = (|| {
+        if !pg.writing {
+            tx.batch_execute("SET TRANSACTION READ ONLY")
+                .map_err(pg_error)?;
+        }
+        tx.batch_execute(&format!("SET LOCAL statement_timeout='{}ms'; SET LOCAL lock_timeout='100ms'; SET LOCAL idle_in_transaction_session_timeout='2000ms'",pg.statement_timeout_ms)).map_err(pg_error)?;
+        let refs: Vec<&(dyn ToSql + Sync)> = args.iter().map(|p| p as _).collect();
+        tx.query(&statement, &refs)
+            .map_err(pg_error)
+            .map(|rows| rows.into_iter().map(|r| r.get(0)).collect())
+    })();
+    tx.rollback().map_err(pg_error)?;
+    result
+}
+
+fn batch_args(
+    pg: &PostgresOptions,
+    scale: usize,
+    batch: u64,
+    call: usize,
+    seed: u32,
+) -> SqlResult<Vec<Parameter>> {
+    let s = &pg.scales[scale];
+    let mut args = s.args.clone();
+    for (i, (value, jitter)) in args.iter_mut().zip(&s.jitter).enumerate() {
+        if *jitter > 0 {
+            let mut x = (seed as u64)
+                ^ batch.wrapping_mul(0x9e3779b97f4a7c15)
+                ^ (call as u64).wrapping_mul(0xd1b54a32d192ed03)
+                ^ (i as u64 * 7919);
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xbf58476d1ce4e5b9);
+            x ^= x >> 27;
+            let delta = (x % (*jitter as u64 + 1)) as i64;
+            *value = pg.parameters[i].jitter(value, delta)?;
+        }
+    }
+    encode_args(&pg.parameters, &args)
+}
+
+pub fn evaluate<'a>(
+    parsed: &'a ParsedManifest,
+    mode: Mode,
+    url: Option<&str>,
+    options: RunOptions,
+) -> Result<Report<'a>, Error> {
+    evaluate_cached(parsed, mode, url, options, None)
+}
+pub fn evaluate_cached<'a>(
+    parsed: &'a ParsedManifest,
+    mode: Mode,
+    url: Option<&str>,
+    options: RunOptions,
+    context: Option<&crate::cache::Context<'_>>,
+) -> Result<Report<'a>, Error> {
+    let start = context.map_or_else(Instant::now, |c| c.start);
+    let deadline = context.map_or_else(
+        || start + Duration::from_secs(if matches!(mode, Mode::Quick) { 8 } else { 60 }),
+        |c| c.deadline(mode),
+    );
+    let pg = parsed
+        .manifest
+        .postgres
+        .as_ref()
+        .ok_or_else(|| Error::invalid("SQL requires a postgres section"))?;
+    let url = url.ok_or_else(|| {
+        Error::new(
+            ExitCode::Usage,
+            "SQL requires --pg-url pointing at a caller-supplied server maintenance database",
+        )
+    })?;
+    if parsed.manifest.candidates.len() > 16 {
+        return Err(Error::new(
+            ExitCode::Unsupported,
+            "at most 16 SQL candidates",
+        ));
+    }
+    let codes: Vec<_> = std::iter::once(parsed.manifest.original.code.as_str())
+        .chain(parsed.manifest.candidates.iter().map(|c| c.code.as_str()))
+        .collect();
+    let checked: SqlResult<Vec<_>> = codes.iter().map(|c| check_sql(c, pg.writing)).collect();
+    let checked = checked.map_err(|s| Error::new(ExitCode::Unsupported, s))?;
+    install_interrupts()?;
+    check_interrupted()?;
+    let mut scratch = match Scratch::create(
+        config_with_options(url, options)?,
+        &pg.template,
+        Some(deadline),
+    ) {
+        Err(_) if matches!(mode, Mode::Quick) && Instant::now() >= deadline => {
+            return Ok(Report::budget_reached(
+                parsed,
+                mode,
+                "PostgreSQL setup incomplete",
+            ));
+        }
+        result => result?,
+    };
+    if options.progress {
+        eprintln!("snail: postgres scratch ready: {}", scratch.name);
+    }
+    let result = (|| {
+        let mut client = scratch
+            .config
+            .connect(NoTls)
+            .map_err(|e| runtime(pg_error(e)))?;
+        let _cancel = CancelTarget::set(&client);
+        let budget_cancel = BudgetCancel::new(&client, Some(deadline));
+        check_interrupted()?;
+        client.batch_execute(&format!("SET statement_timeout='{}ms'; SET lock_timeout='100ms'; SET idle_in_transaction_session_timeout='2000ms'; SET search_path=pg_catalog,public; SET timezone='UTC'; SET standard_conforming_strings=on",pg.statement_timeout_ms)).map_err(|e|runtime(pg_error(e)))?;
+        let tables: BTreeSet<_> = checked
+            .iter()
+            .flat_map(|c| c.tables.iter().cloned())
+            .collect();
+        // Trusted template must contain only ordinary built-in data. No user routines,
+        // casts/operators, views, foreign tables, rules or triggers as hidden execution.
+        let unsafe_objects:i64=client.query_one("SELECT (SELECT count(*) FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname='public' AND t.typtype NOT IN ('c') AND t.typelem=0) + (SELECT count(*) FROM pg_operator o JOIN pg_namespace n ON n.oid=o.oprnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema'))",&[]).map_err(|e|runtime(pg_error(e)))?.get(0);
+        if unsafe_objects > 0 {
+            return Err(Error::new(
+                ExitCode::Unsupported,
+                "template contains custom types/operators",
+            ));
+        }
+        let custom:i64=client.query_one("SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema')",&[]).map_err(|e|runtime(pg_error(e)))?.get(0);
+        if custom > 0 {
+            return Err(Error::new(
+                ExitCode::Unsupported,
+                "template contains user/extension routines; only built-in data templates are supported",
+            ));
+        }
+        verify_tables(&mut client, &tables, pg.writing)
+            .map_err(|s| Error::new(ExitCode::Unsupported, s))?;
+        client
+            .batch_execute("SET statement_timeout='2000ms'; ANALYZE")
+            .map_err(|e| runtime(pg_error(e)))?;
+        let mut report = Report::step1(parsed, mode);
+        report.runtime_versions.detected_postgres = Some(
+            client
+                .query_one("SHOW server_version", &[])
+                .map_err(|e| runtime(pg_error(e)))?
+                .get(0),
+        );
+        report.runtime_versions.status = "detected; requested versions are advisory";
+        // Fingerprint schema, indexes and all referenced data outside the timer.
+        // Hashes only leave this process; neither rows nor URL enter the cache.
+        let fingerprint = if context.is_some_and(|c| !c.options.disabled) {
+            (|| -> Result<String, Error> {
+        let mut fingerprint = Sha256::new();
+        fingerprint.update(url.as_bytes());
+        for row in client.query("SELECT table_name,column_name,data_type,udt_name,is_nullable,column_default FROM information_schema.columns WHERE table_schema='public' ORDER BY table_name,ordinal_position", &[]).map_err(|e|runtime(pg_error(e)))? {
+            for i in 0..6 { fingerprint.update(format!("{:?}",row.get::<_,Option<String>>(i)).as_bytes()); }
+        }
+        for row in client
+            .query(
+                "SELECT indexdef FROM pg_indexes WHERE schemaname='public' ORDER BY indexname",
+                &[],
+            )
+            .map_err(|e| runtime(pg_error(e)))?
+        {
+            fingerprint.update(row.get::<_, String>(0).as_bytes());
+        }
+        for table in &tables {
+            let mut iter = client
+                .query_raw(
+                    &format!("SELECT * FROM public.{}", quote(table)),
+                    std::iter::empty::<&(dyn ToSql + Sync)>(),
+                )
+                .map_err(|e| runtime(pg_error(e)))?;
+            let mut rows = collect(&mut iter).map_err(runtime)?;
+            fingerprint.update(table.as_bytes());
+            fingerprint.update(hash_rows(&mut rows, false));
+        }
+        Ok(format!("{:x}", fingerprint.finalize()))
+            })().ok()
+        } else {
+            None
+        };
+        let cache = crate::cache::Session::new(
+            context.filter(|_| fingerprint.is_some()),
+            parsed,
+            report
+                .runtime_versions
+                .detected_postgres
+                .as_deref()
+                .unwrap(),
+            fingerprint.as_deref(),
+            mode,
+        );
+        let details = SqlDetails {
+            template: pg.template.clone(),
+            scratch_cleaned: false,
+            ordered: checked[0].ordered,
+            ordering_policy: String::new(),
+            order_note: None,
+            writing: pg.writing,
+            statement_timeout_ms: pg.statement_timeout_ms,
+            lock_timeout_ms: 100,
+            idle_in_transaction_session_timeout_ms: 2000,
+            seed: parsed.generation_seed,
+            calibrated_iterations_per_size: vec![1; 3],
+            target_sample_us: if matches!(mode, Mode::Quick) {
+                2_000
+            } else {
+                20_000
+            },
+            total_wall_ms: 0.,
+            explain_original: vec![],
+            explain_winner: vec![],
+        };
+        report.postgres = Some(details);
+        evaluate_queries(
+            &mut client,
+            parsed,
+            mode,
+            pg,
+            &codes,
+            &checked,
+            &tables,
+            &mut report,
+            start,
+            deadline,
+            &cache,
+        )?;
+        report.refresh_timing_sources(&cache);
+        cache.store(&report);
+        drop(budget_cancel);
+        drop(client);
+        Ok(report)
+    })();
+    scratch.cleanup()?;
+    check_interrupted()?;
+    let mut report = match result {
+        Err(_) if matches!(mode, Mode::Quick) && Instant::now() >= deadline => {
+            let mut report = Report::step1(parsed, mode);
+            report.quick_budget_reached = true;
+            report.decision = selection::Decision::original(
+                "quick budget reached: setup/correctness incomplete; original retained",
+            );
+            report
+        }
+        result => result?,
+    };
+    for c in &mut report.candidates {
+        if c.not_selected_reason.is_none() && c.id != report.decision.winner {
+            c.not_selected_reason = Some(
+                c.reason
+                    .clone()
+                    .unwrap_or_else(|| report.decision.reason.clone()),
+            );
+            if c.status.starts_with("not evaluated") {
+                c.status = "not evaluated";
+            }
+        }
+    }
+    if let Some(details) = &mut report.postgres {
+        details.scratch_cleaned = true;
+        details.total_wall_ms = start.elapsed().as_secs_f64() * 1000.;
+    }
+    Ok(report)
+}
+
+fn measurements<'r>(report: &'r mut Report<'_>, index: usize) -> &'r mut Measurements {
+    if index == 0 {
+        &mut report.original_measurements
+    } else {
+        &mut report.candidates[index - 1].measurements
+    }
+}
+fn fail_variant(report: &mut Report<'_>, index: usize, reason: String) {
+    measurements(report, index)
+        .edge_cases_failed
+        .push(reason.clone());
+    if index > 0 {
+        let c = &mut report.candidates[index - 1];
+        c.status = "failed";
+        c.reason = Some(reason);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_queries(
+    client: &mut Client,
+    parsed: &ParsedManifest,
+    mode: Mode,
+    pg: &PostgresOptions,
+    codes: &[&str],
+    _checked: &[Checked],
+    tables: &BTreeSet<String>,
+    report: &mut Report<'_>,
+    start: Instant,
+    deadline: Instant,
+    cache: &crate::cache::Session,
+) -> Result<(), Error> {
+    let types: Vec<_> = pg
+        .parameters
+        .iter()
+        .map(|p| p.pg_type(0).unwrap())
+        .collect();
+    let mut statements = Vec::new();
+    for (i, code) in codes.iter().enumerate() {
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        if remaining == 0 {
+            fail_variant(report, i, "wall budget exhausted before prepare".into());
+            statements.push(None);
+            continue;
+        }
+        client
+            .batch_execute(&format!(
+                "SET statement_timeout='{}ms'",
+                remaining.min(2000)
+            ))
+            .map_err(|e| runtime(pg_error(e)))?;
+        if i > 0 && parsed.manifest.candidates[i - 1].id == "kf:offset-keyset" {
+            let mut valid = true;
+            for key in &parsed.manifest.known_fixes.unique_keys {
+                let exists=client.query_one("SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0] JOIN pg_opclass opc ON opc.oid=i.indclass[0] JOIN pg_am am ON am.oid=opc.opcmethod WHERE i.indrelid=to_regclass('public.' || $1) AND i.indisunique AND i.indisvalid AND i.indnkeyatts=1 AND i.indpred IS NULL AND i.indexprs IS NULL AND a.attname=$2 AND a.attnotnull AND opc.opcdefault AND am.amname='btree' AND i.indcollation[0]=a.attcollation)", &[&key.table,&key.column]).map_err(|e|runtime(pg_error(e)))?.get::<_,bool>(0);
+                valid &= exists;
+            }
+            if !valid {
+                fail_variant(report,i,"declared unique NOT NULL key is not backed by a valid single-column constraint/index".into());
+                statements.push(None);
+                continue;
+            }
+        }
+        let packed = i > 0 && parsed.manifest.candidates[i - 1].sql_pack;
+        let types = if packed {
+            variant_types(pg, true).map_err(Error::invalid)?
+        } else {
+            types.clone()
+        };
+        match client.prepare_typed(code, &types) {
+            Ok(s) => statements.push(Some(Prepared { inner: s, packed })),
+            Err(e) => {
+                fail_variant(report, i, pg_error(e));
+                if i == 0 {
+                    report.decision = selection::Decision::original("baseline_execution_failed");
+                    return Ok(());
+                }
+                statements.push(None);
+            }
+        }
+    }
+    let mut cases: Vec<Vec<Parameter>> = parsed
+        .manifest
+        .inputs
+        .cases
+        .iter()
+        .map(|c| encode_args(&pg.parameters, &c.args).unwrap())
+        .collect();
+    // Independently indexed parameter edges include NULL and DST boundaries.
+    for n in 0..12 {
+        cases.push(
+            encode_args(
+                &pg.parameters,
+                &pg.parameters
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| t.edge(n * 31 + i * 7))
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(Error::invalid)?,
+        );
+    }
+    for scale in 0..3 {
+        cases.push(batch_args(pg, scale, 0, 0, parsed.generation_seed).map_err(Error::invalid)?);
+    }
+    for (index, t) in pg.parameters.iter().enumerate() {
+        for value in t.array_boundaries() {
+            let mut args = pg.scales[0].args.clone();
+            args[index] = value;
+            cases.push(encode_args(&pg.parameters, &args).map_err(Error::invalid)?);
+        }
+    }
+    let ordering = statements[0]
+        .as_ref()
+        .map(|statement| row_order(codes[0], statement.columns()))
+        .unwrap_or(RowOrder::Exact);
+    let details = report.postgres.as_mut().unwrap();
+    details.ordering_policy = ordering.description().into();
+    details.order_note = matches!(ordering, RowOrder::Exact)
+        .then(|| "order not total: peers compared exactly".into());
+    let mut active: Vec<_> = statements.iter().map(Option::is_some).collect();
+    let check_suite =
+        |client: &mut Client, report: &mut Report<'_>, active: &mut Vec<bool>| -> SqlResult<()> {
+            if !active[0] {
+                return Err("baseline prepare failed".into());
+            }
+            for args in &cases {
+                if Instant::now() >= deadline {
+                    return Err("SQL wall budget exhausted in correctness checks".into());
+                }
+                let base_output = run_call(
+                    client,
+                    statements[0].as_ref().unwrap(),
+                    args,
+                    pg,
+                    tables,
+                    deadline,
+                )?
+                .0;
+                let base = base_output.fingerprint(&ordering);
+                let m = measurements(report, 0);
+                m.check_digest = Some(crate::diagnostics::digest(&format!(
+                    "{}:{base:?}",
+                    m.check_digest.as_deref().unwrap_or("")
+                )));
+                *measurements(report, 0).edge_cases_passed.get_or_insert(0) += 1;
+                for i in 1..codes.len() {
+                    if active[i] {
+                        let result = run_call(
+                            client,
+                            statements[i].as_ref().unwrap(),
+                            args,
+                            pg,
+                            tables,
+                            deadline,
+                        );
+                        match result {
+                            Ok((v, _)) if v.fingerprint(&ordering) == base => {
+                                let m = measurements(report, i);
+                                m.check_digest = Some(crate::diagnostics::digest(&format!(
+                                    "{}:{base:?}",
+                                    m.check_digest.as_deref().unwrap_or("")
+                                )));
+                                *measurements(report, i).edge_cases_passed.get_or_insert(0) += 1;
+                            }
+                            Ok((v, _)) => {
+                                active[i] = false;
+                                fail_variant(
+                                    report,
+                                    i,
+                                    format!(
+                                        "row/column/type/NULL/order/affected-state mismatch: {}",
+                                        output_difference(&base_output, &v, &ordering)
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                active[i] = false;
+                                fail_variant(report, i, e);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+    let validation_start = Instant::now();
+    if let Err(e) = check_suite(client, report, &mut active) {
+        fail_variant(report, 0, e);
+        report.quick_budget_reached = matches!(mode, Mode::Quick) && Instant::now() >= deadline;
+        report.decision = selection::Decision::original(if report.quick_budget_reached {
+            "quick budget reached: correctness checks incomplete; original retained"
+        } else {
+            "baseline_execution_failed"
+        });
+        return Ok(());
+    }
+    let validation_duration = validation_start.elapsed();
+    let reserve =
+        validation_duration.mul_f64(1.5) + Duration::from_millis(pg.statement_timeout_ms * 2 + 100);
+    let sampling_deadline = deadline.checked_sub(reserve).unwrap_or(start);
+    for (i, c) in report.candidates.iter_mut().enumerate() {
+        if active[i + 1] {
+            c.status = "passed";
+        }
+    }
+    let mut iterations = vec![1usize; 3];
+    let mut samples = vec![vec![Vec::new(); 3]; codes.len()];
+    let mut batch = 1u64;
+    // Warm up every variant and calibrate on the original. Every calibration
+    // output is checked too; oracle fingerprints are computed outside timers.
+    let all_cached = active.iter().enumerate().all(|(i, a)| !*a || cache.hit(i));
+    for (scale, count) in iterations.iter_mut().enumerate() {
+        if all_cached {
+            break;
+        }
+        if Instant::now() >= sampling_deadline {
+            break;
+        }
+        let calibration_start = Instant::now();
+        let args =
+            batch_args(pg, scale, batch, 0, parsed.generation_seed).map_err(Error::invalid)?;
+        batch += 1;
+        let expected = match run_call(
+            client,
+            statements[0].as_ref().unwrap(),
+            &args,
+            pg,
+            tables,
+            deadline,
+        ) {
+            Ok((out, _)) => out.fingerprint(&ordering),
+            Err(e) => {
+                fail_variant(report, 0, e);
+                report.decision = selection::Decision::original("baseline_execution_failed");
+                return Ok(());
+            }
+        };
+        let (out, time) = match run_call(
+            client,
+            statements[0].as_ref().unwrap(),
+            &args,
+            pg,
+            tables,
+            deadline,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                fail_variant(report, 0, e);
+                report.decision = selection::Decision::original("baseline_execution_failed");
+                return Ok(());
+            }
+        };
+        let base = out.fingerprint(&ordering);
+        if base != expected {
+            fail_variant(report, 0, "baseline calibration output mismatch".into());
+            report.decision = selection::Decision::original("baseline_execution_failed");
+            return Ok(());
+        }
+        let wall_per_call = calibration_start.elapsed().as_secs_f64() / 2.;
+        let rounds = if matches!(mode, Mode::Quick) { 3. } else { 12. };
+        let wall_cap = (sampling_deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs_f64()
+            * 0.5
+            / (rounds
+                * 3.
+                * (active.iter().filter(|v| **v).count() + 1) as f64
+                * wall_per_call.max(0.000001)))
+        .floor()
+        .max(1.) as usize;
+        let target = if matches!(mode, Mode::Quick) {
+            2_000.
+        } else {
+            20_000.
+        };
+        *count = ((target / time.max(1.)).ceil().clamp(1., 64.) as usize).min(wall_cap);
+        measurements(report, 0).timed_calls_checked += 1;
+        for i in 1..codes.len() {
+            if active[i] {
+                match run_call(
+                    client,
+                    statements[i].as_ref().unwrap(),
+                    &args,
+                    pg,
+                    tables,
+                    deadline,
+                ) {
+                    Ok((v, _)) if v.fingerprint(&ordering) == base => {
+                        measurements(report, i).timed_calls_checked += 1
+                    }
+                    Ok((v, _)) => {
+                        active[i] = false;
+                        fail_variant(
+                            report,
+                            i,
+                            format!(
+                                "calibration output mismatch: {}",
+                                output_difference(&out, &v, &ordering)
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        active[i] = false;
+                        fail_variant(report, i, e);
+                    }
+                }
+            }
+        }
+    }
+    report
+        .postgres
+        .as_mut()
+        .unwrap()
+        .calibrated_iterations_per_size = iterations.clone();
+    let rounds = if matches!(mode, Mode::Quick) { 3 } else { 28 };
+    let mut capped = false;
+    let mut previous_round = Duration::from_millis(50);
+    for round in 0..if all_cached { 0 } else { rounds } {
+        // Round-boundary budget: retain only earlier complete rounds.
+        if sampling_deadline.saturating_duration_since(Instant::now()) < previous_round.mul_f64(1.4)
+        {
+            capped = true;
+            break;
+        }
+        let round_start = Instant::now();
+        let mut round_samples = vec![vec![0.; 3]; codes.len()];
+        'scales: for (scale, count) in iterations.iter().enumerate() {
+            let args: Vec<_> = (0..*count)
+                .map(|call| batch_args(pg, scale, batch, call, parsed.generation_seed))
+                .collect::<SqlResult<_>>()
+                .map_err(Error::invalid)?;
+            batch += 1;
+            let mut oracle = Vec::new();
+            for a in &args {
+                if Instant::now() >= sampling_deadline {
+                    capped = true;
+                    break 'scales;
+                }
+                match run_call(
+                    client,
+                    statements[0].as_ref().unwrap(),
+                    a,
+                    pg,
+                    tables,
+                    deadline,
+                ) {
+                    Ok((v, _)) => oracle.push(v.fingerprint(&ordering)),
+                    Err(e) => {
+                        active[0] = false;
+                        fail_variant(report, 0, e);
+                        break 'scales;
+                    }
+                }
+            }
+            for offset in 0..codes.len() {
+                let i = (round + offset) % codes.len();
+                if !active[i] || cache.hit(i) {
+                    continue;
+                }
+                let mut total = 0.;
+                for (a, expected) in args.iter().zip(&oracle) {
+                    if Instant::now() >= sampling_deadline {
+                        capped = true;
+                        break 'scales;
+                    }
+                    match run_call(
+                        client,
+                        statements[i].as_ref().unwrap(),
+                        a,
+                        pg,
+                        tables,
+                        deadline,
+                    ) {
+                        Ok((v, time)) if v.fingerprint(&ordering) == *expected => {
+                            total += time;
+                            measurements(report, i).timed_calls_checked += 1;
+                        }
+                        Ok((v, _)) => {
+                            active[i] = false;
+                            let detail = run_call(
+                                client,
+                                statements[0].as_ref().unwrap(),
+                                a,
+                                pg,
+                                tables,
+                                deadline,
+                            )
+                            .map(|(b, _)| output_difference(&b, &v, &ordering))
+                            .unwrap_or_else(|e| format!("$: diagnostic unavailable: {e}"));
+                            fail_variant(
+                                report,
+                                i,
+                                format!("timed output mismatch; diagnostic rerun: {detail}"),
+                            );
+                            break;
+                        }
+                        Err(e) => {
+                            active[i] = false;
+                            fail_variant(report, i, e);
+                            break;
+                        }
+                    }
+                }
+                round_samples[i][scale] = total / (*count as f64);
+            }
+        }
+        if capped || !active[0] {
+            break;
+        }
+        previous_round = round_start.elapsed();
+        for i in 0..codes.len() {
+            if active[i] {
+                for scale in 0..3 {
+                    samples[i][scale].push(round_samples[i][scale]);
+                }
+            }
+        }
+        if matches!(mode, Mode::Precise)
+            && round >= 7
+            && samples.iter().enumerate().all(|(i, sizes)| {
+                !active[i]
+                    || cache.hit(i)
+                    || sizes.iter().all(|v| {
+                        crate::execution::summarize(1, v).is_some_and(|t| {
+                            (t.confidence_us.upper - t.confidence_us.lower) / t.median_us <= 0.05
+                        })
+                    })
+            })
+        {
+            break;
+        }
+    }
+    // Confirm imported comparisons before repeating all checks on the same DB.
+    let sizes = pg.scales.iter().map(|s| s.size).collect::<Vec<_>>();
+    for index in cache.confirmation_order(&active, &samples, &sizes, parsed.manifest.thresholds) {
+        if Instant::now() >= sampling_deadline {
+            capped = true;
+            break;
+        }
+        let result = (|| -> Result<crate::report::CacheConfirmation, (usize, String)> {
+            let count = iterations[2];
+            let mut fresh = [Vec::new(), Vec::new()];
+            for round in 0..3 {
+                let mut args = Vec::new();
+                let mut oracle = Vec::new();
+                for call in 0..count {
+                    let a = batch_args(pg, 2, batch, call, parsed.generation_seed)
+                        .map_err(|e| (0, e))?;
+                    let output = run_call(
+                        client,
+                        statements[0].as_ref().unwrap(),
+                        &a,
+                        pg,
+                        tables,
+                        sampling_deadline,
+                    )
+                    .map_err(|e| (0, e))?
+                    .0;
+                    oracle.push(output.fingerprint(&ordering));
+                    args.push(a);
+                }
+                batch += 1;
+                let order = if round % 2 == 0 {
+                    [0, index]
+                } else {
+                    [index, 0]
+                };
+                for i in order {
+                    let mut total = 0.;
+                    for (a, expected) in args.iter().zip(&oracle) {
+                        let (output, time) = run_call(
+                            client,
+                            statements[i].as_ref().unwrap(),
+                            a,
+                            pg,
+                            tables,
+                            sampling_deadline,
+                        )
+                        .map_err(|e| (i, e))?;
+                        if output.fingerprint(&ordering) != *expected {
+                            return Err((i, "cache confirmation: timed output mismatch".into()));
+                        }
+                        total += time;
+                        measurements(report, i).timed_calls_checked += 1;
+                    }
+                    fresh[usize::from(i != 0)].push(total / count as f64);
+                }
+            }
+            Ok(crate::report::CacheConfirmation::measured(
+                sizes[2],
+                &fresh[0],
+                &fresh[1],
+                parsed.manifest.thresholds,
+            ))
+        })();
+        match result {
+            Ok(confirmation) => {
+                report.candidates[index - 1].measurements.cache_confirmation = Some(confirmation)
+            }
+            Err((i, reason)) => {
+                report.candidates[index - 1].measurements.cache_confirmation =
+                    Some(crate::report::CacheConfirmation::incomplete(reason.clone()));
+                if Instant::now() >= sampling_deadline {
+                    capped = true;
+                    break;
+                }
+                active[i] = false;
+                fail_variant(report, i, reason);
+                if i == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    if active[0]
+        && let Err(e) = check_suite(client, report, &mut active)
+    {
+        active[0] = false;
+        fail_variant(report, 0, e);
+    }
+    for i in 0..codes.len() {
+        let m = measurements(report, i);
+        m.samples_per_size = samples[i].iter().map(Vec::len).collect();
+        m.post_timing_checks_passed = active[i];
+        m.confidence_level = if m.samples_per_size.iter().any(|n| *n < 3) {
+            None
+        } else {
+            Some(1.0 - 2.0_f64.powi(1 - *m.samples_per_size.iter().min().unwrap() as i32))
+        };
+        m.sampling_status = Some(
+            if capped {
+                "quick budget reached / wall-budget cap; complete earlier rounds retained"
+            } else if matches!(mode, Mode::Quick) {
+                "quick exploratory range"
+            } else {
+                "adaptive 8–28 rounds; descriptive range (stable or cap)"
+            }
+            .into(),
+        );
+        for (scale, data) in samples[i].iter_mut().enumerate() {
+            if data.len() >= 3 {
+                data.sort_by(f64::total_cmp);
+                let n = data.len();
+                let median = if n % 2 == 0 {
+                    (data[n / 2 - 1] + data[n / 2]) / 2.
+                } else {
+                    data[n / 2]
+                };
+                m.timings_per_size.push(Timing {
+                    size: pg.scales[scale].size,
+                    median_us: median,
+                    confidence_us: ConfidenceRange {
+                        lower: data[0],
+                        upper: data[n - 1],
+                    },
+                });
+            }
+        }
+    }
+    for (i, enabled) in active.iter().enumerate() {
+        if *enabled {
+            cache.apply(i, measurements(report, i));
+        }
+    }
+    report.quick_budget_reached =
+        matches!(mode, Mode::Quick) && (capped || Instant::now() >= deadline);
+    let evaluations: Vec<_> = report
+        .candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| Evaluation {
+            id: c.id.into(),
+            passed: active[i + 1]
+                && c.measurements.timings_per_size.len() == 3
+                && cache.permits_selection(i + 1, &c.measurements),
+            timings: c.measurements.timings_per_size.clone(),
+        })
+        .collect();
+    report.decision = if !active[0] {
+        selection::Decision::original("baseline_execution_failed")
+    } else if report.original_measurements.timings_per_size.len() != 3 {
+        selection::Decision::original("baseline_timing_incomplete")
+    } else {
+        cache.select(
+            &report.original_measurements.timings_per_size,
+            &evaluations,
+            &report
+                .candidates
+                .iter()
+                .map(|c| &c.measurements)
+                .collect::<Vec<_>>(),
+            parsed.manifest.thresholds,
+        )
+    };
+    if report.candidates.is_empty() && active[0] {
+        report.decision = selection::Decision::original("no_candidates");
+    }
+    for (offset, (c, e)) in report.candidates.iter_mut().zip(&evaluations).enumerate() {
+        c.not_selected_reason = c.reason.clone().or_else(|| {
+            if !cache.permits_selection(offset + 1, &c.measurements) {
+                return Some("not selected: unconfirmed cached timing".into());
+            }
+            selection::not_selected_reason(
+                &report.original_measurements.timings_per_size,
+                e,
+                parsed.manifest.thresholds,
+                &report.decision,
+            )
+        });
+        if c.id == report.decision.winner {
+            c.status = "winner";
+        }
+    }
+    if active[0]
+        && deadline.saturating_duration_since(Instant::now())
+            > Duration::from_millis(pg.statement_timeout_ms * 2 + 100)
+    {
+        let args = encode_args(&pg.parameters, &pg.scales[2].args).map_err(Error::invalid)?;
+        let winner = report
+            .candidates
+            .iter()
+            .position(|c| c.id == report.decision.winner)
+            .map_or(0, |i| i + 1);
+        let details = report.postgres.as_mut().unwrap();
+        details.explain_original = explain(client, codes[0], &args, pg, false)
+            .unwrap_or_else(|e| vec![format!("EXPLAIN failed: {e}")]);
+        details.explain_winner = explain(
+            client,
+            codes[winner],
+            &args,
+            pg,
+            winner > 0 && parsed.manifest.candidates[winner - 1].sql_pack,
+        )
+        .unwrap_or_else(|e| vec![format!("EXPLAIN failed: {e}")]);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scratch_names_are_unique_under_concurrent_equal_clock_ticks() {
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let threads = (0..16)
+            .map(|_| {
+                let counter = counter.clone();
+                std::thread::spawn(move || {
+                    (0..32)
+                        .map(|_| next_scratch_nonce(&counter, 1_000_000).unwrap())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        let names = threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(names.len(), 512);
+        assert_eq!(names.first(), Some(&1_000_000));
+        assert_eq!(names.last(), Some(&1_000_511));
+        assert_eq!(
+            next_scratch_nonce(&counter, 1).unwrap(),
+            1_000_512,
+            "clock rollback cannot reuse a name"
+        );
+        assert!(next_scratch_nonce(&std::sync::atomic::AtomicU64::new(u64::MAX), 1).is_err());
+    }
+
+    use serde_json::json;
+
+    #[test]
+    fn readable_sql_first_difference_keeps_wire_equality() {
+        let output = |value: Option<Vec<u8>>| Output {
+            columns: vec![("total".into(), 23, -1)],
+            rows: vec![vec![value]],
+            affected: 1,
+            state: vec![],
+        };
+        assert_eq!(
+            output_difference(
+                &output(None),
+                &output(Some(0i32.to_be_bytes().to_vec())),
+                &RowOrder::Exact
+            ),
+            "$.rows[0].total: expected NULL, actual 0"
+        );
+        assert_eq!(sql_cell(25, &Some(b"lbs".to_vec())), "\"lbs\"");
+        assert_eq!(sql_cell(701, &Some((-0f64).to_be_bytes().to_vec())), "-0");
+        assert_eq!(
+            sql_cell(1700, &Some(vec![0, 2, 0, 0, 0, 0, 0, 2, 0, 1, 19, 136])),
+            "1.50"
+        );
+    }
+    #[test]
+    fn dangerous_sql_fails_closed_before_connection() {
+        for code in [
+            "DROP TABLE orders",
+            "CREATE TABLE t (n int)",
+            "ALTER SYSTEM SET work_mem='1MB'",
+            "COPY t TO PROGRAM 'true'",
+            "SELECT pg_read_file('/etc/passwd')",
+            "SELECT pg_catalog.pg_read_file('/etc/passwd')",
+            "SELECT dblink('db','SELECT 1')",
+            "SELECT set_config('statement_timeout','0',false)",
+            "SELECT nextval('x')",
+            "SELECT pg_notify('x','y')",
+            "SELECT $1[pg_read_file('/etc/passwd')]",
+            "SELECT pg_terminate_backend(1)",
+            "SELECT 1; SELECT 2",
+            "SELECT 1 INTO temp_table",
+            "SELECT * FROM otherdb.public.orders",
+            "SELECT * FROM pg_catalog.pg_database",
+            "SELECT * FROM generate_series(1,10)",
+            "WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a",
+            "SELECT 'x'::regclass",
+            "SELECT 1 OPERATOR(public.===) 1",
+            "SELECT * FROM t FOR UPDATE",
+            "UPDATE t SET n=DEFAULT",
+            "INSERT INTO t VALUES (1)",
+        ] {
+            assert!(check_sql(code, true).is_err(), "{code}");
+        }
+    }
+    #[test]
+    fn default_mode_refuses_writes_and_writing_mode_is_narrow() {
+        assert!(check_sql("UPDATE t SET n=1 RETURNING n", false).is_err());
+        assert!(check_sql("UPDATE t SET n=1 RETURNING n", true).is_ok());
+        assert!(check_sql("DELETE FROM t WHERE n=1 RETURNING n", true).is_ok());
+        assert!(check_sql("DROP TABLE t", true).is_err());
+    }
+    #[test]
+    fn order_rule_ignores_subqueries_comments_and_literals() {
+        assert!(
+            check_sql("SELECT id FROM t ORDER BY id", false)
+                .unwrap()
+                .ordered
+        );
+        assert!(
+            check_sql("(SELECT id FROM t ORDER BY id)", false)
+                .unwrap()
+                .ordered
+        );
+        assert!(
+            !check_sql("SELECT id FROM (SELECT id FROM t ORDER BY id) s", false)
+                .unwrap()
+                .ordered
+        );
+        assert!(
+            !check_sql("SELECT 'ORDER BY; DROP TABLE x' /* ORDER BY id */", false)
+                .unwrap()
+                .ordered
+        );
+        assert!(check_sql("SELECT 1; -- one trailing terminator", false).is_ok());
+    }
+    #[test]
+    fn parser_collects_nested_tables_and_only_public_relations() {
+        let c=check_sql("SELECT c.id,(SELECT sum(o.amount) FROM orders o WHERE o.customer_id=c.id) FROM public.customers c",false).unwrap();
+        assert_eq!(
+            c.tables,
+            BTreeSet::from(["orders".into(), "customers".into()])
+        );
+        for table in ["\"Customers\"", "private.orders", "db.public.orders"] {
+            assert!(check_sql(&format!("SELECT * FROM {table}"), false).is_err());
+        }
+    }
+    #[test]
+    fn multiset_hash_retains_duplicates_and_nulls() {
+        let mut a = vec![vec![None], vec![Some(vec![1])], vec![Some(vec![1])]];
+        let mut b = a.clone();
+        b.reverse();
+        assert_ne!(
+            hash_rows(&mut a.clone(), true),
+            hash_rows(&mut b.clone(), true)
+        );
+        assert_eq!(hash_rows(&mut a, false), hash_rows(&mut b, false));
+        b.pop();
+        assert_ne!(hash_rows(&mut a, false), hash_rows(&mut b, false));
+        assert_ne!(
+            hash_rows(&mut [vec![None]], true),
+            hash_rows(&mut [vec![Some(vec![])]], true)
+        );
+    }
+    #[test]
+    fn wire_parameters_preserve_bigints_numerics_array_escaping_and_nulls() {
+        assert_eq!(
+            ParameterType::Bigint {}
+                .encode(&json!("9223372036854775807"))
+                .unwrap(),
+            Some("9223372036854775807".into())
+        );
+        assert_eq!(
+            ParameterType::Numeric {}
+                .encode(&json!("12345678901234567890.001"))
+                .unwrap(),
+            Some("12345678901234567890.001".into())
+        );
+        let t: ParameterType = serde_json::from_value(
+            json!({"type":"array","items":{"type":"nullable","items":{"type":"text"}}}),
+        )
+        .unwrap();
+        assert_eq!(t.pg_type(0).unwrap(), Type::TEXT_ARRAY);
+        assert_eq!(
+            t.encode(&json!([null, "NULL", "a\"b", "x\\y"])).unwrap(),
+            Some("{NULL,\"NULL\",\"a\\\"b\",\"x\\\\y\"}".into())
+        );
+        assert!(ParameterType::Int {}.encode(&json!(2147483648i64)).is_err());
+        assert!(ParameterType::Int {}.encode(&Value::Null).is_err());
+    }
+    #[test]
+    fn dst_and_nullable_generated_edges_are_present() {
+        let t: ParameterType =
+            serde_json::from_value(json!({"type":"nullable","items":{"type":"timestamptz"}}))
+                .unwrap();
+        let cases: Vec<_> = (0..24).map(|i| t.edge(i)).collect();
+        assert!(cases.contains(&Value::Null));
+        assert!(cases.contains(&json!("2024-11-03T01:30:00-04:00")));
+        assert!(cases.contains(&json!("2024-11-03T01:30:00-05:00")));
+    }
+    fn options() -> PostgresOptions {
+        serde_json::from_value(json!({"template":"snail_tpl_unit","parameters":[{"type":"int"},{"type":"int"}],"scales":[{"size":1,"args":[1,1],"jitter":[1000,1000]},{"size":10,"args":[10,10],"jitter":[1000,1000]},{"size":100,"args":[100,100],"jitter":[1000,1000]}]})).unwrap()
+    }
+    #[test]
+    fn seeded_batches_are_fresh_reproducible_and_argument_specific() {
+        let p = options();
+        let a = batch_args(&p, 0, 1, 0, 42).unwrap();
+        let b = batch_args(&p, 0, 2, 0, 42).unwrap();
+        assert_ne!(a[0].0, a[1].0);
+        assert_ne!(a[0].0, b[0].0);
+        assert_eq!(a[0].0, batch_args(&p, 0, 1, 0, 42).unwrap()[0].0);
+    }
+    #[test]
+    fn text_and_timestamp_batches_can_vary_without_an_integer_parameter() {
+        assert_eq!(
+            ParameterType::Text {}.jitter(&json!("x"), 42).unwrap(),
+            json!("x_42")
+        );
+        assert_eq!(
+            ParameterType::Timestamptz {}
+                .jitter(&json!("2024-03-10T01:59:59-05:00"), 1)
+                .unwrap(),
+            json!("2024-03-10T02:00:00-05:00")
+        );
+        assert!(ParameterType::Int {}.jitter(&json!(i32::MAX), 1).is_err());
+    }
+    #[test]
+    fn sql_schema_is_strict_and_bounds_scales_and_freshness() {
+        let inputs = Inputs {
+            cases: vec![],
+            generated_sizes: None,
+            types: None,
+            seed: None,
+        };
+        let mut p = options();
+        assert!(p.validate(&inputs).is_ok());
+        p.scales[0].jitter = vec![0, 0];
+        assert!(p.validate(&inputs).is_err());
+        p = options();
+        p.scales[0].args = vec![];
+        assert!(p.validate(&inputs).is_err());
+        p = options();
+        p.statement_timeout_ms = 0;
+        assert!(p.validate(&inputs).is_err());
+        assert!(serde_json::from_value::<ParameterType>(json!({"type":"int","typo":1})).is_err());
+        for name in [
+            "postgres",
+            "snail_tpl_bad-name",
+            "snail_tpl_x;drop database postgres",
+            &"snail_tpl_".repeat(10),
+        ] {
+            assert!(template_name(name).is_err());
+        }
+    }
+    #[test]
+    fn scratch_drop_has_checkpoint_budget_and_keeps_short_lock_timeout() {
+        let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+            return;
+        };
+        let name = format!("snail_tpl_cleanup_{}", std::process::id());
+        let c = config(&url).unwrap();
+        struct TemplateCleanup(Config, String);
+        impl Drop for TemplateCleanup {
+            fn drop(&mut self) {
+                if let Ok(mut client) = admin(&self.0, &self.1) {
+                    let _ = client.batch_execute("SET statement_timeout='30s'");
+                    let _ = client
+                        .batch_execute(&format!("DROP DATABASE IF EXISTS {}", quote(&self.1)));
+                }
+            }
+        }
+        let _template = TemplateCleanup(c.clone(), name.clone());
+        refresh_template(&url, &name, "CREATE TABLE cleanup_probe(n int)").unwrap();
+        let mut scratch = Scratch::create(c.clone(), &name, None).unwrap();
+        let before: String = scratch
+            .admin
+            .query_one("SHOW statement_timeout", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(before, "2s");
+        scratch.cleanup().unwrap();
+        let timeout: String = scratch
+            .admin
+            .query_one("SHOW statement_timeout", &[])
+            .unwrap()
+            .get(0);
+        let lock: String = scratch
+            .admin
+            .query_one("SHOW lock_timeout", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            timeout, "30s",
+            "DROP includes PostgreSQL's forced checkpoint, not just lock acquisition"
+        );
+        assert_eq!(lock, "500ms");
+        scratch.cleanup().unwrap(); // same Drop fallback remains idempotent
+        drop(scratch);
+    }
+    #[test]
+    fn real_transactions_rollback_and_server_readonly() {
+        let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIP real transaction proof: SNAIL_TEST_PG_URL unset"
+            );
+            return;
+        };
+        let name = format!("snail_tpl_tx_{}", std::process::id());
+        let c = config(&url).unwrap();
+        struct TemplateCleanup(Config, String);
+        impl Drop for TemplateCleanup {
+            fn drop(&mut self) {
+                let _ = admin(&self.0, &self.1).and_then(|mut c| {
+                    c.batch_execute(&format!("DROP DATABASE IF EXISTS {}", quote(&self.1)))
+                        .map_err(|e| runtime(pg_error(e)))
+                });
+            }
+        }
+        let _template = TemplateCleanup(c.clone(), name.clone());
+        // This CREATE/INSERT transaction really commits before the clone is made.
+        refresh_template(
+            &url,
+            &name,
+            "CREATE TABLE tx_data (n int); INSERT INTO tx_data VALUES (7);",
+        )
+        .unwrap();
+        let mut scratch = Scratch::create(c, &name, None).unwrap();
+        let mut client = scratch.config.connect(NoTls).unwrap();
+        let mut pg = options();
+        pg.writing = true;
+        let tables = BTreeSet::from(["tx_data".into()]);
+        let stmt = Prepared {
+            inner: client
+                .prepare("UPDATE tx_data SET n=n+1 RETURNING n")
+                .unwrap(),
+            packed: false,
+        };
+        for _ in 0..2 {
+            let (out, _) = run_call(
+                &mut client,
+                &stmt,
+                &[],
+                &pg,
+                &tables,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(out.affected, 1);
+            // Independent autocommit SELECT, not another rollback wrapper.
+            assert_eq!(
+                client
+                    .query_one("SELECT n FROM tx_data", &[])
+                    .unwrap()
+                    .get::<_, i32>(0),
+                7
+            );
+        }
+        pg.writing = false;
+        let reason = run_call(
+            &mut client,
+            &stmt,
+            &[],
+            &pg,
+            &tables,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .err()
+        .unwrap();
+        assert!(reason.contains("25006"), "{reason}");
+        assert_eq!(
+            client
+                .query_one("SELECT n FROM tx_data", &[])
+                .unwrap()
+                .get::<_, i32>(0),
+            7
+        );
+        drop(client);
+        scratch.cleanup().unwrap();
+    }
+    #[test]
+    fn imports_cannot_manage_databases_roles_or_external_io() {
+        validate_import(include_str!("../tests/fixtures/postgres.sql")).unwrap();
+        for code in [
+            "ALTER DATABASE postgres SET statement_timeout='1ms'",
+            "DROP DATABASE postgres",
+            "CREATE DATABASE x",
+            "CREATE ROLE x",
+            "CREATE EXTENSION dblink",
+            "SELECT dblink('db','SELECT 1')",
+            "SELECT pg_read_file('/etc/passwd')",
+            "COPY x TO PROGRAM 'true'",
+            "CREATE TABLE x AS SELECT pg_read_file('/etc/passwd')",
+            "CREATE TABLE pg_catalog.x (n int)",
+            "COMMIT",
+        ] {
+            assert!(validate_import(code).is_err(), "{code}");
+        }
+    }
+    #[test]
+    fn array_boundary_cases_are_untimed_large_and_have_nonzero_null_suffixes() {
+        let t:ParameterType=serde_json::from_value(serde_json::json!({"type":"nullable","items":{"type":"array","items":{"type":"nullable","items":{"type":"int"}}}})).unwrap();
+        let cases = t.array_boundaries();
+        for n in [5, 9, 17, 64, 4093, 4096] {
+            let arrays: Vec<_> = cases
+                .iter()
+                .filter_map(Value::as_array)
+                .filter(|a| a.len() == n)
+                .collect();
+            assert_eq!(arrays.len(), 2);
+            assert!(
+                arrays
+                    .iter()
+                    .any(|a| a[4..].iter().any(|v| v.as_i64().is_some_and(|n| n != 0)))
+            );
+            assert!(arrays.iter().any(|a| a[4..].contains(&Value::Null)));
+        }
+        for c in &cases {
+            t.encode(c).unwrap();
+        }
+    }
+    #[test]
+    fn plaintext_hosts_are_explicit_local_or_require_opt_in() {
+        for u in [
+            "postgres://localhost/postgres",
+            "postgres://127.0.0.1/postgres",
+            "postgres://[::1]/postgres",
+            "host=/tmp dbname=postgres",
+            "host=localhost hostaddr=127.0.0.1 dbname=postgres",
+        ] {
+            config(u).unwrap();
+        }
+        for u in [
+            "postgres://192.0.2.1/postgres",
+            "host=localhost hostaddr=192.0.2.1 dbname=postgres",
+            "host=localhost,remote.invalid dbname=postgres",
+            "postgres:///postgres",
+            "postgres://127.0.0.2/postgres",
+        ] {
+            assert!(config(u).is_err(), "{u}");
+            config_with_options(
+                u,
+                RunOptions {
+                    allow_remote_plaintext: true,
+                    ..RunOptions::default()
+                },
+            )
+            .unwrap();
+        }
+    }
+    #[test]
+    fn peer_sort_preserves_group_order_duplicates_nulls_and_wire_values() {
+        let cell = |s: &str| Some(s.as_bytes().to_vec());
+        let cols = vec![("id".into(), 25, -1), ("key".into(), 25, -1)];
+        let a = vec![
+            vec![cell("2"), cell("a")],
+            vec![cell("1"), cell("a")],
+            vec![cell("3"), None],
+        ];
+        let mut b = a.clone();
+        b.swap(0, 1);
+        let mut sorted = a.clone();
+        sort_peers(&mut sorted, &cols, &[1]);
+        sort_peers(&mut b, &cols, &[1]);
+        assert_eq!(sorted, b);
+        let mut wrong = a.clone();
+        wrong.reverse();
+        sort_peers(&mut wrong, &cols, &[1]);
+        assert_ne!(wrong, sorted);
+        assert_eq!(
+            peer_cell(701, &Some(0f64.to_be_bytes().to_vec())),
+            peer_cell(701, &Some((-0f64).to_be_bytes().to_vec()))
+        );
+        let n = |scale: u8| Some(vec![0, 1, 0, 0, 0, 0, 0, scale, 0, 1]);
+        assert_eq!(peer_cell(1700, &n(1)), peer_cell(1700, &n(2)));
+        let array = |f: f64| {
+            let mut b = vec![];
+            for n in [1i32, 0, 701, 1, 1, 8] {
+                b.extend(n.to_be_bytes());
+            }
+            b.extend(f.to_be_bytes());
+            Some(b)
+        };
+        assert_eq!(peer_cell(1022, &array(0.)), peer_cell(1022, &array(-0.)));
+        assert_ne!(array(0.), array(-0.));
+        assert_ne!(n(1), n(2)); // Equality of returned cells remains exact, unlike peer keys.
+    }
+    #[test]
+    fn stale_names_require_exact_namespace_valid_timestamp_and_full_hour() {
+        let now = 10_000_000_000_000;
+        for prefix in ["snail_run_", "codeopt_run_"] {
+            assert!(stale_scratch_name(&format!("{prefix}123_1"), now));
+            for suffix in [
+                "123_99999999999999",
+                "x_1",
+                "1_2_extra",
+                "4294967296_1",
+                "123_6400000000000",
+                "123_6400000000001",
+                "123_0_extra",
+                "_1",
+                "1_",
+            ] {
+                let name = format!("{prefix}{suffix}");
+                assert!(!stale_scratch_name(&name, now), "{name}");
+            }
+        }
+        for name in ["snail_tpl_123_1", "other_snail_run_123_1"] {
+            assert!(!stale_scratch_name(name, now), "{name}");
+        }
+    }
+}

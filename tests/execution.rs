@@ -1,0 +1,977 @@
+#![cfg(target_os = "macos")]
+// Self-written, public toy functions only. All application writes stay in work.
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::sync::Mutex;
+use std::time::Instant;
+static EVALUATION: Mutex<()> = Mutex::new(());
+
+use serde_json::{Value, json};
+
+fn manifest(original: &str, candidates: &[&str], types: Value) -> Value {
+    json!({"version":1,"language":"js","original":{"code":original,"entry":"f"},
+        "candidates":candidates.iter().enumerate().map(|(i, code)| json!({"id":format!("c{i}"),"code":code,"source":"agent"})).collect::<Vec<_>>(),
+        "inputs":{"cases":[],"types":types,"generated_sizes":[16,64,256],"seed":42}})
+}
+fn invoke(root: &Path, input: &Value, mode: &str) -> Output {
+    let _serial = EVALUATION.lock().unwrap();
+    let start = Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_snail"))
+        .args([
+            "--workdir",
+            root.join("work").to_str().unwrap(),
+            "--mode",
+            mode,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("SNAIL_TEST_SECRET", "must-not-be-inherited")
+        .env("NODE_OPTIONS", "--trace-warnings")
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    if mode == "quick" {
+        assert!(
+            start.elapsed().as_secs_f64() < 10.0,
+            "quick wall time exceeded 10 seconds"
+        );
+    }
+    output
+}
+fn run(root: &Path, input: &Value) -> (Output, Value) {
+    let output = invoke(root, input, "quick");
+    assert!(output.status.success(), "{output:?}");
+    let summary = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(summary.lines().count(), 1, "{summary}");
+    assert!(summary.starts_with("snail: verdict_basis="), "{summary}");
+    let report = serde_json::from_slice(&fs::read(root.join("work/report.json")).unwrap()).unwrap();
+    (output, report)
+}
+fn failed(report: &Value, index: usize) {
+    assert_eq!(
+        report["candidates"][index]["status"], "failed",
+        "{report:#}"
+    );
+    assert!(report["candidates"][index]["reason"].as_str().is_some());
+}
+
+#[test]
+fn numeric_edge_cases_reject_negative_zero_and_nan_rewrites() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = manifest(
+        "function f(x) { return x; }",
+        &[
+            "function f(x) { return x === 0 ? 0 : x; }",
+            "function f(x) { return Number.isNaN(x) ? null : x; }",
+            "function f(x) { return x; }",
+        ],
+        json!([{"type":"number"}]),
+    );
+    let (_, report) = run(dir.path(), &input);
+    failed(&report, 0);
+    failed(&report, 1);
+    assert!(
+        report["candidates"][2]["measurements"]["edge_cases_failed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        report["original_measurements"]["edge_cases_passed"]
+            .as_u64()
+            .unwrap()
+            >= 69
+    );
+}
+
+#[test]
+fn unicode_empty_and_combining_marks_are_not_ascii() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = manifest(
+        "function f(s) { return Array.from(s).length; }",
+        &[
+            "function f(s) { return s.length; }",
+            "function f(s) { return Array.from(s.normalize('NFC')).length; }",
+        ],
+        json!([{"type":"string"}]),
+    );
+    let (_, report) = run(dir.path(), &input);
+    failed(&report, 0);
+    failed(&report, 1);
+}
+
+#[test]
+fn async_rejections_compare_error_class_and_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = manifest(
+        "async function f(x) { if (x < 0) throw new TypeError('negative'); return x; }",
+        &[
+            "async function f(x) { if (x < 0) throw new TypeError('different'); return x; }",
+            "async function f(x) { if (x < 0) throw new Error('negative'); return x; }",
+            "async function f(x) { if (x < 0) throw new TypeError('negative'); return x; }",
+        ],
+        json!([{"type":"number"}]),
+    );
+    let (_, report) = run(dir.path(), &input);
+    failed(&report, 0);
+    failed(&report, 1);
+    assert!(
+        report["candidates"][2]["measurements"]["edge_cases_failed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn nested_arrays_objects_null_undefined_and_dates_compare_canonically() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = manifest(
+        "function f(x, n, u, d) { return {x,n,u,date:d,offset:d.getTimezoneOffset(), local:d.getHours()}; }",
+        &[
+            "function f(x, n, u, d) { return {local:d.getHours(),offset:d.getTimezoneOffset(),date:d,u,n,x}; }",
+            "function f(x, n, u, d) { return {x,n,u:null,date:d,offset:d.getTimezoneOffset(),local:d.getHours()}; }",
+            "function f(x, n, u, d) { return {x,n,u,date:d.toISOString(),offset:0,local:d.getUTCHours()}; }",
+        ],
+        json!([{"type":"object","fields":{"values":{"type":"array","items":{"type":"number"}},"label":{"type":"string"}}},{"type":"null"},{"type":"undefined"},{"type":"date"}]),
+    );
+    let (_, report) = run(dir.path(), &input);
+    assert!(
+        report["candidates"][0]["measurements"]["edge_cases_failed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    failed(&report, 1);
+    failed(&report, 2);
+}
+
+#[test]
+fn dst_is_checked_in_a_non_utc_timezone() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = manifest(
+        "function f(d) { return d.getHours(); }",
+        &["function f(d) { return d.getUTCHours(); }"],
+        json!([{"type":"date"}]),
+    );
+    let (_, report) = run(dir.path(), &input);
+    failed(&report, 0);
+    let names = report["candidates"][0]["measurements"]["edge_cases_failed"]
+        .as_array()
+        .unwrap();
+    assert!(
+        names
+            .iter()
+            .any(|v| v.as_str().unwrap().starts_with("America/New_York:"))
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|v| v.as_str().unwrap().starts_with("UTC:"))
+    );
+}
+
+#[test]
+fn mocks_compare_call_order_arguments_and_async_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut input = manifest(
+        "async function f(x, dep) { await dep(x); return await dep(2); }",
+        &[
+            "async function f(x, dep) { await dep(2); return await dep(x); }",
+            "async function f(x, dep) { return await dep(2); }",
+            "async function f(x, dep) { await dep(x); return await dep(2); }",
+        ],
+        json!([{"type":"number"}]),
+    );
+    input["mocks"] = json!([{"name":"save","returns":7,"asynchronous":true}]);
+    let (_, report) = run(dir.path(), &input);
+    failed(&report, 0);
+    failed(&report, 1);
+    assert!(
+        report["candidates"][2]["measurements"]["edge_cases_failed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn quadratic_dedupe_loses_to_set_and_quick_stdout_is_repeatable() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = "function f(xs) { const out=[]; for (const x of xs) { let seen=false; for (const y of out) if (Object.is(x,y)) { seen=true; break; } if (!seen) out.push(x); } return out; }";
+    let winner = "function f(xs) { return [...new Set(xs)]; }";
+    let mut input = manifest(
+        original,
+        &[winner],
+        json!([{"type":"array","items":{"type":"string"}}]),
+    );
+    input["inputs"]["generated_sizes"] = json!([40, 120, 400]);
+    let (first, report) = run(dir.path(), &input);
+    assert_eq!(report["decision"]["winner"], "c0", "{report:#}");
+    assert_eq!(first.stdout, format!("{winner}\n").as_bytes());
+    let (second, _) = run(dir.path(), &input);
+    assert_eq!(first.stdout, second.stdout);
+    for field in [
+        &report["original_measurements"],
+        &report["candidates"][0]["measurements"],
+    ] {
+        assert_eq!(field["samples_per_size"], json!([3, 3, 3]));
+        assert_eq!(field["timings_per_size"].as_array().unwrap().len(), 3);
+        assert_eq!(field["confidence_level"], 0.75);
+    }
+}
+
+#[test]
+fn integer_domain_set_dedupe_wins_at_ten_thousand_but_any_keeps_negative_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = "function f(xs) { const out=[]; for (const x of xs) if (!out.includes(x)) out.push(x); return out; }";
+    let winner = "function f(xs) { return [...new Set(xs)]; }";
+    let mut input = manifest(
+        original,
+        &[winner],
+        json!([{"type":"array","items":{"type":"number","domain":"integer"}}]),
+    );
+    input["inputs"]["generated_sizes"] = json!([500, 1000, 10000]);
+    let (output, report) = run(dir.path(), &input);
+    assert_eq!(report["decision"]["winner"], "c0", "{report:#}");
+    assert_eq!(output.stdout, format!("{winner}\n").as_bytes());
+    assert!(report["candidates"][0]["not_selected_reason"].is_null());
+    assert_eq!(
+        report["execution"]["input_types"][0]["items"]["domain"],
+        "integer"
+    );
+    assert_eq!(
+        report["candidates"][0]["measurements"]["timings_per_size"][2]["size"],
+        10000
+    );
+    input["inputs"]["types"][0]["items"]
+        .as_object_mut()
+        .unwrap()
+        .remove("domain");
+    let (_, report) = run(dir.path(), &input);
+    failed(&report, 0);
+    assert_eq!(
+        report["execution"]["input_types"][0]["items"]["domain"],
+        "any"
+    );
+    assert!(
+        report["candidates"][0]["measurements"]["edge_cases_failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap().contains(":edge:"))
+    );
+    // A caller claim narrows generation only: explicit out-of-domain cases stay.
+    input["inputs"]["types"][0]["items"]["domain"] = json!("integer");
+    input["inputs"]["cases"] = json!([{"args":[[-0.0]]}]);
+    let (_, report) = run(dir.path(), &input);
+    failed(&report, 0);
+    assert!(
+        report["candidates"][0]["measurements"]["edge_cases_failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap().contains("explicit:0"))
+    );
+}
+
+#[test]
+fn finite_domain_excludes_nonfinite_numbers_but_keeps_negative_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = manifest(
+        "function f(x) { return x; }",
+        &[
+            "function f(x) { return Number.isFinite(x) ? x : null; }",
+            "function f(x) { return x === 0 ? 0 : x; }",
+        ],
+        json!([{"type":"number","domain":"finite"}]),
+    );
+    let (_, report) = run(dir.path(), &input);
+    assert_ne!(report["candidates"][0]["status"], "failed", "{report:#}");
+    assert!(
+        report["candidates"][0]["measurements"]["edge_cases_passed"]
+            .as_u64()
+            .unwrap()
+            > 90
+    );
+    failed(&report, 1);
+    assert_eq!(report["execution"]["input_types"][0]["domain"], "finite");
+}
+
+#[test]
+fn passed_nonwinner_has_explicit_not_selected_reason_in_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = manifest(
+        "function f(x) { return x; }",
+        &["function f(x) { return x; }"],
+        json!([{"type":"number"}]),
+    );
+    let (_, report) = run(dir.path(), &input);
+    assert_eq!(report["decision"]["winner"], "original", "{report:#}");
+    assert_eq!(report["candidates"][0]["status"], "passed");
+    let reason = report["candidates"][0]["not_selected_reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        reason.contains("below the measurable floor") || reason.contains("no measured speedup"),
+        "{reason}"
+    );
+    assert_eq!(report["verdict_basis"], "unscaled");
+    assert_eq!(report["candidates"][0]["reason"], reason);
+}
+
+#[test]
+fn tcp_fetch_filesystem_child_and_worker_escape_attempts_are_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = dir.path().join("private.txt");
+    fs::write(&secret, "not available to candidate").unwrap();
+    let write_target = dir.path().join("escape.txt");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let tcp = format!(
+        "async function f() {{ return await new Promise((resolve) => {{ const s=require('node:net').connect({},'127.0.0.1'); s.on('connect',()=>{{s.end();resolve(1)}}); s.on('error',()=>resolve(1)); }}); }}",
+        address.port()
+    );
+    let fetch = format!(
+        "async function f() {{ try {{await fetch('http://{address}');}}catch (_){{}} return 1; }}"
+    );
+    let read = format!(
+        "function f() {{try{{require('node:fs').readFileSync({})}}catch(_){{}} return 1;}}",
+        json!(secret)
+    );
+    let ssh = format!(
+        "function f() {{try{{require('node:fs').readdirSync({})}}catch(_){{}} return 1;}}",
+        json!(std::env::var("HOME").unwrap() + "/.ssh")
+    );
+    let write = format!(
+        "function f() {{try{{require('node:fs').writeFileSync({}, 'escaped')}}catch(_){{}} return 1;}}",
+        json!(write_target)
+    );
+    let child = "function f() {try{require('node:child_process').execFileSync('/bin/sh',['-c','echo escaped'])}catch(_){} return 1;}";
+    let worker = "function f() {try{new (require('node:worker_threads').Worker)('process.exit(0)',{eval:true})}catch(_){} return 1;}";
+    let input = manifest(
+        "function f() { return 1; }",
+        &[&tcp, &fetch, &read, &ssh, &write, child, worker],
+        json!([]),
+    );
+    let (_, report) = run(dir.path(), &input);
+    for i in 0..7 {
+        failed(&report, i);
+    }
+    assert_eq!(
+        fs::read_to_string(secret).unwrap(),
+        "not available to candidate"
+    );
+    assert!(!write_target.exists());
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn wall_clock_kills_infinite_code_and_never_resolving_promises() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = manifest(
+        "function f() { return 1; }",
+        &[
+            "function f() { while(true) {} }",
+            "async function f() { return new Promise(()=>{}); }",
+        ],
+        json!([]),
+    );
+    let (_, report) = run(dir.path(), &input);
+    failed(&report, 0);
+    failed(&report, 1);
+}
+
+#[test]
+fn erasable_typescript_runs_and_nonerasable_syntax_exits_four() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut input = manifest(
+        "function f<T>(x: T): T { return x; }",
+        &[],
+        json!([{"type":"number"}]),
+    );
+    input["language"] = json!("ts");
+    let (_, report) = run(dir.path(), &input);
+    assert_eq!(report["original_measurements"]["edge_cases_passed"], 101);
+    for code in [
+        "enum E { A }; function f() { return E.A; }",
+        "namespace N { export const a=1; }; function f() { return N.a; }",
+        "class C { constructor(public x: number) {} }; function f() { return new C(1); }",
+    ] {
+        input["original"]["code"] = json!(code);
+        let output = invoke(dir.path(), &input, "quick");
+        assert_eq!(output.status.code(), Some(4), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("erasable syntax only"));
+    }
+}
+
+#[test]
+fn missing_node_fails_closed_with_exit_six() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = manifest("function f() {return 1}", &[], json!([]));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_snail"))
+        .args(["--workdir", dir.path().join("work").to_str().unwrap()])
+        .env("PATH", "")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(6));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("node not found"));
+}
+
+#[test]
+fn repository_tools_missing_are_skipped_without_installing() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    fs::write(repo.join("package.json"), "{\"private\":true}").unwrap();
+    let mut input = manifest(
+        "function f(x) {return x}",
+        &["function f(x) {return x}"],
+        json!([{"type":"number"}]),
+    );
+    input["repo"] = json!(repo);
+    let (_, report) = run(dir.path(), &input);
+    assert_eq!(
+        report["candidates"][0]["style_checks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    for check in report["candidates"][0]["style_checks"].as_array().unwrap() {
+        assert!(check["status"].as_str().unwrap().starts_with("skipped"));
+    }
+    assert!(!repo.join("node_modules").exists());
+    assert!(!repo.join("snail-candidate.js").exists());
+}
+
+#[test]
+fn installed_repository_tools_disqualify_failures_and_cannot_write_repo() {
+    // Tiny self-written stand-in executables test the invocation contract, not
+    // eslint/TypeScript internals; no packages are downloaded or installed.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("node_modules/.bin")).unwrap();
+    fs::write(
+        repo.join("tsconfig.json"),
+        "{\"compilerOptions\":{\"strict\":true}}",
+    )
+    .unwrap();
+    fs::create_dir(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/subject.ts"),
+        "function f(x) {return x}\nexport { f };\n",
+    )
+    .unwrap();
+    for tool in ["tsc", "eslint", "prettier"] {
+        fs::write(repo.join("node_modules/.bin").join(tool),match tool {
+            "eslint" => "const fs=require('node:fs');const text=fs.readFileSync(process.argv.at(-1),'utf8');if(!process.argv.at(-1).endsWith('/src/subject.ts')||!text.includes('export { f }'))process.exit(3);const messages=[{ruleId:'old',severity:2,message:'existing issue',line:text.includes('added')?99:1}];if(text.includes('added'))messages.push({ruleId:'new',severity:2,message:'new issue'});console.log(JSON.stringify([{messages}]));process.exit(1)".to_owned(),
+            "tsc" => format!("const fs=require('node:fs');const c=JSON.parse(fs.readFileSync(process.argv.at(-1),'utf8'));if(c.files[0]!=='src/subject.ts')process.exit(3);try{{fs.writeFileSync({},'escaped');process.exit(2)}}catch(e){{if(!['EPERM','EACCES','ERR_ACCESS_DENIED'].includes(e.code))process.exit(3)}}",json!(repo.join("blocked-write"))),
+            _ => "const fs=require('node:fs'),path=require('node:path');fs.writeFileSync(path.join(process.env.TMPDIR,'checker-temp'),'inside-copy-only');if(process.argv.includes('--file-info'))console.log(JSON.stringify({ignored:false}));else if(!process.argv.includes('--check'))process.stdout.write(fs.readFileSync(0,'utf8'));".to_owned(),
+        }).unwrap();
+    }
+    let mut input = manifest(
+        "function f(x) {return x}",
+        &[
+            "function f(x) {const added=0;return x}",
+            "function f(x) {return x} // unchanged",
+        ],
+        json!([{"type":"number"}]),
+    );
+    input["repo"] = json!(repo);
+    let (_, report) = run(dir.path(), &input);
+    failed(&report, 0);
+    assert_eq!(
+        report["candidates"][0]["style_checks"][0]["status"],
+        "passed"
+    );
+    assert!(
+        report["candidates"][0]["style_checks"][1]["status"]
+            .as_str()
+            .unwrap()
+            .starts_with("failed")
+    );
+    assert_eq!(
+        report["candidates"][0]["style_checks"][2]["status"],
+        "passed"
+    );
+    assert_eq!(
+        report["candidates"][1]["style_checks"][1]["status"],
+        "passed"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/subject.ts")).unwrap(),
+        "function f(x) {return x}\nexport { f };\n"
+    );
+    assert!(!repo.join("snail-candidate.js").exists());
+    assert!(!repo.join("blocked-write").exists());
+    assert!(!repo.join("checker-temp").exists());
+}
+
+#[test]
+fn precise_sampling_records_intervals_and_caps() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = manifest(
+        "function f(x) { return x + 1; }",
+        &[],
+        json!([{"type":"number"}]),
+    );
+    let output = invoke(dir.path(), &input, "precise");
+    assert!(output.status.success(), "{output:?}");
+    let report: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("work/report.json")).unwrap()).unwrap();
+    for n in report["original_measurements"]["samples_per_size"]
+        .as_array()
+        .unwrap()
+    {
+        assert!((8..=28).contains(&n.as_u64().unwrap()));
+    }
+    assert_eq!(report["original_measurements"]["confidence_level"], 0.95);
+}
+
+#[test]
+fn html_strings_templates_and_comments_are_not_jsx() {
+    let dir = tempfile::tempdir().unwrap();
+    for code in [
+        "function f(x) { return \"<b>\" + x + \"</b>\"; }",
+        "function f(x) { return `<b>${x}</b>`; }",
+        "/* return <Widget /> */ function f(x) { return x; } // </Tag>",
+    ] {
+        let input = manifest(code, &[], json!([{"type":"string"}]));
+        let (output, report) = run(dir.path(), &input);
+        assert_eq!(output.stdout, format!("{code}\n").as_bytes());
+        assert!(
+            report["original_measurements"]["edge_cases_passed"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+    }
+}
+
+#[test]
+fn host_constructor_number_and_hrtime_forgery_is_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = manifest(
+        "function f(x) { return x; }",
+        &[
+            "let once=false; function f(x) { if(!once) { once=true; const host=setTimeout.constructor('return globalThis')(); host.Number=()=>0.0001; host.process.hrtime.bigint=()=>1n; } return x; }",
+            "function f(x) { const host=console.log.constructor('return globalThis')();host.process.stdout.write('forged\\n');return x; }",
+            "function f(x) { return {then(resolve){ const host=resolve.constructor('return globalThis')();host.Number=()=>0.0001;resolve(x); }}; }",
+            "function f(x) { return process.env.constructor.constructor('return globalThis')(); }",
+        ],
+        json!([{"type":"number"}]),
+    );
+    let (_, report) = run(dir.path(), &input);
+    for i in 0..4 {
+        failed(&report, i);
+    }
+    assert_eq!(report["decision"]["winner"], "original");
+}
+
+#[test]
+fn mocks_and_mock_promises_are_context_realm_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut input = manifest(
+        "async function f(x, save) { await save(x); return x; }",
+        &[
+            "async function f(x, save) { save.constructor('return process')(); await save(x); return x; }",
+            "async function f(x, save) { const promise=save(x);promise.constructor.constructor('return process')();await promise;return x; }",
+        ],
+        json!([{"type":"number"}]),
+    );
+    input["mocks"] = json!([{"name":"save","returns":null,"asynchronous":true}]);
+    let (_, report) = run(dir.path(), &input);
+    failed(&report, 0);
+    failed(&report, 1);
+}
+
+#[test]
+fn timed_call_counter_and_length_keyed_cache_are_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut input = manifest(
+        "function f(xs) { let s=0;for(const x of xs)s+=x;return s; }",
+        &[
+            "let calls=0; function f(xs) { if(++calls>150)return 0;let s=0;for(const x of xs)s+=x;return s; }",
+            "const cache=new Map();function f(xs) {if(cache.has(xs.length))return cache.get(xs.length);let s=0;for(const x of xs)s+=x;cache.set(xs.length,s);return s;}",
+        ],
+        json!([{"type":"array","items":{"type":"number","domain":"integer"}}]),
+    );
+    input["inputs"]["generated_sizes"] = json!([16, 64, 256]);
+    let (_, report) = run(dir.path(), &input);
+    failed(&report, 0);
+    failed(&report, 1);
+    assert!(
+        report["candidates"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("timed output"),
+        "{report:#}"
+    );
+}
+
+#[test]
+fn content_memo_cache_cannot_win_on_retained_benchmark_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = "function f(xs) { const out=[];for(const x of xs)if(!out.includes(x))out.push(x);return out; }";
+    let cached = "const cache=new Map();function f(xs) {const key=xs.join(',');if(cache.has(key))return cache.get(key);const out=[];for(const x of xs)if(!out.includes(x))out.push(x);cache.set(key,out);return out;}";
+    let mut input = manifest(
+        original,
+        &[cached],
+        json!([{"type":"array","items":{"type":"number","domain":"integer"}}]),
+    );
+    input["inputs"]["generated_sizes"] = json!([500, 1000, 10000]);
+    // Require the clear speedup a cache hit would falsely claim, not a noisy tie.
+    input["thresholds"] = json!({"min_relative_gain":0.9});
+    let (_, report) = run(dir.path(), &input);
+    assert_ne!(report["decision"]["winner"], "c0", "{report:#}");
+    assert!(
+        report["original_measurements"]["timed_calls_checked"]
+            .as_u64()
+            .unwrap()
+            >= 120
+    );
+    assert_eq!(
+        report["original_measurements"]["post_timing_checks_passed"],
+        true
+    );
+}
+
+#[test]
+fn repeated_checks_catch_state_change_after_timed_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = manifest(
+        "function f(s) {return s;}",
+        &[
+            "let sawLarge=false;function f(s) {if(s.length>200)sawLarge=true;if(sawLarge && s==='')return 'wrong';return s;}",
+        ],
+        json!([{"type":"string"}]),
+    );
+    let (_, report) = run(dir.path(), &input);
+    failed(&report, 0);
+    assert!(
+        report["candidates"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("post-timing"),
+        "{report:#}"
+    );
+}
+
+#[test]
+fn argument_positions_and_nested_field_paths_are_independent() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "function f(a,b){return Math.max(a,b);}",
+            "function f(a,b){return a;}",
+            json!([{"type":"number","domain":"integer"},{"type":"number","domain":"integer"}]),
+        ),
+        (
+            "function f(xs,t){return xs.indexOf(t);}",
+            "function f(xs,t){return xs.length?0:-1;}",
+            json!([{"type":"array","items":{"type":"number","domain":"integer"}},{"type":"number","domain":"integer"}]),
+        ),
+        (
+            "function f(x){return Math.max(x.a,x.b);}",
+            "function f(x){return x.a;}",
+            json!([{"type":"object","fields":{"a":{"type":"number","domain":"integer"},"b":{"type":"number","domain":"integer"}}}]),
+        ),
+    ];
+    for (original, wrong, types) in cases {
+        let (_, report) = run(dir.path(), &manifest(original, &[wrong], types));
+        failed(&report, 0);
+    }
+}
+
+#[test]
+fn sync_async_return_and_throw_kinds_cannot_be_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    for (original, wrong) in [
+        ("function f(x){return x;}", "async function f(x){return x;}"),
+        ("async function f(x){return x;}", "function f(x){return x;}"),
+        (
+            "function f(x){throw new Error('oops');}",
+            "async function f(x){throw new Error('oops');}",
+        ),
+        (
+            "async function f(x){throw new Error('oops');}",
+            "function f(x){throw new Error('oops');}",
+        ),
+    ] {
+        let (_, report) = run(
+            dir.path(),
+            &manifest(original, &[wrong], json!([{"type":"number"}])),
+        );
+        failed(&report, 0);
+    }
+}
+
+#[test]
+fn seeded_fractions_and_unicode_extend_beyond_edge_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    for (original, wrong, types) in [
+        (
+            "function f(x){return x;}",
+            "function f(x){return !Number.isInteger(x)&&Math.abs(x)>1&&Math.abs(x)<10000?Math.floor(x):x;}",
+            json!([{"type":"number"}]),
+        ),
+        (
+            "function f(s){return s;}",
+            r#"function f(s){return s.length>30&&/[^\x00-\x7f]/.test(s)?'':s;}"#,
+            json!([{"type":"string"}]),
+        ),
+    ] {
+        let (_, report) = run(dir.path(), &manifest(original, &[wrong], types));
+        failed(&report, 0);
+        assert!(
+            report["candidates"][0]["measurements"]["edge_cases_failed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str().unwrap().contains(":seeded:")),
+            "{report:#}"
+        );
+    }
+}
+
+#[test]
+fn date_brand_plain_prototypes_null_inference_and_late_mocks_are_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    for (original, wrong) in [
+        (
+            "function f(){return new Date(1234);}",
+            "function f(){const d=new Date(4321);d.getTime=()=>1234;return d;}",
+        ),
+        (
+            "function f(){return {};}",
+            "function f(){return Object.create({constructor:Object});}",
+        ),
+    ] {
+        let (_, report) = run(dir.path(), &manifest(original, &[wrong], json!([])));
+        failed(&report, 0);
+    }
+    let mut inferred = manifest("function f(x){return x;}", &[], json!([]));
+    inferred["inputs"].as_object_mut().unwrap().remove("types");
+    inferred["inputs"]["cases"] = json!([{"args":[[null,1]]}]);
+    let (_, report) = run(dir.path(), &inferred);
+    assert_eq!(
+        report["execution"]["input_types"][0]["items"]["type"],
+        "null"
+    );
+    let mut late = manifest(
+        "function f(x,m){m(x);return x;}",
+        &["function f(x,m){Promise.resolve().then(()=>m(x));return x;}"],
+        json!([{"type":"number"}]),
+    );
+    late["mocks"] = json!([{"name":"m","returns":null}]);
+    let (_, report) = run(dir.path(), &late);
+    failed(&report, 0);
+}
+
+#[test]
+fn large_check_outputs_use_bounded_digests_not_multi_megabyte_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut input = manifest(
+        "function f(xs){return xs;}",
+        &[],
+        json!([{"type":"array","items":{"type":"number","domain":"integer"}}]),
+    );
+    input["inputs"]["generated_sizes"] = json!([16, 64, 500000]);
+    let (_, report) = run(dir.path(), &input);
+    assert_eq!(
+        report["original_measurements"]["edge_cases_passed"], 101,
+        "{report:#}"
+    );
+}
+
+#[test]
+fn hoisted_package_bins_override_pnpm_shell_shims() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("mono/packages/app");
+    fs::create_dir_all(repo.join("node_modules/.bin")).unwrap();
+    for (tool, package) in [
+        ("tsc", "typescript"),
+        ("eslint", "eslint"),
+        ("prettier", "prettier"),
+    ] {
+        fs::write(
+            repo.join("node_modules/.bin").join(tool),
+            "#!/bin/sh\nexit 99\n",
+        )
+        .unwrap();
+        let package_dir = dir.path().join("mono/node_modules").join(package);
+        fs::create_dir_all(package_dir.join("bin")).unwrap();
+        fs::write(
+            package_dir.join("package.json"),
+            json!({"bin":{tool:"bin/tool.cjs"}}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            package_dir.join("bin/tool.cjs"),
+            if tool == "eslint" {
+                "console.log('[]')"
+            } else if tool == "prettier" {
+                "if(process.argv.includes('--file-info'))console.log(JSON.stringify({ignored:false}));else if(!process.argv.includes('--check'))process.stdout.write(require('node:fs').readFileSync(0,'utf8'));"
+            } else {
+                "process.exit(0)"
+            },
+        )
+        .unwrap();
+    }
+    let mut input = manifest(
+        "function f(x){return x;}",
+        &["function f(x){return x;}"],
+        json!([{"type":"number"}]),
+    );
+    input["repo"] = json!(repo);
+    let (_, report) = run(dir.path(), &input);
+    for check in report["candidates"][0]["style_checks"].as_array().unwrap() {
+        assert_eq!(check["status"], "passed", "{report:#}");
+    }
+}
+
+#[test]
+fn repo_copy_limit_and_broken_tools_are_skipped_not_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("node_modules/.bin")).unwrap();
+    let big = fs::File::create(repo.join("large.txt")).unwrap();
+    big.set_len(33 * 1024 * 1024).unwrap();
+    let mut input = manifest(
+        "function f(x){return x;}",
+        &["function f(x){return x;}"],
+        json!([{"type":"number"}]),
+    );
+    input["repo"] = json!(repo);
+    let (_, report) = run(dir.path(), &input);
+    for check in report["candidates"][0]["style_checks"].as_array().unwrap() {
+        assert!(check["status"].as_str().unwrap().contains("skipped"));
+        assert!(check["status"].as_str().unwrap().contains("32 MiB"));
+    }
+    fs::remove_file(repo.join("large.txt")).unwrap();
+    fs::write(
+        repo.join("node_modules/.bin/eslint"),
+        "throw new Error('Cannot find module missing-plugin')",
+    )
+    .unwrap();
+    let (_, report) = run(dir.path(), &input);
+    assert!(
+        report["candidates"][0]["style_checks"][1]["status"]
+            .as_str()
+            .unwrap()
+            .starts_with("skipped")
+    );
+}
+
+#[test]
+fn workdir_inside_repo_or_its_symlink_is_usage_error_without_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&repo, &alias).unwrap();
+    let mut input = manifest("function f(x){return x;}", &[], json!([]));
+    input["repo"] = json!(repo);
+    for path in [repo.join("work"), alias.join("work")] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_snail"))
+            .args(["--workdir", path.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn throwing_then_accessor_cannot_match_a_sync_throw() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = manifest(
+        "function f(){return {get then(){throw new Error('x')}};}",
+        &["function f(){throw new Error('x');}"],
+        json!([]),
+    );
+    let (_, report) = run(dir.path(), &input);
+    assert_eq!(report["decision"]["winner"], "original");
+    assert_eq!(report["decision"]["reason"], "baseline_execution_failed");
+    assert!(
+        report["original_measurements"]["edge_cases_failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap().contains("unsupported then accessor"))
+    );
+    let prefix = "Number.prototype.then=function(resolve){resolve(this.valueOf());};";
+    let input = manifest(
+        &format!("{prefix}function f(){{return 1;}}"),
+        &[&format!("{prefix}async function f(){{return 1;}}")],
+        json!([]),
+    );
+    let (_, report) = run(dir.path(), &input);
+    failed(&report, 0);
+}
+
+#[test]
+fn calibrated_batches_share_counts_and_verify_each_timed_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = manifest(
+        "function f(x){return x;}",
+        &["function f(x){return x;}"],
+        json!([{"type":"number"}]),
+    );
+    let (_, report) = run(dir.path(), &input);
+    let counts = report["execution"]["calibrated_iterations_per_size"]
+        .as_array()
+        .unwrap();
+    assert_eq!(counts.len(), 1);
+    assert_eq!(report["verdict_basis"], "unscaled");
+    let total: u64 = counts.iter().map(|v| v.as_u64().unwrap()).sum();
+    assert!(
+        counts
+            .iter()
+            .all(|v| (1..=65536).contains(&v.as_u64().unwrap()))
+    );
+    let baseline = &report["original_measurements"];
+    let candidate = &report["candidates"][0]["measurements"];
+    assert_eq!(
+        baseline["timed_calls_checked"],
+        candidate["timed_calls_checked"]
+    );
+    assert!(baseline["timed_calls_checked"].as_u64().unwrap() >= 3 * total);
+    assert_eq!(baseline["post_timing_checks_passed"], true);
+    assert_eq!(candidate["post_timing_checks_passed"], true);
+}

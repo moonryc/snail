@@ -1,0 +1,638 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::Mode;
+use crate::error::{Error, ExitCode};
+use crate::manifest::{ParsedManifest, Runtime};
+use crate::selection::{Decision, Timing};
+
+#[derive(Serialize)]
+pub struct Report<'a> {
+    pub tool_version: &'static str,
+    #[serde(skip_serializing_if = "<[crate::code_file::Record]>::is_empty")]
+    pub code_files: &'a [crate::code_file::Record],
+    pub manifest_hash: &'a str,
+    pub mode: Mode,
+    pub exploratory: bool,
+    pub quick_budget_reached: bool,
+    pub total_wall_ms: f64,
+    pub decision: Decision,
+    pub verdict_basis: Option<&'static str>,
+    pub verdict_note: Option<&'static str>,
+    pub memo_sensitive: Option<bool>,
+    pub candidates: Vec<CandidateReport<'a>>,
+    pub known_fixes: &'a [crate::known_fixes::RuleReport],
+    pub runtime_versions: RuntimeVersions<'a>,
+    pub original_measurements: Measurements,
+    pub execution: Option<ExecutionDetails>,
+    pub packages: crate::packages::Provenance,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub postgres: Option<crate::sql::SqlDetails>,
+}
+
+#[derive(Serialize)]
+pub struct CandidateReport<'a> {
+    pub id: &'a str,
+    pub source: &'a crate::manifest::Source,
+    pub parameter_binding: Option<&'static str>,
+    pub status: &'static str,
+    pub timings: &'static str,
+    pub measurements: Measurements,
+    pub reason: Option<String>,
+    pub not_selected_reason: Option<String>,
+    pub style_checks: Vec<StyleCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formatting: Option<&'a crate::execution::Formatting>,
+}
+
+#[derive(Default, Serialize)]
+pub struct Measurements {
+    pub from_cache: bool,
+    pub cache_confirmation: Option<CacheConfirmation>,
+    pub check_digest: Option<String>,
+    pub timings_per_size: Vec<Timing>,
+    pub confidence_level: Option<f64>,
+    pub edge_cases_passed: Option<u64>,
+    pub edge_cases_failed: Vec<String>,
+    pub samples_per_size: Vec<usize>,
+    pub sampling_status: Option<String>,
+    pub timed_calls_checked: u64,
+    pub post_timing_checks_passed: bool,
+}
+
+/// Fresh, alternating measurements, separate from the imported summaries.
+#[derive(Serialize)]
+pub struct CacheConfirmation {
+    pub original: Option<Timing>,
+    pub candidate: Option<Timing>,
+    pub samples: usize,
+    pub confirmed: bool,
+    pub reason: Option<String>,
+}
+impl CacheConfirmation {
+    pub fn measured(
+        size: u64,
+        baseline: &[f64],
+        candidate: &[f64],
+        thresholds: crate::manifest::Thresholds,
+    ) -> Self {
+        let original = crate::execution::summarize(size, baseline);
+        let measured = crate::execution::summarize(size, candidate);
+        let confirmed = match (&original, &measured) {
+            (Some(base), Some(value)) => {
+                crate::selection::select(
+                    std::slice::from_ref(base),
+                    &[crate::selection::Evaluation {
+                        id: "confirmation".into(),
+                        passed: true,
+                        timings: vec![value.clone()],
+                    }],
+                    thresholds,
+                )
+                .winner
+                    == "confirmation"
+            }
+            _ => false,
+        };
+        Self {
+            original,
+            candidate: measured,
+            samples: baseline.len().min(candidate.len()),
+            confirmed,
+            reason: (!confirmed)
+                .then(|| "fresh largest-size gain floors not met or samples incomplete".into()),
+        }
+    }
+    pub fn incomplete(reason: String) -> Self {
+        Self {
+            original: None,
+            candidate: None,
+            samples: 0,
+            confirmed: false,
+            reason: Some(reason),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct RuntimeVersions<'a> {
+    pub requested: Option<&'a Runtime>,
+    pub detected_node: Option<String>,
+    pub detected_postgres: Option<String>,
+    pub status: &'static str,
+}
+
+impl<'a> Report<'a> {
+    pub(crate) fn refresh_timing_sources(&mut self, cache: &crate::cache::Session) {
+        for (offset, c) in self.candidates.iter_mut().enumerate() {
+            c.timings = if !cache.hit(offset + 1) {
+                "measured"
+            } else if c
+                .measurements
+                .cache_confirmation
+                .as_ref()
+                .is_some_and(|v| v.confirmed)
+            {
+                "cached (confirmed)"
+            } else {
+                "cached (unconfirmed, not selected)"
+            };
+            if c.measurements
+                .cache_confirmation
+                .as_ref()
+                .is_some_and(|v| !v.confirmed)
+            {
+                c.not_selected_reason = Some("not selected: unconfirmed cached timing".into());
+            }
+        }
+    }
+    /// Successful execution summary on stderr; stdout remains code only.
+    pub fn summary_text(&self) -> Option<String> {
+        let execution = self.execution.as_ref()?;
+        let path = execution.scaling["path"]
+            .to_string()
+            .chars()
+            .take(200)
+            .collect::<String>();
+        Some(format!(
+            "snail: verdict_basis={}, scaled_path={}{}",
+            self.verdict_basis.unwrap_or("unknown"),
+            path,
+            if self.memo_sensitive == Some(true) {
+                ", memo-sensitive"
+            } else {
+                ""
+            }
+        ))
+    }
+
+    pub fn budget_reached(parsed: &'a ParsedManifest, mode: Mode, context: &str) -> Self {
+        let mut report = Self::step1(parsed, mode);
+        report.quick_budget_reached = true;
+        let reason = format!("quick budget reached: {context}; original retained");
+        report.decision = Decision::original(&reason);
+        report.original_measurements.sampling_status = Some(reason);
+        report
+    }
+    pub fn step1(parsed: &'a ParsedManifest, mode: Mode) -> Self {
+        Self {
+            known_fixes: &parsed.known_fix_rules,
+            tool_version: env!("CARGO_PKG_VERSION"),
+            manifest_hash: &parsed.hash,
+            code_files: &parsed.code_files,
+            mode,
+            exploratory: matches!(mode, Mode::Quick),
+            quick_budget_reached: false,
+            total_wall_ms: 0.0,
+            decision: Decision::original(if parsed.manifest.candidates.is_empty() {
+                "no_candidates"
+            } else {
+                "evaluation_not_started"
+            }),
+            verdict_basis: None,
+            verdict_note: None,
+            memo_sensitive: None,
+            candidates: parsed
+                .manifest
+                .candidates
+                .iter()
+                .map(|candidate| CandidateReport {
+                    id: &candidate.id,
+                    source: &candidate.source,
+                    parameter_binding: candidate.sql_pack.then_some("pack all original parameters into one array at $1, preserving order and NULL elements"),
+                    status: "not evaluated",
+                    timings: "measured",
+                    measurements: Measurements::default(),
+                    reason: None,
+                    not_selected_reason: None,
+                    style_checks: Vec::new(),
+                    formatting: parsed.formatting.iter().find(|f| f.candidate == candidate.id),
+                })
+                .collect(),
+            runtime_versions: RuntimeVersions {
+                requested: parsed.manifest.runtime.as_ref(),
+                detected_node: None,
+                detected_postgres: None,
+                status: "not detected: evaluation not started",
+            },
+            original_measurements: Measurements::default(),
+            execution: None,
+            packages: parsed.resolved_packages.provenance.clone(),
+            postgres: None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct ExecutionDetails {
+    pub sandbox: &'static str,
+    pub heap_limit_mib: u64,
+    pub request_timeout_ms: u64,
+    pub budget_ms: u64,
+    pub total_wall_ms: f64,
+    pub startup_ms: f64,
+    pub validation_ms: f64,
+    pub timezones: [&'static str; 2],
+    pub seed: u32,
+    pub iterations_per_sample: u64,
+    pub calibrated_iterations_per_size: Vec<usize>,
+    pub target_sample_us: u64,
+    pub input_types: serde_json::Value,
+    pub scaling: serde_json::Value,
+}
+
+#[derive(Serialize)]
+pub struct StyleCheck {
+    pub tool: String,
+    pub status: String,
+}
+
+/// All write locations are resolved under a canonical workdir. This is path
+/// containment, not a sandbox against concurrent hostile directory replacement.
+pub struct Workspace {
+    root: PathBuf,
+}
+
+impl Workspace {
+    pub fn create(path: &Path) -> Result<Self, Error> {
+        if path.as_os_str().is_empty() || (fs::symlink_metadata(path).is_ok() && !path.is_dir()) {
+            return Err(Error::new(ExitCode::Usage, "--workdir must be a directory"));
+        }
+        fs::create_dir_all(path).map_err(|e| Error::internal("cannot create workdir", e))?;
+        let root =
+            fs::canonicalize(path).map_err(|e| Error::internal("cannot resolve workdir", e))?;
+        Ok(Self { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Keep read-only input ranges out of every owned output namespace.
+    pub fn protect_code_files(
+        &self,
+        requested: Option<&Path>,
+        records: &[crate::code_file::Record],
+    ) -> Result<(), Error> {
+        let destination = self.report_path(requested)?;
+        if records
+            .iter()
+            .any(|r| r.path == destination || r.path.starts_with(self.root.join("cache")))
+        {
+            return Err(Error::new(
+                ExitCode::Usage,
+                "code_file must not overlap the report or reserved cache directory",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_report_path(&self, requested: Option<&Path>) -> Result<(), Error> {
+        self.report_path(requested).map(|_| ())
+    }
+
+    fn report_path(&self, requested: Option<&Path>) -> Result<PathBuf, Error> {
+        let requested = requested.unwrap_or_else(|| Path::new("report.json"));
+        // Forbid traversal even if it would happen to land back inside the root.
+        if requested.components().any(|c| c == Component::ParentDir) {
+            return Err(Error::new(
+                ExitCode::Usage,
+                "--report must not contain '..'",
+            ));
+        }
+        let filename = requested
+            .file_name()
+            .ok_or_else(|| Error::new(ExitCode::Usage, "--report must name a file"))?;
+        let destination = self.root.join(requested);
+        if destination.starts_with(self.root.join("cache")) {
+            return Err(Error::new(
+                ExitCode::Usage,
+                "--report must not use the reserved cache directory",
+            ));
+        }
+        let mut ancestor = destination
+            .parent()
+            .ok_or_else(|| Error::new(ExitCode::Usage, "--report must name a file"))?
+            .to_path_buf();
+        let mut missing = Vec::new();
+        // Canonicalize the nearest existing parent before creating anything. This
+        // also accepts macOS's /var -> /private/var alias and workdir symlinks.
+        loop {
+            match fs::symlink_metadata(&ancestor) {
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let name = ancestor
+                        .file_name()
+                        .ok_or_else(|| Error::internal("cannot resolve report directory", e))?
+                        .to_owned();
+                    missing.push(name);
+                    ancestor.pop();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+                    return Err(Error::new(
+                        ExitCode::Usage,
+                        "--report parent must be a directory inside --workdir",
+                    ));
+                }
+                Err(e) => return Err(Error::internal("cannot inspect report directory", e)),
+            }
+        }
+        let mut parent = fs::canonicalize(&ancestor)
+            .map_err(|e| Error::internal("cannot resolve report directory", e))?;
+        if !parent.starts_with(&self.root) || !parent.is_dir() {
+            return Err(Error::new(
+                ExitCode::Usage,
+                "--report parent must be a directory inside --workdir",
+            ));
+        }
+        let planned_parent = missing.iter().rev().fold(parent.clone(), |mut path, name| {
+            path.push(name);
+            path
+        });
+        if planned_parent
+            .join(filename)
+            .starts_with(self.root.join("cache"))
+        {
+            return Err(Error::new(
+                ExitCode::Usage,
+                "--report must not use the reserved cache directory",
+            ));
+        }
+        for name in missing.into_iter().rev() {
+            parent.push(name);
+            fs::create_dir(&parent)
+                .map_err(|e| Error::internal("cannot create report directory", e))?;
+        }
+        let destination = parent.join(filename);
+        match fs::symlink_metadata(&destination) {
+            Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
+                return Err(Error::new(
+                    ExitCode::Usage,
+                    "--report must be a regular file, not a symlink or directory",
+                ));
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(Error::internal("cannot inspect report path", e)),
+        }
+        Ok(destination)
+    }
+
+    pub fn write_report(&self, requested: Option<&Path>, report: &Report<'_>) -> Result<(), Error> {
+        let destination_path = self.report_path(requested)?;
+        let mut value = serde_json::to_value(report)
+            .map_err(|e| Error::internal("cannot serialize report", e))?;
+        // Bound all diagnostics, including tool messages and repeated failures.
+        fn bound(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::String(s) => *s = crate::diagnostics::bounded(s),
+                serde_json::Value::Array(a) => {
+                    for v in a {
+                        bound(v);
+                    }
+                }
+                serde_json::Value::Object(o) => {
+                    for (k, v) in o {
+                        if k == "edge_cases_failed"
+                            && let Some(a) = v.as_array_mut()
+                        {
+                            a.truncate(crate::diagnostics::MAX_FAILURES);
+                        }
+                        bound(v);
+                    }
+                }
+                _ => (),
+            }
+        }
+        bound(&mut value);
+        value["report_path"] = serde_json::json!(destination_path);
+        let mut bytes = serde_json::to_vec_pretty(&value)
+            .map_err(|e| Error::internal("cannot serialize report", e))?;
+        bytes.push(b'\n');
+        self.write_document(requested, &bytes)
+    }
+
+    /// Atomic contained output for manifests; shares the report path policy.
+    pub fn write_document(&self, requested: Option<&Path>, bytes: &[u8]) -> Result<(), Error> {
+        let destination_path = self.report_path(requested)?;
+        let report_directory = destination_path.parent().ok_or_else(|| {
+            Error::new(
+                ExitCode::Internal,
+                "report destination has no parent directory",
+            )
+        })?;
+        let (mut temp, mut file) = (0..100)
+            .find_map(|attempt| {
+                let path = report_directory.join(format!(
+                    ".snail-report-{}-{attempt}.tmp",
+                    std::process::id()
+                ));
+                if path == destination_path {
+                    return None;
+                }
+                match OpenOptions::new().write(true).create_new(true).open(&path) {
+                    Ok(file) => Some(Ok((
+                        TemporaryReport {
+                            path,
+                            committed: false,
+                        },
+                        file,
+                    ))),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(Error::internal("cannot create temporary report", e))),
+                }
+            })
+            .unwrap_or_else(|| {
+                Err(Error::new(
+                    ExitCode::Internal,
+                    "cannot allocate temporary report",
+                ))
+            })?;
+        file.write_all(bytes)
+            .map_err(|e| Error::internal("cannot write report", e))?;
+        file.sync_all()
+            .map_err(|e| Error::internal("cannot flush report", e))?;
+        drop(file);
+        fs::rename(&temp.path, &destination_path)
+            .map_err(|e| Error::internal("cannot replace report", e))?;
+        temp.committed = true;
+        Ok(())
+    }
+}
+
+struct TemporaryReport {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl Drop for TemporaryReport {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_traversal_and_non_files_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::create(dir.path()).unwrap();
+        for path in [
+            "../escape.json",
+            "child/../../escape.json",
+            ".",
+            "cache",
+            "cache/report.json",
+            "cache/nested/report.json",
+        ] {
+            assert_eq!(
+                workspace
+                    .report_path(Some(Path::new(path)))
+                    .err()
+                    .unwrap()
+                    .code,
+                ExitCode::Usage
+            );
+        }
+        assert!(!dir.path().join("cache").exists());
+        fs::create_dir(dir.path().join("directory")).unwrap();
+        assert!(workspace.report_path(Some(Path::new("directory"))).is_err());
+    }
+
+    #[test]
+    fn report_destination_cannot_collide_with_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::create(dir.path()).unwrap();
+        let parsed =
+            crate::manifest::parse(include_bytes!("../tests/fixtures/empty.json")).unwrap();
+        let name = format!(".snail-report-{}-0.tmp", std::process::id());
+        workspace
+            .write_report(
+                Some(Path::new(&name)),
+                &Report::step1(&parsed, Mode::Precise),
+            )
+            .unwrap();
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join(&name)).unwrap()).unwrap();
+        assert_eq!(report["decision"]["winner"], "original");
+        assert_eq!(
+            report["report_path"],
+            serde_json::json!(workspace.root().join(&name))
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn nested_report_uses_destination_directory_for_temporary_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::create(dir.path()).unwrap();
+        let parsed =
+            crate::manifest::parse(include_bytes!("../tests/fixtures/empty.json")).unwrap();
+        // Exhausting names in the root must not affect a nested report.
+        for attempt in 0..100 {
+            fs::write(
+                dir.path().join(format!(
+                    ".snail-report-{}-{attempt}.tmp",
+                    std::process::id()
+                )),
+                "root sentinel",
+            )
+            .unwrap();
+        }
+        workspace
+            .write_report(
+                Some(Path::new("nested/report.json")),
+                &Report::step1(&parsed, Mode::Precise),
+            )
+            .unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 101);
+        assert_eq!(fs::read_dir(dir.path().join("nested")).unwrap().count(), 1);
+        // Exhaustion beside the destination must fail without overwriting it.
+        let destination = dir.path().join("nested/report.json");
+        let before = fs::read(&destination).unwrap();
+        for attempt in 0..100 {
+            fs::write(
+                dir.path().join("nested").join(format!(
+                    ".snail-report-{}-{attempt}.tmp",
+                    std::process::id()
+                )),
+                "nested sentinel",
+            )
+            .unwrap();
+        }
+        let error = workspace
+            .write_report(
+                Some(Path::new("nested/report.json")),
+                &Report::step1(&parsed, Mode::Quick),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ExitCode::Internal);
+        assert_eq!(fs::read(destination).unwrap(), before);
+    }
+
+    #[test]
+    fn failure_to_allocate_temp_does_not_overwrite_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::create(dir.path()).unwrap();
+        let parsed =
+            crate::manifest::parse(include_bytes!("../tests/fixtures/empty.json")).unwrap();
+        fs::write(dir.path().join("report.json"), "old report").unwrap();
+        for attempt in 0..100 {
+            fs::write(
+                dir.path().join(format!(
+                    ".snail-report-{}-{attempt}.tmp",
+                    std::process::id()
+                )),
+                "existing",
+            )
+            .unwrap();
+        }
+        let error = workspace
+            .write_report(None, &Report::step1(&parsed, Mode::Precise))
+            .unwrap_err();
+        assert_eq!(error.code, ExitCode::Internal);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("report.json")).unwrap(),
+            "old report"
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 101);
+        assert_eq!(
+            fs::read_to_string(
+                dir.path()
+                    .join(format!(".snail-report-{}-0.tmp", std::process::id()))
+            )
+            .unwrap(),
+            "existing"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_is_refused_before_creating_outside_directories() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        symlink(outside.path(), dir.path().join("link")).unwrap();
+        symlink(
+            outside.path().join("report.json"),
+            dir.path().join("report.json"),
+        )
+        .unwrap();
+        let workspace = Workspace::create(dir.path()).unwrap();
+        assert!(
+            workspace
+                .report_path(Some(Path::new("link/new/report.json")))
+                .is_err()
+        );
+        assert!(workspace.report_path(None).is_err());
+        assert!(!outside.path().join("new").exists());
+        assert!(!outside.path().join("report.json").exists());
+    }
+}

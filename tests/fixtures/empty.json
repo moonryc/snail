@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "language": "js",
+  "original": {
+    "code": "function sum(xs) { return xs.reduce((a, x) => a + x, 0); }",
+    "entry": "sum"
+  },
+  "candidates": [],
+  "inputs": {
+    "cases": [
+      {
+        "name": "empty",
+        "args": [
+          []
+        ]
+      },
+      {
+        "name": "mixed",
+        "args": [
+          [
+            1,
+            -2,
+            3
+          ]
+        ]
+      }
+    ],
+    "generated_sizes": [
+      8,
+      32,
+      128
+    ]
+  }
+}

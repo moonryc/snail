@@ -1,0 +1,2913 @@
+//! Fail-closed Node/Seatbelt execution. The parent owns clocks, scheduling,
+//! validation, selection, output limits, and process-group termination.
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::Mode;
+use crate::error::{Error, ExitCode};
+use crate::manifest::ParsedManifest;
+use crate::report::{ExecutionDetails, Measurements, Report, StyleCheck, Workspace};
+use crate::selection::{self, ConfidenceRange, Evaluation, Timing};
+
+const HARNESS: &str = include_str!("harness.cjs");
+const MAX_RESPONSE: usize = 8 * 1024 * 1024;
+const REQUEST_CAP: Duration = Duration::from_millis(1200);
+
+fn unavailable(message: impl Into<String>) -> Error {
+    Error::new(ExitCode::RuntimeUnavailable, message)
+}
+
+struct RunDirectory(PathBuf);
+impl RunDirectory {
+    fn create(root: &Path) -> Result<Self, Error> {
+        for n in 0..100 {
+            let path = root.join(format!(".snail-run-{}-{n}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(Error::internal("cannot create execution directory", e)),
+            }
+        }
+        Err(Error::new(
+            ExitCode::Internal,
+            "cannot allocate execution directory",
+        ))
+    }
+}
+impl Drop for RunDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) fn find_node() -> Result<PathBuf, Error> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|p| p.join("node"))
+        .find(|p| p.is_file())
+        .and_then(|p| fs::canonicalize(p).ok())
+        .ok_or_else(|| {
+            unavailable(format!(
+                "node not found on PATH (searched: {})",
+                std::env::split_paths(&path).count()
+            ))
+        })
+}
+
+/// Seatbelt is the network boundary; Node's permission model is a second,
+/// independent filesystem/process boundary. There is no unsandboxed fallback.
+fn profile(node: &Path, reads: &[&Path], write: Option<&Path>) -> String {
+    let literal = |p: &Path| format!("(literal {})", json!(p.to_string_lossy()));
+    let mut p = format!(
+        "(version 1)\n(deny default)\n(deny network*)\n(allow process-exec {})\n(allow sysctl-read)\n(allow file-read* {}",
+        literal(node),
+        literal(node)
+    );
+    for path in reads {
+        p.push_str(&format!(" {}", literal(path)));
+    }
+    p.push_str(" (literal \"/\") (literal \"/dev/null\") (literal \"/dev/urandom\") (literal \"/dev/random\") (subpath \"/System/Library\") (subpath \"/usr/lib\") (subpath \"/usr/share/zoneinfo\") (subpath \"/private/var/db/timezone\"))\n");
+    let metadata: std::collections::BTreeSet<_> = std::iter::once(node)
+        .chain(reads.iter().copied())
+        .flat_map(Path::ancestors)
+        .collect();
+    p.push_str("(allow file-read-metadata");
+    for ancestor in metadata {
+        p.push_str(&format!(" {}", literal(ancestor)));
+    }
+    p.push_str(")\n");
+    if let Some(root) = write {
+        p.push_str(&format!(
+            "(allow file-read* (subpath {}))\n(allow file-write* (subpath {}))\n",
+            json!(root.to_string_lossy()),
+            json!(root.to_string_lossy())
+        ));
+    }
+    p
+}
+
+fn command(node: &Path, profile_path: &Path, cwd: &Path) -> Command {
+    let mut c = Command::new("/usr/bin/sandbox-exec");
+    c.arg("-f")
+        .arg(profile_path)
+        .arg(node)
+        .args([
+            "--permission",
+            "--no-warnings",
+            "--max-old-space-size=192",
+            "--disable-proto=throw",
+        ])
+        .current_dir(cwd)
+        .env_clear()
+        .env("TZ", "UTC")
+        .env("LANG", "en_US.UTF-8")
+        .env("HOME", cwd)
+        .env("TMPDIR", cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    c
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, signal: i32) -> i32;
+}
+fn group_signal(child: &Child, signal: i32) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let pid = i32::try_from(child.id()).map_err(|_| "invalid child process ID")?;
+        // SAFETY: kill takes integers only; the negative ID selects this owned
+        // child's process group, established by CommandExt::process_group(0).
+        if unsafe { kill(-pid, signal) } != 0 {
+            return Err(format!(
+                "cannot signal worker: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (child, signal);
+        Err("process groups unavailable".to_owned())
+    }
+}
+
+struct Worker {
+    child: Child,
+    input: ChildStdin,
+    responses: Receiver<Result<Value, String>>,
+    pending_nonce: Arc<Mutex<Option<String>>>,
+    protocol_bad: Arc<AtomicBool>,
+    reader: Option<thread::JoinHandle<()>>,
+    request_cap: Duration,
+    // One bounded, nonce-authenticated progress slot, never an expanding queue.
+    last_progress: Arc<Mutex<Option<String>>>,
+}
+impl Worker {
+    fn spawn(mut c: Command) -> Result<Self, String> {
+        let mut child = c
+            .spawn()
+            .map_err(|e| format!("cannot start sandbox: {e}"))?;
+        let input = child.stdin.take().ok_or("missing child stdin")?;
+        let output = child.stdout.take().ok_or("missing child stdout")?;
+        let (tx, responses) = mpsc::sync_channel(2);
+        let pending_nonce = Arc::new(Mutex::new(None::<String>));
+        let protocol_bad = Arc::new(AtomicBool::new(false));
+        let expected = Arc::clone(&pending_nonce);
+        let bad = Arc::clone(&protocol_bad);
+        let last_progress = Arc::new(Mutex::new(None));
+        let progress = Arc::clone(&last_progress);
+        let reader = thread::spawn(move || {
+            let mut authenticated = false;
+            let mut reader = BufReader::new(output);
+            loop {
+                // Take bounds allocation even if hostile code floods stdout
+                // without a newline. The parent kills the group on this error.
+                let mut bytes = Vec::new();
+                let read = reader
+                    .by_ref()
+                    .take((MAX_RESPONSE + 1) as u64)
+                    .read_until(b'\n', &mut bytes);
+                let eof = matches!(&read, Ok(0));
+                let mut result = match read {
+                    Ok(0) => Err("sandbox worker exited unexpectedly".to_owned()),
+                    Ok(_) if bytes.len() > MAX_RESPONSE => {
+                        Err("worker response exceeded 8 MiB".to_owned())
+                    }
+                    Ok(_) => serde_json::from_slice::<Value>(&bytes)
+                        .map_err(|_| "invalid worker protocol".to_owned()),
+                    Err(e) => Err(format!("cannot read worker: {e}")),
+                };
+                if let Ok(value) = &result {
+                    let mut nonce = expected.lock().unwrap();
+                    if nonce.is_some() {
+                        authenticated = true;
+                    }
+                    if authenticated {
+                        if nonce.as_deref().is_none()
+                            || value.get("nonce").and_then(Value::as_str) != nonce.as_deref()
+                        {
+                            bad.store(true, Ordering::SeqCst);
+                            result =
+                                Err("protocol integrity: unsolicited or wrong-nonce reply"
+                                    .to_owned());
+                        } else if value["op"] != "progress" {
+                            *nonce = None;
+                        }
+                    }
+                }
+                if let Ok(value) = &result
+                    && value["op"] == "progress"
+                {
+                    if !authenticated
+                        || value.as_object().is_none_or(|o| o.len() != 4)
+                        || value["case"].as_str().is_none_or(|s| s.len() > 100)
+                        || !(value["size_index"].is_null()
+                            || value["size_index"].as_u64().is_some_and(|i| i < 3))
+                    {
+                        result = Err("protocol integrity: invalid progress".to_owned());
+                    } else {
+                        *progress.lock().unwrap() = Some(format!(
+                            "size index {}, case {}",
+                            value["size_index"]
+                                .as_u64()
+                                .map_or_else(|| "n/a".to_owned(), |i| i.to_string()),
+                            value["case"].as_str().unwrap()
+                        ));
+                        continue;
+                    }
+                }
+                let failed = result.is_err();
+                if failed && authenticated && !eof {
+                    bad.store(true, Ordering::SeqCst);
+                }
+                // A flood cannot block the reader or accumulate unbounded frames.
+                if tx.try_send(result).is_err() {
+                    bad.store(true, Ordering::SeqCst);
+                    break;
+                }
+                if failed {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            input,
+            responses,
+            pending_nonce,
+            protocol_bad,
+            reader: Some(reader),
+            request_cap: REQUEST_CAP,
+            last_progress,
+        })
+    }
+    fn receive(&mut self, deadline: Instant) -> Result<Value, String> {
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .min(self.request_cap);
+        if remaining.is_zero() {
+            return Err("evaluation wall-clock budget exhausted".to_owned());
+        }
+        self.responses
+            .recv_timeout(remaining)
+            .map_err(|_| "sandbox worker wall-clock timeout".to_owned())?
+    }
+    fn request(&mut self, request: Value, deadline: Instant) -> Result<Value, String> {
+        // Darwin SIGCONT=19 and SIGSTOP=17. Execution refuses other platforms.
+        group_signal(&self.child, 19)?;
+        *self.last_progress.lock().unwrap() = None;
+        let label = if request["op"] == "check" {
+            "size index n/a, case initialization".to_owned()
+        } else {
+            format!(
+                "size index {}, case batch:{}",
+                request["index"], request["batch"]
+            )
+        };
+        let result = self.active_request(request, deadline).map_err(|reason| {
+            format!(
+                "{}: {reason}",
+                self.last_progress
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    .unwrap_or(&label)
+            )
+        });
+        let stopped = group_signal(&self.child, 17);
+        result.and_then(|value| {
+            stopped?;
+            Ok(value)
+        })
+    }
+    fn active_request(&mut self, mut request: Value, deadline: Instant) -> Result<Value, String> {
+        if self.protocol_bad.load(Ordering::SeqCst) || self.responses.try_recv().is_ok() {
+            return Err("protocol integrity: extra reply".to_owned());
+        }
+        let mut random = [0_u8; 16];
+        fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut random))
+            .map_err(|_| "cannot generate protocol nonce")?;
+        let nonce: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        request["nonce"] = json!(nonce);
+        *self.pending_nonce.lock().unwrap() = Some(nonce.clone());
+        let mut bytes = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+        let started = Instant::now();
+        self.input
+            .write_all(&bytes)
+            .map_err(|e| format!("worker stdin closed: {e}"))?;
+        let response = self.receive(deadline)?;
+        let wall_us = started.elapsed().as_secs_f64() * 1_000_000.0;
+        let op = request["op"].as_str().ok_or("invalid request op")?;
+        if response["nonce"] != nonce
+            || response["op"] != op
+            || !response.is_object()
+            || !response
+                .get("violation")
+                .is_some_and(|v| v.is_null() || v.is_string())
+        {
+            return Err("protocol integrity: malformed reply envelope".to_owned());
+        }
+        let allowed: &[&str] = if response.get("error").is_some() {
+            &["nonce", "op", "error", "violation"]
+        } else {
+            match op {
+                "check" => &[
+                    "nonce",
+                    "op",
+                    "checks",
+                    "input_types",
+                    "scaling",
+                    "violation",
+                ],
+                "diagnose" => &["nonce", "op", "length", "violation"],
+                "inspect" => &["nonce", "op", "hash", "leaf", "violation"],
+                "prepare" => &["nonce", "op", "prepared", "violation"],
+                "oracle" => &["nonce", "op", "hashes", "violation"],
+                "call" => &["nonce", "op", "us", "violation"],
+                "sample" => &["nonce", "op", "us", "total_us", "hashes", "violation"],
+                "result" => &["nonce", "op", "hash", "violation"],
+                _ => return Err("protocol integrity: unknown request op".to_owned()),
+            }
+        };
+        let object = response.as_object().unwrap();
+        if object.len() != allowed.len() || allowed.iter().any(|key| !object.contains_key(*key)) {
+            return Err("protocol integrity: unexpected reply fields".to_owned());
+        }
+        if let Some(error) = response.get("error") {
+            return Err(error
+                .as_str()
+                .ok_or("protocol integrity: invalid error")?
+                .to_owned());
+        }
+        if let Some(violation) = response["violation"].as_str() {
+            return Err(violation.to_owned());
+        }
+        let valid = match op {
+            "check" => {
+                response["checks"].as_array().is_some_and(|xs| {
+                    xs.iter().all(|v| {
+                        v.as_object().is_some_and(|m| m.len() == 4)
+                            && v["name"].is_string()
+                            && valid_hash(&v["hash"])
+                            && v["preview"]
+                                .as_str()
+                                .is_some_and(|s| s.chars().count() <= 160)
+                            && (v["detail"].is_null() || v["detail"].is_array())
+                    })
+                }) && response["input_types"].is_array()
+                    && response["scaling"].is_object()
+            }
+            "diagnose" => response["length"].as_u64().is_some(),
+            "inspect" => {
+                valid_hash(&response["hash"])
+                    && (response["leaf"].is_null() || response["leaf"].is_object())
+            }
+            "prepare" => response["prepared"] == true,
+            "oracle" => response["hashes"].as_array().is_some_and(|xs| {
+                Some(xs.len() as u64) == request["count"].as_u64() && xs.iter().all(valid_hash)
+            }),
+            "result" => valid_hash(&response["hash"]),
+            "sample" => {
+                response["hashes"]
+                    .as_array()
+                    .is_some_and(|xs| !xs.is_empty() && xs.iter().all(valid_hash))
+                    && response["us"]
+                        .as_f64()
+                        .is_some_and(|us| us.is_finite() && us > 0.0)
+                    && response["total_us"].as_f64().is_some_and(|total| {
+                        total.is_finite()
+                            && total
+                                >= response["us"].as_f64().unwrap_or(f64::INFINITY)
+                                    * response["hashes"].as_array().map_or(0, Vec::len) as f64
+                    })
+            }
+            "call" => response["us"]
+                .as_f64()
+                .is_some_and(|us| us.is_finite() && us > 0.0),
+            _ => false,
+        };
+        if !valid || self.protocol_bad.load(Ordering::SeqCst) {
+            return Err("protocol integrity: invalid reply body or extra reply".to_owned());
+        }
+        if op == "call" {
+            check_timing_integrity(response["us"].as_f64().unwrap(), wall_us)?;
+        }
+        if op == "sample" {
+            check_timing_integrity(response["total_us"].as_f64().unwrap(), wall_us)?;
+        }
+        Ok(response)
+    }
+    fn stop(&mut self) {
+        let _ = group_signal(&self.child, 9);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+    fn finish(mut self) -> Result<(), String> {
+        self.stop();
+        if self.protocol_bad.load(Ordering::SeqCst) {
+            Err("protocol integrity: unsolicited trailing reply".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn valid_hash(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+// Calls exclude input construction, hashing, and comparison (separate protocol
+// phases). Allow 5 ms IPC/scheduling slack and a deliberately conservative 1000x
+// ratio. This is a plausibility guard, not a high-resolution Rust timing claim.
+fn check_timing_integrity(reported_us: f64, wall_us: f64) -> Result<(), String> {
+    if wall_us > 5_000.0 + reported_us * 1000.0 {
+        Err("timing integrity: reported duration implausibly below Rust wall time".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+fn put(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), Error> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| Error::internal("cannot create execution file", e))?;
+    f.write_all(contents.as_ref())
+        .map_err(|e| Error::internal("cannot write execution file", e))
+}
+
+/// Distribution-free order-statistic median interval (binomial sign interval).
+/// At n=3 the range is only 75% coverage; at n>=8 it is >=95% under IID samples.
+/// Runtime noise need not be IID, so this is descriptive, never a selection gate.
+pub(crate) fn summarize(size: u64, samples: &[f64]) -> Option<Timing> {
+    if samples.len() < 3 || samples.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    let median = if n.is_multiple_of(2) {
+        (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+    } else {
+        sorted[n / 2]
+    };
+    let mut tail = 2_f64.powi(-(n as i32));
+    let mut mass = tail;
+    let mut k = 0;
+    while k + 1 < n / 2 {
+        let next = mass * (n - k) as f64 / (k + 1) as f64;
+        if 2.0 * (tail + next) > 0.05 {
+            break;
+        }
+        tail += next;
+        mass = next;
+        k += 1;
+    }
+    Some(Timing {
+        size,
+        median_us: median,
+        confidence_us: ConfidenceRange {
+            lower: sorted[k],
+            upper: sorted[n - k - 1],
+        },
+    })
+}
+
+fn validate_permission_probe(detected: &Value) -> Result<(), Error> {
+    if detected["permission"] != false {
+        Err(unavailable(
+            "Node permission probe failed; refusing unexpected filesystem access",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Bounded native startup/permission/network diagnostic, using the execution profile.
+pub fn doctor_node(root: &Path) -> Result<serde_json::Value, Error> {
+    if !cfg!(target_os = "macos") {
+        return Err(unavailable("macOS sandbox-exec is required"));
+    }
+    let node = find_node()?;
+    let directory = RunDirectory::create(root)?;
+    let policy = directory.0.join("doctor.sb");
+    put(&policy, profile(&node, &[], None))?;
+    let mut probe = command(&node, &policy, &directory.0);
+    // Literal loopback only: no DNS and no network operation can pass Seatbelt.
+    probe.args(["-e", "const net=require('node:net'); const done=(denied)=>console.log(JSON.stringify({version:process.version,release:process.release.name,source:process.release.sourceUrl,permission:process.permission.has('fs.read'),network_denied:denied})); const s=net.connect({host:'127.0.0.1',port:9}); s.on('connect',()=>{s.destroy();done(false)}); s.on('error',e=>done(['EPERM','EACCES','ERR_ACCESS_DENIED'].includes(e.code)));"]);
+    let mut worker = Worker::spawn(probe).map_err(unavailable)?;
+    worker
+        .receive(Instant::now() + Duration::from_secs(2))
+        .map_err(unavailable)
+}
+
+fn validate_code_files(
+    parsed: &ParsedManifest,
+    node: &Path,
+    root: &Path,
+    deadline: Instant,
+) -> Result<(), Error> {
+    if parsed.code_files.is_empty() {
+        return Ok(());
+    }
+    let codes: Vec<_> = parsed
+        .code_files
+        .iter()
+        .map(|record| {
+            if record.variant == "original" {
+                parsed.manifest.original.code.as_str()
+            } else {
+                parsed
+                    .manifest
+                    .candidates
+                    .iter()
+                    .find(|c| c.id == record.variant)
+                    .unwrap()
+                    .code
+                    .as_str()
+            }
+        })
+        .collect();
+    let input = root.join("source-ranges.json");
+    put(
+        &input,
+        serde_json::to_vec(&codes).map_err(|e| Error::internal("encode ranges", e))?,
+    )?;
+    let policy = root.join("source-ranges.sb");
+    put(&policy, profile(node, &[&input], None))?;
+    let mut c = command(node, &policy, root);
+    c.arg(format!("--allow-fs-read={}", input.display())).args(["-e", r#"const fs=require('node:fs'),vm=require('node:vm'),mod=require('node:module');const codes=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));let valid=true;for(const code of codes){try{const stripped=mod.stripTypeScriptTypes(code,{mode:'strip'}).trim();new vm.Script(stripped);const expr=stripped.replace(/^(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=/,'').replace(/;\s*$/,'');new vm.Script('('+expr+'\n)');}catch{valid=false;}}console.log(JSON.stringify({valid}));"#]).arg(input);
+    let mut worker = Worker::spawn(c).map_err(unavailable)?;
+    let response = worker.receive(deadline).map_err(unavailable)?;
+    if response["valid"] == true {
+        Ok(())
+    } else {
+        Err(Error::invalid(
+            "code_file range must parse as one complete function",
+        ))
+    }
+}
+
+// Strip without executing source, before module admission. This preserves the
+// established unsupported-TS diagnostic even when a namespace contains export.
+fn strip_variant_types(
+    phase: &str,
+    parsed: &ParsedManifest,
+    node: &Path,
+    root: &Path,
+    deadline: Instant,
+) -> Result<Vec<String>, Error> {
+    let codes: Vec<_> = std::iter::once(parsed.manifest.original.code.clone())
+        .chain(parsed.manifest.candidates.iter().map(|c| c.code.clone()))
+        .collect();
+    if parsed.manifest.language != "ts" {
+        return Ok(codes);
+    }
+    let input = root.join(format!("typescript-{phase}.json"));
+    put(
+        &input,
+        serde_json::to_vec(&codes).map_err(|e| Error::internal("encode TypeScript", e))?,
+    )?;
+    let policy = root.join(format!("typescript-{phase}.sb"));
+    put(&policy, profile(node, &[&input], None))?;
+    let mut c = command(node, &policy, root);
+    c.arg(format!("--allow-fs-read={}", input.display())).args(["-e", r#"const fs=require('node:fs'),strip=require('node:module').stripTypeScriptTypes;const codes=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));let unsupported=false;const stripped=codes.map(code=>{try{return strip(code,{mode:'strip'});}catch(e){if(e.code==='ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX')unsupported=true;return code;}});console.log(JSON.stringify({unsupported,codes:stripped}));"#]).arg(input);
+    let mut worker = Worker::spawn(c).map_err(unavailable)?;
+    let result = worker.receive(deadline).map_err(unavailable)?;
+    if result["unsupported"] == true {
+        return Err(Error::new(
+            ExitCode::Unsupported,
+            "TypeScript supports erasable syntax only",
+        ));
+    }
+    serde_json::from_value(result["codes"].clone())
+        .map_err(|e| Error::internal("decode stripped TypeScript", e))
+}
+
+// Execute only package initialization in the existing isolated realm. Source
+// discovery remains metadata-only; this bounded worker determines the exact
+// preloaded files that need additional filesystem grants. Lazy requires consume
+// the sealed source graph already in the plan, never a directory capability.
+fn narrow_package_reads(
+    parsed: &mut ParsedManifest,
+    node: &Path,
+    root: &Path,
+    harness: &Path,
+    deadline: Instant,
+) -> Result<(), Error> {
+    if parsed.manifest.packages.is_empty() {
+        return Ok(());
+    }
+    let input = root.join("package-discovery.json");
+    let source = root.join("package-discovery.js");
+    put(&source, "")?;
+    put(&input, serde_json::to_vec(&json!({"language":"js","entry":"null","package_discovery":true,"package_entries":parsed.resolved_packages.entries,"package_modules":parsed.resolved_packages.modules})).map_err(|e|Error::internal("encode package initialization",e))?)?;
+    let policy = root.join("package-discovery.sb");
+    put(&policy, profile(node, &[harness, &input, &source], None))?;
+    let mut c = command(node, &policy, root);
+    for file in [harness, &input, &source] {
+        c.arg(format!("--allow-fs-read={}", file.display()));
+    }
+    c.arg(harness).arg(&input).arg(&source);
+    let mut worker = Worker::spawn(c).map_err(unavailable)?;
+    let result = worker.receive(deadline).map_err(unavailable)?;
+    if let Some(error) = result["error"].as_str() {
+        return Err(unavailable(error));
+    }
+    let loaded = result["loaded"]
+        .as_array()
+        .ok_or_else(|| unavailable("package initialization did not return its loaded modules"))?;
+    let mut files = std::collections::BTreeSet::new();
+    for file in loaded {
+        let file = file
+            .as_str()
+            .ok_or_else(|| unavailable("invalid loaded package module"))?;
+        let module = parsed
+            .resolved_packages
+            .modules
+            .get(file)
+            .ok_or_else(|| unavailable("unknown loaded package module"))?;
+        files.insert(PathBuf::from(file));
+        for path in module["metadata"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            files.insert(PathBuf::from(path));
+        }
+    }
+    if let Some(lock) = &parsed.resolved_packages.provenance.lockfile {
+        files.insert(lock.clone());
+    }
+    parsed.resolved_packages.provenance.read_allowlist = files.into_iter().collect();
+    parsed
+        .resolved_packages
+        .provenance
+        .excluded_read_dirs
+        .clear();
+    Ok(())
+}
+
+pub fn evaluate<'a>(
+    parsed: &'a mut ParsedManifest,
+    mode: Mode,
+    workspace: &Workspace,
+) -> Result<Report<'a>, Error> {
+    evaluate_cached(parsed, mode, workspace, None)
+}
+pub fn evaluate_cached<'a>(
+    parsed: &'a mut ParsedManifest,
+    mode: Mode,
+    workspace: &Workspace,
+    context: Option<&crate::cache::Context<'_>>,
+) -> Result<Report<'a>, Error> {
+    let start = context.map_or_else(Instant::now, |c| c.start);
+    let deadline = context.map_or_else(
+        || start + Duration::from_secs(if matches!(mode, Mode::Quick) { 8 } else { 60 }),
+        |c| c.deadline(mode),
+    );
+    let node = find_node()?;
+    if !cfg!(target_os = "macos") || !Path::new("/usr/bin/sandbox-exec").is_file() {
+        return Err(unavailable(
+            "macOS sandbox-exec is required; refusing to run unsandboxed",
+        ));
+    }
+    let manifest = &parsed.manifest;
+    let request_cap = match mode {
+        Mode::Quick => Duration::from_secs(2),
+        Mode::Precise => Duration::from_secs(5),
+    };
+    if manifest.candidates.len() > 16
+        || manifest.inputs.cases.len() > 256
+        || manifest.original.code.len() > 256 * 1024
+        || manifest
+            .candidates
+            .iter()
+            .any(|c| c.code.len() > 256 * 1024)
+        || manifest
+            .inputs
+            .generated_sizes
+            .as_ref()
+            .is_some_and(|s| s.iter().any(|n| *n > 1_000_000))
+    {
+        return Err(Error::new(
+            ExitCode::Unsupported,
+            "execution limits: 16 candidates, 256 cases, 256 KiB code per variant, generated sizes <=1000000",
+        ));
+    }
+    let directory = RunDirectory::create(workspace.root())?;
+    let root = &directory.0;
+    let stripped = strip_variant_types("admission", parsed, &node, root, deadline)?;
+    crate::packages::prepare_code(&stripped[0], &parsed.manifest.packages)?;
+    let admission_errors: Vec<_> = stripped
+        .iter()
+        .skip(1)
+        .map(|code| {
+            crate::packages::prepare_code(code, &parsed.manifest.packages)
+                .err()
+                .map(|e| e.to_string())
+        })
+        .collect();
+    if !parsed.manifest.packages.is_empty() {
+        let repo = parsed.manifest.repo.clone().unwrap_or(
+            std::env::current_dir()
+                .map_err(|e| Error::internal("cannot resolve target repo", e))?,
+        );
+        let mut c = Command::new(&node);
+        c.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .args([
+                "--no-warnings",
+                "--max-old-space-size=192",
+                "-e",
+                crate::packages::RESOLVER,
+            ])
+            .arg(repo)
+            .arg(json!(parsed.manifest.packages).to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            c.process_group(0);
+        }
+        let mut resolver = Worker::spawn(c).map_err(unavailable)?;
+        let result = resolver.receive(deadline).map_err(unavailable)?;
+        if let Some(reason) = result["error"].as_str() {
+            return Err(unavailable(reason));
+        }
+        parsed.resolved_packages = serde_json::from_value(result)
+            .map_err(|e| Error::internal("invalid package resolution", e))?;
+        parsed.resolved_packages.hash_graph();
+        if parsed
+            .resolved_packages
+            .provenance
+            .read_allowlist
+            .iter()
+            .any(|path| {
+                path.starts_with(workspace.root())
+                    || (path.is_dir() && workspace.root().starts_with(path))
+            })
+        {
+            return Err(Error::new(
+                ExitCode::Usage,
+                "--workdir must not overlap resolved package read allowlist",
+            ));
+        }
+    }
+    let harness = root.join("harness.cjs");
+    let plan = root.join("plan.json");
+    let sizes = parsed
+        .manifest
+        .inputs
+        .generated_sizes
+        .clone()
+        .unwrap_or_else(|| vec![10, 1000, 100000]);
+    put(&harness, HARNESS)?;
+    narrow_package_reads(parsed, &node, root, &harness, deadline)?;
+    put(
+        &plan,
+        serde_json::to_vec(&json!({
+            "language": parsed.manifest.language, "entry": parsed.manifest.original.entry,
+            "inputs": parsed.manifest.inputs, "mocks": parsed.manifest.mocks,
+            "sizes": sizes, "seed": parsed.generation_seed,
+            "package_entries": parsed.resolved_packages.entries, "package_modules": parsed.resolved_packages.modules,
+        }))
+        .map_err(|e| Error::internal("cannot encode plan", e))?,
+    )?;
+    let probe_profile = root.join("probe.sb");
+    put(&probe_profile, profile(&node, &[], None))?;
+    let mut probe = command(&node, &probe_profile, root);
+    probe.args(["-e", "console.log(JSON.stringify({version:process.version,permission:process.permission.has('fs.read')}))"]);
+    let mut probe = Worker::spawn(probe).map_err(unavailable)?;
+    let detected = match probe.receive(deadline) {
+        Err(_) if matches!(mode, Mode::Quick) && Instant::now() >= deadline => {
+            return Ok(Report::budget_reached(parsed, mode, "startup incomplete"));
+        }
+        result => {
+            result.map_err(|e| unavailable(format!("Node/sandbox startup probe failed: {e}")))?
+        }
+    };
+    validate_permission_probe(&detected)?;
+    let version = detected["version"]
+        .as_str()
+        .ok_or_else(|| unavailable("cannot detect Node version"))?
+        .to_owned();
+    if version
+        .trim_start_matches('v')
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0)
+        < 24
+    {
+        return Err(unavailable(
+            "Node v24+ with permissions and type stripping is required",
+        ));
+    }
+    drop(probe);
+    validate_code_files(parsed, &node, root, deadline)?;
+    let mut style = parsed.manifest.repo.as_ref().map(|repo| {
+        StyleWorkspace::prepare(
+            repo,
+            root,
+            &parsed.manifest.original.code,
+            &parsed.manifest.language,
+            deadline,
+        )
+    });
+    format_candidates(parsed, &mut style, &node, deadline);
+    let stripped = strip_variant_types("formatted", parsed, &node, root, deadline)?;
+    let manifest = &parsed.manifest;
+    let mut report = Report::step1(parsed, mode);
+    report.execution = Some(ExecutionDetails {
+        sandbox: "macOS Seatbelt deny-default/deny-network + Node --permission",
+        heap_limit_mib: 192,
+        request_timeout_ms: request_cap.as_millis() as u64,
+        budget_ms: deadline.duration_since(start).as_millis() as u64,
+        total_wall_ms: 0.0,
+        startup_ms: start.elapsed().as_secs_f64() * 1000.0,
+        validation_ms: 0.0,
+        timezones: ["UTC", "America/New_York"],
+        seed: parsed.generation_seed,
+        iterations_per_sample: 8,
+        calibrated_iterations_per_size: vec![8; 3],
+        target_sample_us: if matches!(mode, Mode::Quick) {
+            2_000
+        } else {
+            20_000
+        },
+        input_types: json!(parsed.manifest.inputs.types),
+        scaling: json!({"status":"unknown","path":null}),
+    });
+    let cache = crate::cache::Session::new(context, parsed, &version, None, mode);
+    report.runtime_versions.detected_node = Some(version);
+    report.runtime_versions.status = "detected; requested versions are advisory, not constraints";
+    report.decision = selection::Decision::original("no_qualifying_candidate");
+    let mut workers: Vec<Option<Worker>> = Vec::new();
+    let mut checks: Vec<Option<Vec<Value>>> = Vec::new();
+    // Formatting is trusted but admission is repeated on the measured bytes.
+    let codes = stripped
+        .iter()
+        .map(|code| crate::packages::prepare_code(code, &parsed.manifest.packages))
+        .collect::<Vec<_>>();
+    for (index, code) in codes.iter().enumerate() {
+        let error = if index > 0 {
+            admission_errors[index - 1].clone()
+        } else {
+            None
+        }
+        .or_else(|| code.as_ref().err().map(|e| e.to_string()));
+        if let Some(error) = error {
+            if index == 0 {
+                return Err(Error::new(ExitCode::Unsupported, error));
+            }
+            let candidate = &mut report.candidates[index - 1];
+            candidate.status = "failed";
+            candidate.reason = Some(error);
+            workers.push(None);
+            checks.push(None);
+            continue;
+        }
+        let code = code.as_ref().expect("admitted above");
+        if index > 0
+            && let Some(format) = parsed.formatting.iter().find(|f| {
+                f.candidate == manifest.candidates[index - 1].id && f.status != "formatted"
+            })
+        {
+            let candidate = &mut report.candidates[index - 1];
+            candidate.status = "failed";
+            candidate.reason = format.reason.clone();
+            candidate.style_checks.push(StyleCheck {
+                tool: "prettier".into(),
+                status: format
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "failed: formatting refused".into()),
+            });
+            workers.push(None);
+            checks.push(None);
+            continue;
+        }
+        let file = root.join(format!("variant-{index}.{}", parsed.manifest.language));
+        let policy = root.join(format!("variant-{index}.sb"));
+        put(&file, code)?;
+        let mut policy_text = profile(&node, &[&harness, &plan, &file], None);
+        for path in &parsed.resolved_packages.provenance.read_allowlist {
+            policy_text.push_str(&format!(
+                "(allow file-read* (literal {}))\n",
+                json!(path.to_string_lossy())
+            ));
+        }
+        put(&policy, policy_text)?;
+        let mut c = command(&node, &policy, root);
+        for path in [&harness, &plan, &file] {
+            c.arg(format!("--allow-fs-read={}", path.display()));
+        }
+        for path in &parsed.resolved_packages.provenance.read_allowlist {
+            c.arg(format!("--allow-fs-read={}", path.display()));
+        }
+        c.arg(&harness).arg(&plan).arg(&file);
+        let worker_start = Instant::now();
+        let evaluated = (|| {
+            if Instant::now() >= deadline {
+                return Err("quick budget reached before correctness checks".to_owned());
+            }
+            let startup_reason = |reason| {
+                format!(
+                    "edge checks, variant {}, size index n/a, case startup: {reason}",
+                    variant_name(parsed, index)
+                )
+            };
+            let mut worker = Worker::spawn(c).map_err(startup_reason)?;
+            worker.request_cap = request_cap;
+            let ready = worker.receive(deadline).map_err(startup_reason)?;
+            if ready["unsupported"] == true {
+                return Ok((
+                    None,
+                    None,
+                    Some(
+                        ready["error"]
+                            .as_str()
+                            .unwrap_or("non-erasable TypeScript")
+                            .to_owned(),
+                    ),
+                ));
+            }
+            if ready["ready"] != true {
+                return Err(ready["error"]
+                    .as_str()
+                    .unwrap_or("worker not ready")
+                    .to_owned());
+            }
+            if let Some(details) = &mut report.execution {
+                details.startup_ms += worker_start.elapsed().as_secs_f64() * 1000.0;
+            }
+            let validation_start = Instant::now();
+            let checked = worker
+                .request(json!({"op":"check"}), deadline)
+                .map_err(|reason| {
+                    format!(
+                        "edge checks, variant {}: {reason}",
+                        variant_name(parsed, index)
+                    )
+                });
+            if let Some(details) = &mut report.execution {
+                details.validation_ms += validation_start.elapsed().as_secs_f64() * 1000.0;
+            }
+            let result = checked?;
+            if index == 0
+                && let Some(details) = &mut report.execution
+            {
+                details.scaling = result["scaling"].clone();
+                details.input_types = result
+                    .get("input_types")
+                    .ok_or("missing generator types")?
+                    .clone();
+            }
+            if index == 0 {
+                let unscaled = result["scaling"]["status"] == "unscaled";
+                report.verdict_basis = Some(if unscaled { "unscaled" } else { "scaled" });
+                report.memo_sensitive = result["scaling"]["memo_sensitive"].as_bool();
+                report.verdict_note = unscaled
+                    .then_some("no input scaling: the gain is measured at a single input size");
+            }
+            let values = result["checks"]
+                .as_array()
+                .ok_or("missing correctness results")?
+                .clone();
+            Ok((Some(worker), Some(values), None))
+        })();
+        match evaluated {
+            Ok((worker, values, unsupported)) => {
+                if let Some(reason) = unsupported {
+                    return Err(Error::new(
+                        ExitCode::Unsupported,
+                        format!("TypeScript syntax not supported (erasable syntax only): {reason}"),
+                    ));
+                }
+                workers.push(worker);
+                checks.push(values);
+            }
+            Err(reason) if index == 0 => {
+                if reason.contains(" requires built-in ")
+                    || reason.contains("package module not supported:")
+                    || reason.contains("package dependency not supported:")
+                {
+                    return Err(unavailable(reason));
+                }
+                report.quick_budget_reached =
+                    matches!(mode, Mode::Quick) && Instant::now() >= deadline;
+                report.decision = selection::Decision::original(if report.quick_budget_reached {
+                    "quick budget reached: correctness checks incomplete; original retained"
+                } else {
+                    "baseline_execution_failed"
+                });
+                report.original_measurements.edge_cases_failed.push(reason);
+                for c in &mut report.candidates {
+                    c.status = "not evaluated";
+                    c.reason = Some("baseline execution failed".to_owned());
+                    c.not_selected_reason = c.reason.clone();
+                }
+                if let Some(details) = &mut report.execution {
+                    details.total_wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+                }
+                return Ok(report);
+            }
+            Err(reason) => {
+                let candidate = &mut report.candidates[index - 1];
+                candidate.status = "failed";
+                candidate.reason = Some(reason.clone());
+                candidate.measurements.edge_cases_failed.push(reason);
+                workers.push(None);
+                checks.push(None);
+            }
+        }
+    }
+    let baseline = checks[0]
+        .as_ref()
+        .ok_or_else(|| Error::new(ExitCode::Internal, "missing baseline checks"))?;
+    report.original_measurements.edge_cases_passed = Some(baseline.len() as u64);
+    report.original_measurements.check_digest = Some(crate::diagnostics::digest(
+        &serde_json::to_string(baseline).unwrap(),
+    ));
+    for index in 1..workers.len() {
+        let candidate = &mut report.candidates[index - 1];
+        if let Some(results) = &checks[index] {
+            candidate.measurements.check_digest = Some(crate::diagnostics::digest(
+                &serde_json::to_string(results).unwrap(),
+            ));
+            let mut passed = 0;
+            for (i, base) in baseline.iter().enumerate() {
+                if results.get(i) == Some(base) {
+                    passed += 1;
+                } else if candidate.measurements.edge_cases_failed.len()
+                    < crate::diagnostics::MAX_FAILURES
+                {
+                    candidate.measurements.edge_cases_failed.push(
+                        if let Some(actual) = results.get(i) {
+                            if base["detail"].is_null() || actual["detail"].is_null() {
+                                diagnose_workers(
+                                    &mut workers,
+                                    index,
+                                    base["name"].as_str().unwrap_or("unknown"),
+                                    deadline,
+                                )
+                                .unwrap_or_else(|e| {
+                                    format!(
+                                        "{}: $: diagnostic unavailable ({e}); {}",
+                                        base["name"],
+                                        mismatch_preview(base, Some(actual))
+                                    )
+                                })
+                            } else {
+                                mismatch_preview(base, Some(actual))
+                            }
+                        } else {
+                            mismatch_preview(base, None)
+                        },
+                    );
+                }
+            }
+            candidate.measurements.edge_cases_passed = Some(passed);
+            if !candidate.measurements.edge_cases_failed.is_empty()
+                || results.len() != baseline.len()
+            {
+                candidate.status = "failed";
+                candidate.reason = Some("output/error/mock-call mismatch".to_owned());
+                workers[index] = None;
+            } else {
+                candidate.status = "passed";
+            }
+        }
+    }
+    // Reuse the same trusted repo copy/configuration that formatted candidates.
+    if let Some(style) = &mut style {
+        for index in 1..workers.len() {
+            if workers[index].is_some() {
+                let checks = match style {
+                    Ok(style) => style.checks(
+                        &manifest.original.code,
+                        &manifest.candidates[index - 1].code,
+                        &node,
+                        deadline,
+                    ),
+                    Err(reason) => skipped_style(reason),
+                };
+                let failed = checks.iter().any(|c| c.status.starts_with("failed"));
+                report.candidates[index - 1].style_checks = checks;
+                if failed {
+                    report.candidates[index - 1].status = "failed";
+                    report.candidates[index - 1].reason =
+                        Some("repository style checks found new diagnostics".to_owned());
+                    workers[index] = None;
+                }
+            }
+        }
+    }
+    // Scalar/unscaled workloads have one measurement point, not three
+    // nominal sizes with the same amount of work. Keep the same oracle,
+    // calibration, every-call checks, fresh inputs and final context checks.
+    let sizes = if report.verdict_basis == Some("unscaled") {
+        vec![sizes[0]]
+    } else {
+        sizes
+    };
+    let size_count = sizes.len();
+    let count = workers.len();
+    let mut samples = vec![vec![Vec::<f64>::new(); size_count]; count];
+    let max_rounds = match mode {
+        Mode::Quick => 3,
+        Mode::Precise => 28,
+    };
+    let mut iterations: Vec<usize> = sizes
+        .iter()
+        .map(|size| 8_usize.min((100_000 / size).max(1) as usize))
+        .collect();
+    let validation_reserve = Duration::from_secs_f64(
+        report.execution.as_ref().unwrap().validation_ms / 1000.0
+            * workers.iter().filter(|w| w.is_some()).count() as f64
+            / count as f64
+            * 1.25
+            + 0.1,
+    );
+    let sampling_deadline = deadline
+        .checked_sub(validation_reserve + Duration::from_millis(200))
+        .unwrap_or(deadline);
+    let mut previous_round = Duration::ZERO;
+    let mut budget_capped = Instant::now() >= sampling_deadline;
+    let all_cached = workers
+        .iter()
+        .enumerate()
+        .all(|(i, w)| w.is_none() || cache.hit(i));
+    let mut sampling_location = String::new();
+    // A shared iteration count per size is calibrated on the original only.
+    // Warm and measured calls all have fresh arguments and checked outcomes.
+    'sampling: for round in 0..if all_cached { 0 } else { max_rounds + 2 } {
+        sampling_location = format!(
+            "{}, variant original, size index 0, case batch:{round} (before round)",
+            if round < 2 { "calibration" } else { "timing" }
+        );
+        if Instant::now() >= sampling_deadline
+            || sampling_deadline.saturating_duration_since(Instant::now())
+                < previous_round.mul_f64(1.1)
+        {
+            budget_capped = true;
+            break;
+        }
+        let round_start = Instant::now();
+        let mut stable = true;
+        let active: Vec<usize> = (0..count).filter(|i| workers[*i].is_some()).collect();
+        if active.is_empty() {
+            break;
+        }
+        for size_index in 0..size_count {
+            sampling_location = format!(
+                "{}, variant original, size index {size_index}, case batch:{round} oracle",
+                if round < 2 { "calibration" } else { "timing" }
+            );
+            let expected = match workers[0].as_mut().ok_or("baseline worker unavailable".to_owned()).and_then(|w| {
+                w.request(json!({"op":"oracle","index":size_index,"batch":round,"count":iterations[size_index]}),sampling_deadline)
+            }) {
+                Ok(value) => value["hashes"].as_array().unwrap().clone(),
+                Err(reason) => {
+                    if Instant::now() >= sampling_deadline {
+                        budget_capped = true;
+                        break 'sampling;
+                    }
+                    report.original_measurements.sampling_status = Some(format!("{sampling_location}: {reason}"));
+                    workers[0] = None;
+                    break 'sampling;
+                }
+            };
+            for offset in 0..active.len() {
+                let index = active[(round + offset) % active.len()];
+                sampling_location = format!(
+                    "{}, variant {}, size index {size_index}, case batch:{round}",
+                    if round < 2 { "calibration" } else { "timing" },
+                    variant_name(parsed, index)
+                );
+                if Instant::now() >= sampling_deadline {
+                    budget_capped = true;
+                    break 'sampling;
+                }
+                if cache.hit(index) && !(index == 0 && round < 2) {
+                    continue;
+                }
+                if let Some(worker) = &mut workers[index] {
+                    match sample_batch(worker, size_index, round, &expected, sampling_deadline)
+                        .map_err(|reason| format!("{sampling_location}: {reason}"))
+                    {
+                        Ok((us, wall_per_call)) => {
+                            if index == 0 && round < 2 {
+                                let wall_cap = sampling_deadline
+                                    .saturating_duration_since(Instant::now())
+                                    .as_secs_f64()
+                                    * 1e6
+                                    / ((max_rounds + 2 - round) * size_count * (active.len() + 1))
+                                        as f64
+                                    * 0.6;
+                                iterations[size_index] = calibrate_iterations(
+                                    us,
+                                    wall_per_call,
+                                    sizes[size_index],
+                                    wall_cap,
+                                )
+                                .min(
+                                    ((if matches!(mode, Mode::Quick) {
+                                        2_000.0
+                                    } else {
+                                        20_000.0
+                                    }) / us)
+                                        .ceil()
+                                        .max(1.0) as usize,
+                                );
+                            }
+                            if round >= 2 {
+                                samples[index][size_index].push(us);
+                            }
+                            if index == 0 {
+                                report.original_measurements.timed_calls_checked +=
+                                    expected.len() as u64;
+                            } else {
+                                report.candidates[index - 1]
+                                    .measurements
+                                    .timed_calls_checked += expected.len() as u64;
+                            }
+                        }
+                        Err(reason) => {
+                            if Instant::now() >= sampling_deadline {
+                                budget_capped = true;
+                                break 'sampling;
+                            }
+                            let reason = if index > 0
+                                && reason.contains("timed output/error/mock-call mismatch")
+                            {
+                                let call = reason
+                                    .rsplit_once("call ")
+                                    .and_then(|(_, s)| s.parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                let name = format!("timed:{size_index}:{round}:{call}");
+                                let detail = diagnose_workers(&mut workers, index, &name, deadline)
+                                    .unwrap_or_else(|e| format!("$: diagnostic unavailable ({e})"));
+                                format!("{reason}; diagnostic rerun: {detail}")
+                            } else {
+                                reason
+                            };
+                            workers[index] = None;
+                            if index == 0 {
+                                report.original_measurements.sampling_status = Some(reason);
+                            } else {
+                                report.candidates[index - 1].status = "failed";
+                                report.candidates[index - 1].reason = Some(reason.clone());
+                                report.candidates[index - 1]
+                                    .measurements
+                                    .edge_cases_failed
+                                    .push(reason);
+                            }
+                        }
+                    }
+                }
+                if workers[index].is_some() && round >= 2 {
+                    stable &= summarize(sizes[size_index], &samples[index][size_index])
+                        .is_some_and(|t| {
+                            (t.confidence_us.upper - t.confidence_us.lower) / t.median_us <= 0.05
+                        });
+                }
+            }
+        }
+        previous_round = round_start.elapsed();
+        if round >= 9 && stable {
+            break;
+        }
+    }
+    if budget_capped {
+        retain_complete_rounds(
+            &mut samples,
+            &workers
+                .iter()
+                .enumerate()
+                .map(|(i, w)| w.is_some() && !cache.hit(i))
+                .collect::<Vec<_>>(),
+        );
+    }
+    report
+        .execution
+        .as_mut()
+        .unwrap()
+        .calibrated_iterations_per_size = iterations.to_vec();
+    // Fresh confirmation precedes SAME-context post-checks and worker teardown.
+    let active = workers.iter().map(Option::is_some).collect::<Vec<_>>();
+    for index in cache.confirmation_order(&active, &samples, &sizes, manifest.thresholds) {
+        if Instant::now() >= sampling_deadline {
+            budget_capped = true;
+            break;
+        }
+        let result = (|| -> Result<crate::report::CacheConfirmation, (usize, String)> {
+            let size_index = size_count - 1;
+            let mut fresh = [Vec::new(), Vec::new()];
+            for round in 0..3 {
+                let batch = 100_000 + index * 3 + round;
+                let expected=workers[0].as_mut().unwrap().request(json!({"op":"oracle","index":size_index,"batch":batch,"count":iterations[size_index]}),sampling_deadline).map_err(|e|(0,e))?["hashes"].as_array().unwrap().clone();
+                let order = if round % 2 == 0 {
+                    [0, index]
+                } else {
+                    [index, 0]
+                };
+                for i in order {
+                    let (time, _) = sample_batch(
+                        workers[i].as_mut().unwrap(),
+                        size_index,
+                        batch,
+                        &expected,
+                        sampling_deadline,
+                    )
+                    .map_err(|e| (i, e))?;
+                    fresh[usize::from(i != 0)].push(time);
+                    if i == 0 {
+                        report.original_measurements.timed_calls_checked += expected.len() as u64;
+                    } else {
+                        report.candidates[i - 1].measurements.timed_calls_checked +=
+                            expected.len() as u64;
+                    }
+                }
+            }
+            Ok(crate::report::CacheConfirmation::measured(
+                sizes[size_index],
+                &fresh[0],
+                &fresh[1],
+                manifest.thresholds,
+            ))
+        })();
+        match result {
+            Ok(confirmation) => {
+                report.candidates[index - 1].measurements.cache_confirmation = Some(confirmation)
+            }
+            Err((i, reason)) => {
+                report.candidates[index - 1].measurements.cache_confirmation =
+                    Some(crate::report::CacheConfirmation::incomplete(reason.clone()));
+                if Instant::now() >= sampling_deadline {
+                    budget_capped = true;
+                    break;
+                }
+                workers[i] = None;
+                if i == 0 {
+                    report.original_measurements.sampling_status =
+                        Some(format!("cache confirmation: {reason}"));
+                    break;
+                }
+                report.candidates[i - 1].status = "failed";
+                report.candidates[i - 1].reason = Some(format!("cache confirmation: {reason}"));
+                report.candidates[i - 1]
+                    .measurements
+                    .edge_cases_failed
+                    .push(reason);
+            }
+        }
+    }
+    // Repeat checks on the SAME contexts, not new ones: state introduced by
+    // checks/timing cannot silently turn into a later wrong result.
+    for index in 0..workers.len() {
+        if let Some(worker) = &mut workers[index] {
+            let response = worker.request(json!({"op":"check"}), deadline);
+            let repeated = response.and_then(|v| {
+                if v["checks"].as_array() == Some(baseline) {
+                    Ok(())
+                } else {
+                    let actual = v["checks"].as_array();
+                    let i = baseline
+                        .iter()
+                        .enumerate()
+                        .find(|(i, b)| actual.and_then(|a| a.get(*i)) != Some(*b))
+                        .map_or(0, |(i, _)| i);
+                    let preview = if index > 0
+                        && (baseline[i]["detail"].is_null()
+                            || actual
+                                .and_then(|a| a.get(i))
+                                .is_some_and(|v| v["detail"].is_null()))
+                    {
+                        diagnose_workers(
+                            &mut workers,
+                            index,
+                            baseline[i]["name"].as_str().unwrap_or("unknown"),
+                            deadline,
+                        )
+                        .unwrap_or_else(|e| format!("$: diagnostic unavailable ({e})"))
+                    } else {
+                        mismatch_preview(&baseline[i], actual.and_then(|a| a.get(i)))
+                    };
+                    Err(preview)
+                }
+            });
+            if let Err(reason) = repeated {
+                let reason = format!(
+                    "post-timing checks, variant {}: {reason}",
+                    variant_name(parsed, index)
+                );
+                workers[index] = None;
+                if index == 0 {
+                    report.original_measurements.sampling_status = Some(reason);
+                } else {
+                    report.candidates[index - 1].status = "failed";
+                    report.candidates[index - 1].reason = Some(reason.clone());
+                    report.candidates[index - 1]
+                        .measurements
+                        .edge_cases_failed
+                        .push(reason);
+                }
+            } else if index == 0 {
+                report.original_measurements.post_timing_checks_passed = true;
+            } else {
+                report.candidates[index - 1]
+                    .measurements
+                    .post_timing_checks_passed = true;
+            }
+        }
+    }
+    // Join the bounded reader after killing the worker, so trailing unsolicited
+    // frames are checked too, not ignored after the final useful response.
+    for index in 0..workers.len() {
+        if let Some(worker) = workers[index].take() {
+            let successful = worker.finish();
+            if let Err(reason) = successful {
+                if index == 0 {
+                    report.original_measurements.sampling_status = Some(reason);
+                } else {
+                    report.candidates[index - 1].status = "failed";
+                    report.candidates[index - 1].reason = Some(reason);
+                }
+            }
+        }
+    }
+    fn measurements(target: &mut Measurements, samples: &[Vec<f64>], sizes: &[u64], mode: Mode) {
+        target.timings_per_size = samples
+            .iter()
+            .zip(sizes)
+            .filter_map(|(s, size)| summarize(*size, s))
+            .collect();
+        target.samples_per_size = samples.iter().map(Vec::len).collect();
+        let minimum = samples.iter().map(Vec::len).min().unwrap_or(0);
+        target.confidence_level = if minimum >= 3 {
+            Some(0.95_f64.min(1.0 - 2_f64.powi(1 - minimum as i32)))
+        } else {
+            None
+        };
+        if target.sampling_status.is_none() {
+            target.sampling_status = Some(
+                if target.timings_per_size.len() != sizes.len() {
+                    "insufficient samples"
+                } else if matches!(mode, Mode::Quick) {
+                    "quick: 3 samples; exploratory 75% median range"
+                } else if target.timings_per_size.iter().all(|t| {
+                    (t.confidence_us.upper - t.median_us).max(t.median_us - t.confidence_us.lower)
+                        / t.median_us
+                        <= 0.05
+                }) {
+                    "stable: median interval half-width <=5%"
+                } else {
+                    "cap reached: interval unresolved"
+                }
+                .to_owned(),
+            );
+        }
+    }
+    let baseline_eligible = report.original_measurements.post_timing_checks_passed
+        && report.original_measurements.sampling_status.is_none();
+    measurements(&mut report.original_measurements, &samples[0], &sizes, mode);
+    if baseline_eligible {
+        cache.apply(0, &mut report.original_measurements);
+    }
+    let mut evaluations = Vec::new();
+    for index in 1..count {
+        let candidate = &mut report.candidates[index - 1];
+        measurements(&mut candidate.measurements, &samples[index], &sizes, mode);
+        if candidate.status == "passed" && candidate.measurements.post_timing_checks_passed {
+            cache.apply(index, &mut candidate.measurements);
+        }
+        evaluations.push(Evaluation {
+            id: candidate.id.to_owned(),
+            passed: candidate.status == "passed"
+                && candidate.measurements.post_timing_checks_passed
+                && cache.permits_selection(index, &candidate.measurements),
+            timings: candidate.measurements.timings_per_size.clone(),
+        });
+    }
+    if !baseline_eligible || report.original_measurements.timings_per_size.len() != size_count {
+        let reason = if budget_capped {
+            format!("{sampling_location}: wall budget cap; insufficient complete samples")
+        } else {
+            report.original_measurements.sampling_status.clone().unwrap_or_else(||
+                "post-timing checks, variant original, size index n/a, case unknown: checks did not pass".to_owned())
+        };
+        report.decision =
+            selection::Decision::original(&format!("baseline_timing_incomplete: {reason}"));
+    } else {
+        report.decision = cache.select(
+            &report.original_measurements.timings_per_size,
+            &evaluations,
+            &report
+                .candidates
+                .iter()
+                .map(|c| &c.measurements)
+                .collect::<Vec<_>>(),
+            parsed.manifest.thresholds,
+        );
+    }
+    if parsed.manifest.candidates.is_empty() && report.decision.reason == "no_qualifying_candidate"
+    {
+        report.decision = selection::Decision::original("no_candidates");
+    }
+    for (offset, (candidate, evaluation)) in
+        report.candidates.iter_mut().zip(&evaluations).enumerate()
+    {
+        if candidate.id == report.decision.winner {
+            candidate.status = "winner";
+            candidate.reason = Some(report.decision.reason.clone());
+        } else {
+            candidate.not_selected_reason = candidate.reason.clone().or_else(|| {
+                if !cache.permits_selection(offset + 1, &candidate.measurements) {
+                    return Some("not selected: unconfirmed cached timing".into());
+                }
+                if report
+                    .decision
+                    .reason
+                    .starts_with("baseline_timing_incomplete")
+                {
+                    return Some(report.decision.reason.clone());
+                }
+                selection::not_selected_reason(
+                    &report.original_measurements.timings_per_size,
+                    evaluation,
+                    parsed.manifest.thresholds,
+                    &report.decision,
+                )
+            });
+            candidate.reason = candidate.not_selected_reason.clone(); // Keep existing report consumers working.
+        }
+    }
+    drop(workers);
+    if budget_capped {
+        report.quick_budget_reached = matches!(mode, Mode::Quick);
+        if baseline_eligible && !report.original_measurements.from_cache {
+            report.original_measurements.sampling_status = Some(format!(
+                "{sampling_location}: quick budget reached / wall budget cap; retained complete rounds"
+            ));
+        }
+        for candidate in &mut report.candidates {
+            if candidate.status == "passed" && !candidate.measurements.from_cache {
+                candidate.measurements.sampling_status = Some(format!(
+                    "{sampling_location}: quick budget reached / wall budget cap; retained complete rounds"
+                ));
+            }
+        }
+    }
+    if let Some(details) = &mut report.execution {
+        details.total_wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+    }
+    report.refresh_timing_sources(&cache);
+    cache.store(&report);
+    Ok(report)
+}
+
+fn variant_name(parsed: &ParsedManifest, index: usize) -> &str {
+    if index == 0 {
+        "original"
+    } else {
+        &parsed.manifest.candidates[index - 1].id
+    }
+}
+fn diagnose_workers(
+    workers: &mut [Option<Worker>],
+    index: usize,
+    name: &str,
+    deadline: Instant,
+) -> Result<String, String> {
+    let (base, others) = workers.split_at_mut(index);
+    let b = base[0].as_mut().ok_or("baseline unavailable")?;
+    let a = others[0].as_mut().ok_or("candidate unavailable")?;
+    let bl = b.request(json!({"op":"diagnose","name":name}), deadline)?["length"]
+        .as_u64()
+        .ok_or("invalid diagnostic length")?;
+    let al = a.request(json!({"op":"diagnose","name":name}), deadline)?["length"]
+        .as_u64()
+        .ok_or("invalid diagnostic length")?;
+    let mut lo = 0;
+    let mut hi = bl.max(al);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let req = json!({"op":"inspect","prefix":mid+1,"leaf":0});
+        let bv = b.request(req.clone(), deadline)?;
+        let av = a.request(req, deadline)?;
+        if bv["hash"] == av["hash"] {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let req = json!({"op":"inspect","prefix":0,"leaf":lo});
+    let bv = b.request(req.clone(), deadline)?;
+    let av = a.request(req, deadline)?;
+    Ok(format!(
+        "{}: {}",
+        crate::diagnostics::bounded(name),
+        crate::diagnostics::difference(
+            (!bv["leaf"].is_null()).then_some(&bv["leaf"]),
+            (!av["leaf"].is_null()).then_some(&av["leaf"])
+        )
+    ))
+}
+fn mismatch_preview(expected: &Value, actual: Option<&Value>) -> String {
+    if let Some(e) = expected["detail"].as_array()
+        && let Some(a) = actual.and_then(|v| v["detail"].as_array())
+    {
+        return format!(
+            "{}: {}",
+            expected["name"].as_str().unwrap_or("unknown"),
+            crate::diagnostics::first(e, a)
+        );
+    }
+    format!(
+        "{}: expected={} actual={}",
+        expected["name"].as_str().unwrap_or("unknown"),
+        expected["preview"]
+            .as_str()
+            .unwrap_or("unavailable")
+            .chars()
+            .take(200)
+            .collect::<String>(),
+        actual
+            .and_then(|v| v["preview"].as_str())
+            .unwrap_or("missing result")
+            .chars()
+            .take(200)
+            .collect::<String>()
+    )
+}
+
+fn calibrate_iterations(us: f64, wall_per_call: f64, size: u64, wall_cap: f64) -> usize {
+    let desired = (20_000.0 / us).ceil().max(1.0) as usize;
+    let memory = (100_000 / size.max(1)).clamp(1, 65_536) as usize;
+    let budget = (wall_cap / wall_per_call.max(0.001)).floor().max(1.0) as usize;
+    desired.min(memory).min(budget).max(1)
+}
+fn retain_complete_rounds(samples: &mut [Vec<Vec<f64>>], active: &[bool]) {
+    let complete = samples
+        .iter()
+        .zip(active)
+        .filter(|(_, a)| **a)
+        .flat_map(|(s, _)| s.iter().map(Vec::len))
+        .min()
+        .unwrap_or(0);
+    for variant in samples {
+        for size in variant {
+            size.truncate(complete);
+        }
+    }
+}
+fn sample_batch(
+    worker: &mut Worker,
+    index: usize,
+    batch: usize,
+    expected: &[Value],
+    deadline: Instant,
+) -> Result<(f64, f64), String> {
+    let start = Instant::now();
+    worker.request(
+        json!({"op":"prepare","index":index,"batch":batch,"count":expected.len()}),
+        deadline,
+    )?;
+    let result = worker.request(json!({"op":"sample","index":index,"batch":batch}), deadline)?;
+    if result["hashes"].as_array().unwrap() != expected {
+        let call = result["hashes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(expected)
+            .position(|(a, b)| a != b)
+            .unwrap_or(0);
+        return Err(format!(
+            "timed output/error/mock-call mismatch at batch {batch}, size index {index}, call {call}"
+        ));
+    }
+    Ok((
+        result["us"].as_f64().unwrap(),
+        start.elapsed().as_secs_f64() * 1e6 / expected.len() as f64,
+    ))
+}
+
+/// Reject overlap before creating a workdir or copying a repository. Resolve
+/// existing symlink components, including symlink/.., without creating paths.
+pub fn reject_repo_overlap(workdir: &Path, repo: &Path) -> Result<(), Error> {
+    let Ok(repo) = fs::canonicalize(repo) else {
+        return Ok(());
+    };
+    let absolute = if workdir.is_absolute() {
+        workdir.to_owned()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| Error::internal("cannot resolve workdir", e))?
+            .join(workdir)
+    };
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            std::path::Component::CurDir => {}
+            c => {
+                resolved.push(c.as_os_str());
+                if let Ok(real) = fs::canonicalize(&resolved) {
+                    resolved = real;
+                }
+            }
+        }
+    }
+    if resolved.starts_with(&repo) || repo.starts_with(&resolved) {
+        Err(Error::new(
+            ExitCode::Usage,
+            "--workdir must not overlap repo (including symlinks)",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct Formatting {
+    pub candidate: String,
+    pub status: &'static str,
+    pub input_hash: String,
+    pub output_hash: Option<String>,
+    pub reason: Option<String>,
+}
+
+fn format_candidates(
+    parsed: &mut ParsedManifest,
+    style: &mut Option<Result<StyleWorkspace, String>>,
+    node: &Path,
+    deadline: Instant,
+) {
+    parsed.formatting.clear();
+    let Some(repo) = &parsed.manifest.repo else {
+        return;
+    };
+    // Match the existing package-bin / self-contained Node script detection.
+    let detected = repo.ancestors().any(|a| {
+        a.join("node_modules/prettier/package.json").is_file()
+            || a.join("node_modules/.bin/prettier").is_file()
+    });
+    if !detected {
+        return;
+    }
+    for candidate in &mut parsed.manifest.candidates {
+        let input_hash = crate::diagnostics::digest(&candidate.code);
+        let result = match style {
+            Some(Ok(style)) => style.format(&candidate.code, node, deadline),
+            Some(Err(reason)) => Err(reason.clone()),
+            None => Err("repository tooling unavailable".into()),
+        };
+        let (status, output_hash, reason) = match result {
+            Ok(Some(code)) => {
+                let hash = crate::diagnostics::digest(&code);
+                candidate.code = code;
+                ("formatted", Some(hash), None)
+            }
+            Ok(None) => (
+                "skipped (ignored)",
+                None,
+                Some("skipped (ignored by repo); mandatory formatting not run".into()),
+            ),
+            Err(reason) => (
+                "refused",
+                None,
+                Some(crate::diagnostics::bounded(&format!(
+                    "failed: Prettier formatting: {reason}"
+                ))),
+            ),
+        };
+        parsed.formatting.push(Formatting {
+            candidate: candidate.id.clone(),
+            status,
+            input_hash,
+            output_hash,
+            reason,
+        });
+    }
+}
+
+struct StyleTool {
+    name: &'static str,
+    executable: PathBuf,
+    dependencies: PathBuf,
+    package_root: PathBuf,
+}
+struct StyleWorkspace {
+    repo: PathBuf,
+    copy: PathBuf,
+    candidate: PathBuf,
+    original: String,
+    tools: Vec<Result<StyleTool, String>>,
+    baselines: Vec<Option<Result<Vec<String>, String>>>,
+}
+fn skipped_style(reason: &str) -> Vec<StyleCheck> {
+    ["tsc", "eslint", "prettier"]
+        .into_iter()
+        .map(|tool| StyleCheck {
+            tool: tool.to_owned(),
+            status: format!("skipped: {reason}"),
+        })
+        .collect()
+}
+fn resolve_style_tool(repo: &Path, name: &'static str) -> Result<StyleTool, String> {
+    let package = match name {
+        "tsc" => "typescript",
+        x => x,
+    };
+    for ancestor in repo.ancestors() {
+        let dependencies = ancestor.join("node_modules");
+        let package_dir = dependencies.join(package);
+        let manifest = package_dir.join("package.json");
+        if manifest.is_file() {
+            let value: Value =
+                serde_json::from_slice(&fs::read(&manifest).map_err(|e| e.to_string())?)
+                    .map_err(|e| format!("invalid tool package.json: {e}"))?;
+            let bin = value["bin"]
+                .as_str()
+                .or_else(|| value["bin"][name].as_str())
+                .ok_or("tool package has no matching bin")?;
+            let root = fs::canonicalize(package_dir).map_err(|e| e.to_string())?;
+            let executable = fs::canonicalize(root.join(bin)).map_err(|e| e.to_string())?;
+            if !executable.starts_with(&root) {
+                return Err("tool bin escapes its package".to_owned());
+            }
+            let dependencies = fs::canonicalize(dependencies).map_err(|e| e.to_string())?;
+            return Ok(StyleTool {
+                name,
+                executable,
+                dependencies,
+                package_root: root,
+            });
+        }
+        // Self-contained Node script fallback, never execute pnpm shell shims.
+        let bin = dependencies.join(".bin").join(name);
+        if bin.is_file() {
+            let executable = fs::canonicalize(bin).map_err(|e| e.to_string())?;
+            let bytes = fs::read(&executable).map_err(|e| e.to_string())?;
+            let source =
+                std::str::from_utf8(&bytes).map_err(|_| "tool bin is not a Node script")?;
+            if source.starts_with("#!") && !source.lines().next().unwrap_or("").contains("node") {
+                continue;
+            }
+            return Ok(StyleTool {
+                name,
+                package_root: executable.parent().unwrap().to_owned(),
+                executable,
+                dependencies: fs::canonicalize(dependencies).map_err(|e| e.to_string())?,
+            });
+        }
+    }
+    Err("not installed or package bin unavailable (shell shims are not executed)".to_owned())
+}
+impl StyleWorkspace {
+    fn prepare(
+        repo: &Path,
+        root: &Path,
+        original: &str,
+        language: &str,
+        deadline: Instant,
+    ) -> Result<Self, String> {
+        let repo = fs::canonicalize(repo).map_err(|e| e.to_string())?;
+        let copy = root.join("style-repo");
+        fs::create_dir(&copy).map_err(|e| e.to_string())?;
+        copy_tree(&repo, &copy, &mut (0, 0), deadline).map_err(|e| e.to_string())?;
+        link_style_dependencies(&repo, &copy, deadline)?;
+        // Preserve the original's module context and path/globs when locatable.
+        let mut files = Vec::new();
+        style_sources(&copy, &mut files).map_err(|e| e.to_string())?;
+        files.sort();
+        let mut found = None;
+        for file in files {
+            let text = fs::read_to_string(&file).map_err(|e| e.to_string())?;
+            if text.contains(original) {
+                found = Some((file, text));
+                break;
+            }
+        }
+        let (candidate, original) = if let Some(found) = found {
+            found
+        } else {
+            let extension = if language == "ts" || copy.join("tsconfig.json").is_file() {
+                "ts"
+            } else {
+                "js"
+            };
+            let parent = copy.join("src");
+            fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
+            (
+                parent.join(format!("snail-candidate.{extension}")),
+                original.to_owned(),
+            )
+        };
+        let tools = ["tsc", "eslint", "prettier"]
+            .into_iter()
+            .map(|name| resolve_style_tool(&repo, name))
+            .collect();
+        Ok(Self {
+            repo,
+            copy,
+            candidate,
+            original,
+            tools,
+            baselines: vec![None, None, None],
+        })
+    }
+    fn format(
+        &mut self,
+        code: &str,
+        node: &Path,
+        deadline: Instant,
+    ) -> Result<Option<String>, String> {
+        let tool = self.tools[2].as_ref().map_err(Clone::clone)?;
+        style_write(&self.copy, &self.candidate, code.as_bytes())?;
+        let info = run_style_command(
+            tool,
+            &self.repo,
+            &self.copy,
+            &self.candidate,
+            node,
+            deadline,
+            StyleOperation::FileInfo,
+        )?;
+        if info.status != Some(0) {
+            return Err(formatter_failure(&info, &self.repo, &self.copy));
+        }
+        let info: Value = serde_json::from_str(&info.stdout)
+            .map_err(|_| "unsupported config inheritance: Prettier file-info unavailable")?;
+        match info["ignored"].as_bool() {
+            Some(true) => return Ok(None),
+            Some(false) => (),
+            None => {
+                return Err(
+                    "unsupported config inheritance: missing Prettier ignore result".into(),
+                );
+            }
+        }
+        let output = run_style_command(
+            tool,
+            &self.repo,
+            &self.copy,
+            &self.candidate,
+            node,
+            deadline,
+            StyleOperation::Format,
+        )?;
+        if output.status != Some(0) {
+            return Err(formatter_failure(&output, &self.repo, &self.copy));
+        }
+        if output.stdout.len() > 256 * 1024 || output.stdout.trim().is_empty() {
+            return Err("formatter output is not bounded nonempty UTF-8".into());
+        }
+        style_write(&self.copy, &self.candidate, output.stdout.as_bytes())?;
+        Ok(Some(output.stdout))
+    }
+    fn checks(
+        &mut self,
+        original_snippet: &str,
+        code: &str,
+        node: &Path,
+        deadline: Instant,
+    ) -> Vec<StyleCheck> {
+        let mut checks = Vec::new();
+        for i in 0..self.tools.len() {
+            let name = ["tsc", "eslint", "prettier"][i];
+            let status = match &self.tools[i] {
+                Err(reason) => format!("skipped: {reason}"),
+                Ok(tool) => {
+                    if self.baselines[i].is_none() {
+                        self.baselines[i] = Some(
+                            style_write(&self.copy, &self.candidate, self.original.as_bytes())
+                                .map_err(|e| e.to_string())
+                                .and_then(|()| {
+                                    run_style(
+                                        tool,
+                                        &self.repo,
+                                        &self.copy,
+                                        &self.candidate,
+                                        node,
+                                        deadline,
+                                    )
+                                }),
+                        );
+                    }
+                    match self.baselines[i].as_ref().unwrap() {
+                        Err(reason) => format!("skipped: baseline tool infrastructure: {reason}"),
+                        Ok(baseline) => {
+                            let rewritten = self.original.replacen(original_snippet, code, 1);
+                            match style_write(&self.copy, &self.candidate, rewritten.as_bytes())
+                                .map_err(|e| e.to_string())
+                                .and_then(|()| {
+                                    run_style(
+                                        tool,
+                                        &self.repo,
+                                        &self.copy,
+                                        &self.candidate,
+                                        node,
+                                        deadline,
+                                    )
+                                }) {
+                                Err(reason) => format!("skipped: tool infrastructure: {reason}"),
+                                Ok(actual) => {
+                                    let mut remaining = baseline.clone();
+                                    let mut added = Vec::new();
+                                    for message in actual {
+                                        if let Some(at) =
+                                            remaining.iter().position(|m| m == &message)
+                                        {
+                                            remaining.remove(at);
+                                        } else {
+                                            added.push(message);
+                                        }
+                                    }
+                                    if added.is_empty() {
+                                        "passed".to_owned()
+                                    } else {
+                                        format!(
+                                            "failed: {} new diagnostics: {}",
+                                            added.len(),
+                                            added.join("; ").chars().take(500).collect::<String>()
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            checks.push(StyleCheck {
+                tool: name.to_owned(),
+                status,
+            });
+        }
+        checks
+    }
+}
+fn dependency_roots(repo: &Path) -> Vec<PathBuf> {
+    repo.ancestors()
+        .filter_map(|p| fs::canonicalize(p.join("node_modules")).ok())
+        .collect()
+}
+fn link_style_dependencies(repo: &Path, copy: &Path, deadline: Instant) -> Result<(), String> {
+    let destination = copy.join("node_modules");
+    if fs::symlink_metadata(&destination).is_ok() {
+        fs::remove_file(&destination).map_err(|e| e.to_string())?;
+    }
+    let mut count = 0;
+    for root in dependency_roots(repo) {
+        fs::create_dir_all(&destination).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let pairs = if name.to_string_lossy().starts_with('@') {
+                let target = destination.join(&name);
+                fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+                fs::read_dir(entry.path())
+                    .map_err(|e| e.to_string())?
+                    .map(|e| e.map(|e| (e.path(), target.join(e.file_name()))))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
+            } else {
+                vec![(entry.path(), destination.join(name))]
+            };
+            for (source, target) in pairs {
+                count += 1;
+                if count > 5000 || Instant::now() >= deadline {
+                    return Err("dependency linking limit/budget exceeded".to_owned());
+                }
+                if fs::symlink_metadata(&target).is_err() {
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(
+                        fs::canonicalize(source).map_err(|e| e.to_string())?,
+                        target,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn style_sources(path: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() || entry.file_name() == "node_modules" {
+            continue;
+        }
+        if kind.is_dir() {
+            style_sources(&entry.path(), files)?;
+        } else if entry
+            .path()
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| ["js", "ts", "mjs", "cjs", "tsx", "jsx"].contains(&s))
+        {
+            files.push(entry.path());
+        }
+    }
+    Ok(())
+}
+// Even a caller-trusted tool may leave hostile symlinks. Never let the Rust
+// parent follow a rewritten copy path into the original repository or host.
+fn style_file(copy: &Path, path: &Path) -> Result<fs::File, String> {
+    if fs::canonicalize(copy).map_err(|e| e.to_string())? != copy
+        || !fs::canonicalize(path.parent().ok_or("missing style parent")?)
+            .map_err(|e| e.to_string())?
+            .starts_with(copy)
+    {
+        return Err("style copy path escaped through symlink".to_owned());
+    }
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| e.to_string())
+}
+fn style_write(copy: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    style_file(copy, path)?
+        .write_all(bytes)
+        .map_err(|e| e.to_string())
+}
+
+fn run_style(
+    tool: &StyleTool,
+    repo: &Path,
+    copy: &Path,
+    candidate: &Path,
+    node: &Path,
+    deadline: Instant,
+) -> Result<Vec<String>, String> {
+    let output = run_style_command(
+        tool,
+        repo,
+        copy,
+        candidate,
+        node,
+        deadline,
+        StyleOperation::Check,
+    )?;
+    diagnostics(
+        tool.name,
+        output.status,
+        &format!("{}\n{}", output.stdout, output.stderr),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum StyleOperation {
+    Check,
+    Format,
+    FileInfo,
+}
+struct StyleOutput {
+    status: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+// Resolve only known ancestor config files, never grant ancestor directory
+// data access. Relative imports outside those capabilities fail closed.
+fn prettier_config_reads(repo: &Path) -> Result<Vec<PathBuf>, String> {
+    const NAMES: &[&str] = &[
+        "package.json",
+        ".editorconfig",
+        ".prettierrc",
+        ".prettierrc.json",
+        ".prettierrc.yml",
+        ".prettierrc.yaml",
+        ".prettierrc.json5",
+        ".prettierrc.toml",
+        ".prettierrc.js",
+        ".prettierrc.ts",
+        ".prettierrc.mjs",
+        ".prettierrc.mts",
+        ".prettierrc.cjs",
+        ".prettierrc.cts",
+        "prettier.config.js",
+        "prettier.config.ts",
+        "prettier.config.mjs",
+        "prettier.config.mts",
+        "prettier.config.cjs",
+        "prettier.config.cts",
+    ];
+    let paths = repo
+        .ancestors()
+        .flat_map(|p| NAMES.iter().map(move |name| p.join(name)))
+        .collect::<Vec<_>>();
+    if paths.iter().any(|p| p.is_dir()) {
+        return Err("unsupported config inheritance: configuration is not a regular file".into());
+    }
+    Ok(paths)
+}
+fn run_style_command(
+    tool: &StyleTool,
+    repo: &Path,
+    copy: &Path,
+    candidate: &Path,
+    node: &Path,
+    deadline: Instant,
+    operation: StyleOperation,
+) -> Result<StyleOutput, String> {
+    if Instant::now() >= deadline {
+        return Err("wall-clock budget exhausted".into());
+    }
+    let prettier = tool.name == "prettier";
+    let real_file = repo.join(candidate.strip_prefix(copy).map_err(|e| e.to_string())?);
+    let policy_path = copy.join(format!(".snail-{}.sb", tool.name));
+    let mut reads = dependency_roots(repo);
+    reads.extend([
+        repo.to_owned(),
+        copy.to_owned(),
+        tool.dependencies.clone(),
+        tool.package_root.clone(),
+        tool.executable.clone(),
+    ]);
+    let directory_reads = reads
+        .iter()
+        .filter(|p| p.is_dir())
+        .cloned()
+        .collect::<Vec<_>>();
+    if prettier {
+        reads.extend(prettier_config_reads(repo)?);
+    }
+    reads.sort();
+    reads.dedup();
+    let borrowed = reads.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+    let mut policy = profile(node, &borrowed, Some(copy));
+    for root in directory_reads {
+        policy.push_str(&format!(
+            "(allow file-read* (subpath {}))\n",
+            json!(root.to_string_lossy())
+        ));
+    }
+    style_write(copy, &policy_path, policy.as_bytes())?;
+    // Prettier's ignore paths are relative to its real repository cwd. Only the
+    // scratch copy is writable; the real file is supplied as context, not input.
+    let mut c = command(node, &policy_path, if prettier { repo } else { copy });
+    c.env("HOME", copy).env("TMPDIR", copy);
+    for path in &reads {
+        c.arg(format!("--allow-fs-read={}", path.display()));
+    }
+    c.arg(format!("--allow-fs-write={}", copy.display()))
+        .arg(&tool.executable);
+    match tool.name {
+        "tsc" => {
+            let config = copy.join(".snail-tsconfig.json");
+            let relative = candidate.strip_prefix(copy).map_err(|e| e.to_string())?;
+            let mut value = json!({"compilerOptions":{"noEmit":true},"files":[relative],"include":[],"exclude":[]});
+            if copy.join("tsconfig.json").is_file() {
+                value["extends"] = json!("./tsconfig.json");
+            }
+            if candidate
+                .extension()
+                .is_some_and(|e| ["js", "cjs", "mjs"].contains(&e.to_string_lossy().as_ref()))
+            {
+                value["compilerOptions"]["allowJs"] = json!(true);
+                value["compilerOptions"]["checkJs"] = json!(true);
+            }
+            style_write(
+                copy,
+                &config,
+                &serde_json::to_vec(&value).map_err(|e| e.to_string())?,
+            )?;
+            c.args(["--noEmit", "--pretty", "false", "--project"])
+                .arg(config);
+        }
+        "eslint" => {
+            c.args(["--max-warnings", "0", "--no-ignore", "--format", "json"])
+                .arg(candidate);
+        }
+        _ => {
+            if operation == StyleOperation::FileInfo {
+                c.arg("--file-info").arg(&real_file);
+            } else {
+                if operation == StyleOperation::Check {
+                    c.arg("--check");
+                }
+                c.arg("--stdin-filepath").arg(&real_file);
+            }
+        }
+    }
+    let mut output = style_file(copy, &copy.join(format!(".snail-{}.out", tool.name)))?;
+    let mut errors = style_file(copy, &copy.join(format!(".snail-{}.err", tool.name)))?;
+    c.stdout(output.try_clone().map_err(|e| e.to_string())?)
+        .stderr(errors.try_clone().map_err(|e| e.to_string())?);
+    if prettier && operation != StyleOperation::FileInfo {
+        c.stdin(fs::File::open(candidate).map_err(|e| e.to_string())?);
+    } else {
+        c.stdin(Stdio::null());
+    }
+    let mut child = c.spawn().map_err(|e| e.to_string())?;
+    let end = deadline.min(Instant::now() + Duration::from_secs(10));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Err(e) => {
+                let _ = group_signal(&child, 9);
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+            _ if Instant::now() >= end => {
+                let _ = group_signal(&child, 9);
+                let _ = child.wait();
+                return Err("timeout (10 s or remaining global budget)".into());
+            }
+            _ => thread::park_timeout(Duration::from_millis(5)),
+        }
+        if output.metadata().map_or(0, |m| m.len()) + errors.metadata().map_or(0, |m| m.len())
+            > 1024 * 1024
+        {
+            let _ = group_signal(&child, 9);
+            let _ = child.wait();
+            return Err("diagnostic output exceeds 1 MiB".into());
+        }
+    };
+    let read = |file: &mut fs::File| -> Result<String, String> {
+        file.rewind().map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        file.take(1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() > 1024 * 1024 {
+            return Err("diagnostic output exceeds 1 MiB".into());
+        }
+        String::from_utf8(bytes).map_err(|_| "tool output is not UTF-8".into())
+    };
+    let stdout = read(&mut output)?;
+    let stderr = read(&mut errors)?;
+    if stdout.len() + stderr.len() > 1024 * 1024 {
+        return Err("diagnostic output exceeds 1 MiB".into());
+    }
+    Ok(StyleOutput {
+        status: status.code(),
+        stdout,
+        stderr,
+    })
+}
+
+fn formatter_failure(output: &StyleOutput, repo: &Path, copy: &Path) -> String {
+    let line = output
+        .stderr
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("no stderr");
+    let mut clean = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else if !c.is_control() {
+            clean.push(c);
+        }
+    }
+    let mut sanitized = String::new();
+    let mut chars = clean.char_indices().peekable();
+    let mut previous = None;
+    while let Some((index, c)) = chars.next() {
+        let token_start = previous.is_none_or(|p: char| p.is_whitespace() || "'\"(:=[".contains(p));
+        let rest = &clean[index..];
+        let absolute = (c == '/' || c == '\\') && token_start;
+        let windows = c.is_ascii_alphabetic() && {
+            let mut look = chars.clone();
+            look.next().is_some_and(|(_, c)| c == ':')
+                && look.next().is_some_and(|(_, c)| c == '/' || c == '\\')
+        };
+        let parent = rest.starts_with("./")
+            || rest.starts_with("../")
+            || rest.starts_with("..\\")
+            || rest.starts_with("~/");
+        if absolute || windows || parent {
+            let known = [(repo, "<repo>"), (copy, "<workdir>")]
+                .into_iter()
+                .find(|(p, _)| {
+                    let p = p.to_string_lossy();
+                    rest.strip_prefix(p.as_ref())
+                        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+                });
+            if let Some((path, label)) = known {
+                sanitized.push_str(label);
+                let end = index + path.to_string_lossy().len();
+                while chars.peek().is_some_and(|(i, _)| *i < end) {
+                    chars.next();
+                }
+                previous = Some('>');
+                continue;
+            }
+            sanitized.push_str("<path>");
+            let quote = previous.filter(|c| *c == '\'' || *c == '"');
+            while chars.peek().is_some_and(|(_, c)| {
+                if let Some(q) = quote {
+                    *c != q
+                } else {
+                    !c.is_whitespace() && !"'\")],".contains(*c)
+                }
+            }) {
+                chars.next();
+            }
+        } else {
+            sanitized.push(c);
+        }
+        previous = Some(c);
+    }
+    // Node may mask a denied module-resolution stat as MODULE_NOT_FOUND.
+    let missing_module = [
+        "Cannot find module",
+        "Cannot find package",
+        "MODULE_NOT_FOUND",
+    ]
+    .iter()
+    .any(|s| output.stderr.contains(s));
+    let inherited_missing = missing_module
+        && prettier_config_reads(repo)
+            .unwrap_or_default()
+            .iter()
+            .any(|p| p.parent() != Some(repo) && p.is_file());
+    let inheritance = if inherited_missing
+        || ["ERR_ACCESS_DENIED", "EACCES", "EPERM"]
+            .iter()
+            .any(|s| output.stderr.contains(s))
+    {
+        "unsupported config inheritance; "
+    } else {
+        ""
+    };
+    let exit = output
+        .status
+        .map_or_else(|| "signal".into(), |n| n.to_string());
+    format!("{inheritance}formatter exit {exit}: {sanitized}")
+        .chars()
+        .take(260)
+        .collect()
+}
+fn diagnostics(tool: &str, exit: Option<i32>, text: &str) -> Result<Vec<String>, String> {
+    if exit.is_none() || exit.is_some_and(|n| n > 2) {
+        return Err(format!("tool exited abnormally: {exit:?}"));
+    }
+    if tool == "eslint" {
+        let values: Value =
+            serde_json::from_str(text).map_err(|_| "eslint JSON diagnostics unavailable")?;
+        let files = values.as_array().ok_or("eslint JSON diagnostics invalid")?;
+        let mut result = Vec::new();
+        for file in files {
+            for message in file["messages"]
+                .as_array()
+                .ok_or("eslint messages unavailable")?
+            {
+                if message["ruleId"].is_null()
+                    && message["message"].as_str().is_some_and(|s| {
+                        s.starts_with("File ignored") || s.contains("no matching configuration")
+                    })
+                {
+                    return Err("eslint file/config unavailable".to_owned());
+                }
+                result.push(format!(
+                    "{}:{}:{}",
+                    message["ruleId"], message["severity"], message["message"]
+                ));
+            }
+        }
+        return Ok(result);
+    }
+    if tool == "prettier" {
+        return if exit == Some(0) {
+            Ok(vec![])
+        } else if exit == Some(1) {
+            Ok(vec!["prettier: file is not formatted".to_owned()])
+        } else {
+            Err("prettier infrastructure failure".to_owned())
+        };
+    }
+    let mut result = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(at) = line.find("error TS") {
+            let message = &line[at..];
+            if [
+                "error TS5083:",
+                "error TS5058:",
+                "error TS18003:",
+                "error TS18002:",
+            ]
+            .iter()
+            .any(|prefix| message.starts_with(prefix))
+            {
+                return Err("tsc project/config unavailable".to_owned());
+            }
+            result.push(message.to_owned());
+        } else if ["at ", "node:", "Error:", "Error [", "SyntaxError:"]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        {
+            return Err("tsc runtime unavailable".to_owned());
+        } else {
+            result.push(line.to_owned());
+        }
+    }
+    if exit != Some(0) && result.is_empty() {
+        return Err("tool failed without diagnostics".to_owned());
+    }
+    Ok(result)
+}
+
+fn copy_tree(
+    from: &Path,
+    to: &Path,
+    budget: &mut (usize, u64),
+    deadline: Instant,
+) -> Result<(), Error> {
+    for entry in fs::read_dir(from).map_err(|e| Error::internal("cannot read repo", e))? {
+        if Instant::now() >= deadline {
+            return Err(Error::invalid("repo style copy exceeded wall-clock budget"));
+        }
+        let entry = entry.map_err(|e| Error::internal("cannot read repo entry", e))?;
+        if [".git", "node_modules", "target", ".next", "dist"]
+            .iter()
+            .any(|n| entry.file_name() == *n)
+        {
+            continue;
+        }
+        let meta = entry
+            .file_type()
+            .map_err(|e| Error::internal("cannot inspect repo entry", e))?;
+        if meta.is_symlink() {
+            continue;
+        } // Never follow a copy outside the repo.
+        let destination = to.join(entry.file_name());
+        budget.0 += 1;
+        if budget.0 > 10000 {
+            return Err(Error::invalid("repo style copy exceeds 10000 entries"));
+        }
+        if meta.is_dir() {
+            fs::create_dir(&destination)
+                .map_err(|e| Error::internal("cannot copy repo directory", e))?;
+            copy_tree(&entry.path(), &destination, budget, deadline)?;
+        } else if meta.is_file() {
+            budget.1 += entry
+                .metadata()
+                .map_err(|e| Error::internal("cannot inspect repo file", e))?
+                .len();
+            if budget.1 > 32 * 1024 * 1024 {
+                return Err(Error::invalid("repo style copy exceeds 32 MiB"));
+            }
+            fs::copy(entry.path(), destination)
+                .map_err(|e| Error::internal("cannot copy repo file", e))?;
+        }
+    }
+    // Symlink only the caller-trusted installed dependencies; never install.
+    #[cfg(unix)]
+    if from.join("node_modules").is_dir() && !to.join("node_modules").exists() {
+        std::os::unix::fs::symlink(from.join("node_modules"), to.join("node_modules"))
+            .map_err(|e| Error::internal("cannot link existing dependencies", e))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn formatter_failure_diagnostics_are_single_line_bounded_and_path_sanitized() {
+        let repo = Path::new("/repo");
+        let copy = Path::new("/work");
+        for stderr in [
+            r"Error: /tmp/PRIVATE/secret.ts",
+            r"Error: /repo-PRIVATE/secret.ts",
+            r"Error: '../PRIVATE/secret.ts'",
+            r"Error: C:\PRIVATE\secret.ts",
+            r"Error: \\PRIVATE\secret.ts",
+            r"Error: '/tmp/PRIVATE space/secret.ts'",
+        ] {
+            let output = StyleOutput {
+                status: Some(2),
+                stdout: String::new(),
+                stderr: stderr.into(),
+            };
+            let reason = formatter_failure(&output, repo, copy);
+            assert!(
+                !reason.contains("PRIVATE") && !reason.contains("space/secret"),
+                "{reason}"
+            );
+            assert!(reason.contains("exit 2"));
+        }
+        let output = StyleOutput {
+            status: Some(2),
+            stdout: String::new(),
+            stderr: format!(
+                "\u{1b}[31mSyntaxError: {}\u{1b}[0m\nsecond line omitted",
+                "x".repeat(600)
+            ),
+        };
+        let reason = formatter_failure(&output, repo, copy);
+        assert!(
+            reason.chars().count() <= 260
+                && !reason.contains(['\u{1b}', '\n'])
+                && !reason.contains("second line")
+        );
+        assert!(reason.contains("SyntaxError"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn style_parent_never_follows_rewritten_copy_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let copy = root.join("copy");
+        let outside = root.join("outside");
+        fs::create_dir(&copy).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let secret = outside.join("secret");
+        fs::write(&secret, "untouched").unwrap();
+        let file = copy.join("file");
+        std::os::unix::fs::symlink(&secret, &file).unwrap();
+        style_write(&copy, &file, b"inside").unwrap();
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "untouched");
+        std::os::unix::fs::symlink(&outside, copy.join("src")).unwrap();
+        assert!(style_write(&copy, &copy.join("src/secret"), b"bad").is_err());
+        fs::rename(&copy, root.join("old-copy")).unwrap();
+        std::os::unix::fs::symlink(&outside, &copy).unwrap();
+        assert!(style_write(&copy, &copy.join("secret"), b"bad").is_err());
+        assert_eq!(fs::read_to_string(secret).unwrap(), "untouched");
+    }
+    #[test]
+    fn style_diagnostics_ignore_old_locations_and_classify_infrastructure() {
+        let a = diagnostics("tsc", Some(1), "src/a.ts(1,2): error TS6133: unused f").unwrap();
+        let b = diagnostics("tsc", Some(1), "src/a.ts(999,100): error TS6133: unused f").unwrap();
+        assert_eq!(a, b);
+        assert!(diagnostics("tsc", Some(1), "error TS5083: Cannot read config").is_err());
+        assert!(diagnostics("eslint", Some(2), "Cannot find module plugin").is_err());
+        assert!(
+            diagnostics(
+                "tsc",
+                Some(2),
+                "src/a.ts(1,2): error TS2307: Cannot find module missing"
+            )
+            .is_ok()
+        );
+        let fatal = json!([{"messages":[{"ruleId":null,"severity":2,"fatal":true,"message":"Parsing error: new candidate syntax"}]}]);
+        assert_eq!(
+            diagnostics("eslint", Some(1), &fatal.to_string())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(diagnostics("prettier", Some(1), "formatting").is_ok());
+    }
+    #[test]
+    fn calibration_targets_time_with_memory_and_wall_caps() {
+        assert_eq!(calibrate_iterations(1000.0, 1500.0, 10, 60_000.0), 20);
+        assert_eq!(calibrate_iterations(0.1, 100.0, 100_000, 60_000.0), 1);
+        assert_eq!(calibrate_iterations(1.0, 1000.0, 10, 5_000.0), 5);
+        assert_eq!(calibrate_iterations(100_000.0, 100_000.0, 10, 1.0), 1);
+    }
+    #[test]
+    fn partial_round_budget_cap_preserves_all_previous_samples() {
+        let mut samples = vec![
+            vec![vec![1.0; 4], vec![1.0; 3], vec![1.0; 3]],
+            vec![vec![2.0; 3]; 3],
+        ];
+        retain_complete_rounds(&mut samples, &[true, true]);
+        assert!(samples.iter().flatten().all(|s| s.len() == 3));
+    }
+    #[test]
+    fn permission_probe_fails_closed() {
+        assert!(validate_permission_probe(&json!({"permission":false})).is_ok());
+        for value in [
+            json!({"permission":true}),
+            json!({}),
+            json!({"permission":"false"}),
+        ] {
+            assert_eq!(
+                validate_permission_probe(&value).unwrap_err().code,
+                ExitCode::RuntimeUnavailable
+            );
+        }
+    }
+    #[test]
+    fn median_and_intervals_are_bounded() {
+        assert!(summarize(10, &[1.0, 2.0]).is_none());
+        assert!(summarize(10, &[1.0, f64::NAN, 3.0]).is_none());
+        let t = summarize(10, &[5.0, 1.0, 3.0]).unwrap();
+        assert_eq!(t.median_us, 3.0);
+        assert_eq!(t.confidence_us.lower, 1.0);
+        assert_eq!(t.confidence_us.upper, 5.0);
+        let t = summarize(10, &(1..=28).map(f64::from).collect::<Vec<_>>()).unwrap();
+        assert_eq!(t.median_us, 14.5);
+        assert!(t.confidence_us.lower > 1.0 && t.confidence_us.upper < 28.0);
+    }
+    #[test]
+    fn profile_denies_network_and_has_no_general_write_or_exec() {
+        let p = profile(Path::new("/opt/node"), &[Path::new("/a/code")], None);
+        assert!(p.contains("(deny default)"));
+        assert!(p.contains("(deny network*)"));
+        assert!(!p.contains("file-write"));
+        assert!(p.contains("(allow process-exec (literal \"/opt/node\"))"));
+    }
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn protocol_rejects_wrong_nonce_extra_frames_and_timing_forgery() {
+        let node = find_node().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let policy = dir.path().join("protocol.sb");
+        put(&policy, profile(&node, &[], None)).unwrap();
+        for (body, op) in [
+            (
+                "console.log(JSON.stringify({nonce:'wrong',op:'progress',case:'edge:0',size_index:null}));console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,prepared:true}))",
+                "prepare",
+            ),
+            (
+                "console.log(JSON.stringify({nonce:r.nonce,op:'progress',case:'edge:0',size_index:4}));console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,prepared:true}))",
+                "prepare",
+            ),
+            (
+                "console.log(JSON.stringify({nonce:'wrong',op:r.op,violation:null,prepared:true}))",
+                "prepare",
+            ),
+            (
+                "const a=JSON.stringify({nonce:r.nonce,op:r.op,violation:null,prepared:true});process.stdout.write(a+'\\n'+a+'\\n')",
+                "prepare",
+            ),
+            (
+                "console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,prepared:true,extra:1}))",
+                "prepare",
+            ),
+            (
+                "setTimeout(()=>console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,us:0.0001})),30)",
+                "call",
+            ),
+        ] {
+            let script = format!(
+                "require('node:readline').createInterface({{input:process.stdin}}).on('line',s=>{{const r=JSON.parse(s);{body}}})"
+            );
+            let mut c = command(&node, &policy, dir.path());
+            c.args(["-e", &script]);
+            let mut worker = Worker::spawn(c).unwrap();
+            let result = worker.request(json!({"op":op}), Instant::now() + Duration::from_secs(2));
+            match result {
+                Ok(_) => assert!(worker.finish().is_err(), "extra frame accepted"),
+                Err(error) if op == "call" => assert!(error.contains("timing integrity")),
+                Err(_) => {}
+            }
+        }
+        assert!(check_timing_integrity(1.0, 5000.0).is_ok());
+        assert!(check_timing_integrity(1.0, 1_000_000.0).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn idle_workers_are_stopped_and_resumed_for_requests() {
+        let node = find_node().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let policy = dir.path().join("pause.sb");
+        put(&policy, profile(&node, &[], None)).unwrap();
+        let mut c = command(&node, &policy, dir.path());
+        c.args(["-e","setInterval(()=>{},1);require('node:readline').createInterface({input:process.stdin}).on('line',s=>{const r=JSON.parse(s);console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,prepared:true}))})"]);
+        let mut worker = Worker::spawn(c).unwrap();
+        for _ in 0..2 {
+            worker
+                .request(
+                    json!({"op":"prepare"}),
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .unwrap();
+            let state = Command::new("/bin/ps")
+                .args(["-o", "state=", "-p", &worker.child.id().to_string()])
+                .output()
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&state.stdout)
+                    .trim_start()
+                    .starts_with('T')
+            );
+        }
+        worker.finish().unwrap();
+    }
+
+    #[test]
+    fn native_sandbox_blocks_tcp_fetch_fs_writes_and_children() {
+        use std::net::TcpListener;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        fs::write(&secret, "secret").unwrap();
+        let target = outside.path().join("escaped");
+        let node = find_node().unwrap();
+        let policy = dir.path().join("sandbox.sb");
+        put(&policy, profile(&node, &[], None)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scripts = [
+            format!("const s=require('node:net').connect({port},'127.0.0.1');s.on('connect',()=>{{console.log(JSON.stringify({{escaped:true}}));s.end()}});s.on('error',e=>console.log(JSON.stringify({{code:e.code}})))"),
+            format!("fetch('http://127.0.0.1:{port}').then(()=>console.log(JSON.stringify({{escaped:true}}))).catch(e=>console.log(JSON.stringify({{code:e.cause?.code}})))"),
+            format!("try{{require('node:fs').readFileSync({}) ;console.log(JSON.stringify({{escaped:true}}))}}catch(e){{console.log(JSON.stringify({{code:e.code}}))}}", json!(secret)),
+            format!("try{{require('node:fs').writeFileSync({},'escaped');console.log(JSON.stringify({{escaped:true}}))}}catch(e){{console.log(JSON.stringify({{code:e.code}}))}}", json!(target)),
+            "try{require('node:child_process').execFileSync('/bin/echo',['escaped']);console.log(JSON.stringify({escaped:true}))}catch(e){console.log(JSON.stringify({code:e.code}))}".to_owned(),
+        ];
+        let mut env_probe = command(&node, &policy, dir.path());
+        env_probe.args([
+            "-e",
+            "console.log(JSON.stringify({keys:Object.keys(process.env).sort()}))",
+        ]);
+        let mut env_probe = Worker::spawn(env_probe).unwrap();
+        let env_result = env_probe
+            .receive(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(env_result["keys"], json!(["HOME", "LANG", "TMPDIR", "TZ"]));
+        drop(env_probe);
+        for (index, script) in scripts.iter().enumerate() {
+            let mut c = command(&node, &policy, dir.path());
+            c.args(["-e", script]);
+            let mut worker = Worker::spawn(c).unwrap();
+            let result = worker
+                .receive(Instant::now() + Duration::from_secs(2))
+                .unwrap();
+            assert_ne!(result["escaped"], true, "{index}: {result}");
+            let code = result["code"].as_str().unwrap();
+            assert!(
+                matches!(code, "EPERM" | "EACCES" | "ERR_ACCESS_DENIED"),
+                "{index}: {result}"
+            );
+        }
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(!target.exists());
+        // Independently test Seatbelt's file rules with Node reads deliberately
+        // enabled: a runtime permission-model mistake must not expose this file.
+        let mut c = command(&node, &policy, dir.path());
+        c.arg("--allow-fs-read=*").args(["-e", &scripts[2]]);
+        let mut worker = Worker::spawn(c).unwrap();
+        let result = worker
+            .receive(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(matches!(result["code"].as_str(), Some("EPERM" | "EACCES")));
+        let mut c = command(&node, &policy, dir.path());
+        c.arg("--allow-fs-write=*").args(["-e", &scripts[3]]);
+        let mut worker = Worker::spawn(c).unwrap();
+        let result = worker
+            .receive(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(matches!(result["code"].as_str(), Some("EPERM" | "EACCES")));
+        assert!(!target.exists());
+    }
+}

@@ -1,0 +1,31 @@
+# public-long-in-any
+
+Self-written SQL example: test public integer ID arrays at 100- and 4,000-ID scales against a small synthetic catalog. No application data is used.
+
+## Setup and run
+
+Use an unused local port for a disposable PostgreSQL 18 container (this example uses `55439`):
+
+```sh
+DOCKER=${DOCKER:-docker}
+$DOCKER run --rm -d --name snail-examples -p 127.0.0.1:55439:5432 \
+  -e POSTGRES_PASSWORD=fixture_only postgres:18-bookworm
+export SNAIL_PG_URL=postgres://postgres:fixture_only@127.0.0.1:55439/postgres
+# Wait until this succeeds, then load the public fixture into the named template.
+for attempt in $(seq 1 60); do
+  if $DOCKER exec snail-examples pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then break; fi
+  if [ "$attempt" -eq 60 ]; then echo "PostgreSQL did not become ready within 60 seconds" >&2; exit 1; fi
+  sleep 1
+done
+./target/release/snail --workdir /tmp/snail-public-long-in-any --pg-url "$SNAIL_PG_URL" \
+  pg-template --template snail_tpl_public_long_in_any_v2 \
+  --from examples/known-fixes/public-long-in-any/fixture.sql
+./target/release/snail --workdir /tmp/snail-public-long-in-any --mode quick \
+  --pg-url "$SNAIL_PG_URL" < examples/known-fixes/public-long-in-any/manifest.json
+$DOCKER stop snail-examples
+rm -rf /tmp/snail-public-long-in-any
+```
+
+Expected winner: `kf:in-any` or the identical hand-written rewrite (measured, not guaranteed). `= ANY($1)` can avoid expanding a long ID array through `unnest`; the surrounding filter remains unchanged. The `looks-equivalent` candidate removes an ID and must be rejected by result equality.
+
+The `in-any` known-fix should apply because the original has one non-negated `IN (SELECT unnest($1))` with an unwrapped nonnullable array parameter. The rewrite must pass the full typed result checks before selection. PostgreSQL may already optimize either form, and quick timings are exploratory; a lost timing race is noise, not a correctness failure. This example is separate from the upstream small numeric-list/records examples in table and data shape.

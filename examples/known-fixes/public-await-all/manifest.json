@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "language": "js",
+  "original": {
+    "code": "async function work(x) { await new Promise(resolve => setTimeout(resolve, 1)); return x * x; }\nasync function total(xs) { let sum = 0; for (const x of xs) sum += await work(x); return sum; }",
+    "entry": "total"
+  },
+  "candidates": [
+    {
+      "id": "rewrite",
+      "code": "async function work(x) { await new Promise(resolve => setTimeout(resolve, 1)); return x * x; }\nasync function total(xs) { const values = await Promise.all(xs.map(x => work(x))); return values.reduce((a, x) => a + x, 0); }",
+      "source": "agent"
+    },
+    {
+      "id": "looks-equivalent",
+      "code": "async function work(x) { await new Promise(resolve => setTimeout(resolve, 1)); return x * x; }\nasync function total(xs) { return Promise.all(xs.map(x => work(x))); }",
+      "source": "agent"
+    }
+  ],
+  "inputs": {
+    "cases": [
+      {
+        "args": [
+          [
+            1,
+            2,
+            3
+          ]
+        ]
+      },
+      {
+        "args": [
+          []
+        ]
+      }
+    ],
+    "generated_sizes": [
+      4,
+      16,
+      64
+    ],
+    "types": [
+      {
+        "type": "array",
+        "items": {
+          "type": "number",
+          "domain": "integer"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,120 @@
+# snail test gate
+
+This page is the standalone test guide. The complete gate requires macOS and
+the official nodejs.org Node 24+ build; PostgreSQL is optional for normal CLI use
+but required to exercise the full SQL test suite. No dependencies are downloaded
+at runtime. Use `export PATH="$HOME/.cargo/bin:$PATH"` and populated Cargo dependencies.
+
+```sh
+cargo fmt --check
+cargo clippy --locked --offline --all-targets -- -D warnings
+python3 scripts/test.py
+cargo build --locked --offline
+```
+
+The runner builds once, discovers Cargo test executables and exact test names,
+runs explicitly allowlisted isolated correctness-only tests as six parallel
+processes, then runs timing-verdict and real-DB groups serially. Unknown new tests
+default to serial. Every discovered test must appear in passed/failed/ignored
+counts; a missing result, nonzero process or mismatch fails the gate. No retries
+or discarded failures. Per-group logs: `target/test-groups/`. Development:
+`python3 scripts/test.py --group cache`. Plain `cargo test --locked --offline`
+remains supported and executes the same tests.
+
+Never overlap the full gate with another timing/DB job. Configure an explicit
+`SNAIL_TEST_PG_URL` to your own throwaway PostgreSQL container on port 55432,
+not any shared development database. Without it, SQL fixtures print a self-skip
+message and return; Rust reports those functions as passed, not ignored. Record
+that gap explicitly. macOS exercises Node/Seatbelt; Ubuntu CI exercises real SQL.
+
+## Step 5 new test templates
+
+- `tests/cache.rs`: key-dependency table, per-variant hit/miss isolation, real CLI
+  precise-to-quick hit, mandatory fresh checks, no-cache/clear-cache, corrupt entry
+  rewrite, source sentinel scan, cache symlink containment and bounded LRU. TS
+  fixture loop avoids spending most test time measuring tiny VM-call overhead.
+  Initial trivial-function fixture: 54.18 s. Revised fixture: 6.79 s; slowest
+  single step: first precise run 3.01 s.
+- Same file, SQL fingerprint integration: own tool-only template, precise hit,
+  refresh data, then miss with full checks. First 100-row fixture: 22.40 s
+  (precise step 21.31 s, dominated by transaction overhead). A 100,000-row aggregate
+  gives meaningful per-call work: 6.92 s total; precise step 4.25 s. No assertions
+  depend on a timing winner.
+- Same file, quick-budget acceptance: 16 unchanged async variants force checks
+  beyond the shared deadline. External wall must remain <10 s; original retained,
+  explicit quick-budget reason and incomplete post-check status. This is
+  correctness/latency acceptance, not a speed-selection benchmark.
+- `src/known_fixes.rs`: semicolon separators inside expressions must not match.
+  Existing unit family, <0.01 s.
+- `src/diagnostics.rs`: 20k-character paths produce bounded lines retaining a hash
+  of the full path. Existing unit family, <0.01 s.
+
+Timing-sensitive scalar memo rejection now uses precise mode rather than asserting
+an exploratory three-sample verdict; all original assertions are retained.
+Known-fix contracts assert checks/coverage, not a noisy winner.
+
+Record new test families, timings and slowest steps in this page so the gate
+remains reproducible without external process notes.
+
+The three-run acceptance matrix exposed a pre-existing `tests/postgres.rs`
+contract mistake: a correct typed-value candidate could legitimately be marked
+`winner`, but the test required exactly `passed`. Both correctness-only status
+assertions now permit either success status and explicitly require nonzero
+checks/timed calls, no failed cases and successful post-checks. The original
+failure is retained in the validation artifacts; it is not retried or hidden.
+
+Signal readiness exposed a separate fixture race: PostgreSQL autoanalyze could
+connect to a newly populated template between import and clone, correctly
+triggering the existing fail-closed "template has open connections" guard.
+Reproduced after 22 loops with the owned server's autovacuum naptime shortened to
+one second (30 normal-setting loops passed); the failing stderr is now included
+in the assertion. Immutable public/test fixture tables disable background
+maintenance, including clones. Every scratch evaluation still explicitly runs
+ANALYZE, all connection/statement limits and session guards are unchanged, and no
+sessions are terminated by snail. Restore server naptime after stress testing.
+
+## Cache winner confirmation regressions
+
+`tests/cache.rs::edited_precise_cache_cannot_crown_a_slower_correct_rewrite`
+uses a correct ~20x slower function and edits only the candidate
+entry to 0.001 us. It failed before the fix (rewrite incorrectly won; 9.02 s),
+then passed with fresh alternating confirmation (5.95 s). It also covers a forged
+baseline paired with an uncached candidate. The real SQL cache contract now edits
+a distinct candidate entry too (10.74 s total; precise warmup 6.25 s is slowest).
+`cached_winner_report_distinguishes_fresh_confirmation` proves a genuinely faster
+cached candidate still wins with three fresh confirmation samples; its provenance
+assertion failed before the report-field fix (2.39 s), then passed (1.89 s).
+A cache verifier unit test covers missing/expired/incomplete evidence, unchanged
+relative/absolute floors, fallback to the next confirmed candidate, and fresh
+rather than forged ranking. All timing/DB contracts stay serial in the gate.
+
+The verifier also reproduces an interrupted cached confirmation followed by failed
+post-checks: imported numbers are correctly discarded, but the report must still
+say cached/unconfirmed, not measured. It failed before the metadata fix (0.01 s)
+and passes afterward. The original correctness failure reason remains intact.
+
+## 8. New test type log
+
+| Date | Type / file | Wall time | Slowest step | Lesson |
+|---|---|---|---|---|
+| 2026-12-20 | Usage-state defaults and overrides, `tests/adoption.rs` | 0.69 s targeted; full-gate adoption group 0.895 s | CLI subprocess startup | Isolate HOME, XDG_STATE_HOME and the journal override per subprocess; verify fallback, off, no-home and tool version without touching the real journal. |
+| 2026-12-20 | Migration-prefix lifecycle, `tests/postgres_review.rs`; name bounds, `src/sql.rs` | 3.48 s targeted (both prefixes, sessions and other owners) | Scratch clone creation/drop | Apply exact age/name bounds to both namespaces and keep open sessions alive; test other-owner preservation even with a superuser connection. |
+
+Provision pinned fixtures before the full gate (test setup only):
+
+```sh
+npm ci --prefix tests/tools --ignore-scripts --no-audit --no-fund
+npm ci --prefix tests/package-fixture --ignore-scripts --no-audit --no-fund
+export SNAIL_TEST_PRETTIER_PACKAGE="$PWD/tests/tools/node_modules/prettier"
+# Suppress default journal writes from tests that do not explicitly test logging:
+export SNAIL_USAGE_LOG=off
+```
+
+Final 1.2.0 local gate: fmt, locked/offline Clippy (`--all-targets -D warnings`)
+and build pass. Full `python3 scripts/test.py`: **226 discovered, 226 passed,
+0 failed, 0 ignored**, plus 0 doctests; 300.106 s including 13.118 s setup/build.
+Real PostgreSQL 18 used a dedicated throwaway container on an automatically
+allocated loopback port; it was stopped afterward. Both pinned package and real
+Prettier fixtures were provisioned offline with lifecycle scripts disabled.
+Slowest group: known-fix correctness/selection contracts, 76.377 s. These are
+test wall-time records, not performance benchmark claims.

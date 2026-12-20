@@ -1,0 +1,897 @@
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::error::{Error, ExitCode};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    /// Additive opt-out and narrow rule preconditions.
+    #[serde(default)]
+    pub known_fixes: crate::known_fixes::Options,
+    pub postgres: Option<crate::sql::PostgresOptions>,
+    pub version: u32,
+    pub language: String,
+    pub runtime: Option<Runtime>,
+    pub original: Original,
+    pub candidates: Vec<Candidate>,
+    pub inputs: Inputs,
+    #[serde(default)]
+    pub thresholds: Thresholds,
+    pub repo: Option<std::path::PathBuf>,
+    #[serde(default)]
+    pub packages: Vec<String>,
+    #[serde(default)]
+    pub mocks: Vec<Mock>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Runtime {
+    pub node: Option<String>,
+    pub postgres: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Original {
+    pub code: String,
+    pub entry: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Candidate {
+    pub id: String,
+    pub code: String,
+    pub source: Source,
+    #[serde(skip)]
+    pub(crate) sql_pack: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Source {
+    Agent,
+    KnownFix,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inputs {
+    pub cases: Vec<TestCase>,
+    pub generated_sizes: Option<Vec<u64>>,
+    pub types: Option<Vec<TypeDescription>>,
+    pub seed: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestCase {
+    pub name: Option<String>,
+    pub args: Vec<Value>,
+}
+
+/// A deliberately small recursive, strict generator schema (v1 additive extension).
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum TypeDescription {
+    Number {
+        #[serde(default)]
+        domain: NumberDomain,
+    },
+    String {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "scale_marker"
+        )]
+        scale: Option<bool>,
+    },
+    Boolean {},
+    Null {},
+    Undefined {},
+    Date {},
+    Array {
+        items: Box<TypeDescription>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "scale_marker"
+        )]
+        scale: Option<bool>,
+    },
+    Nullable {
+        of: Box<TypeDescription>,
+    },
+    Optional {
+        of: Box<TypeDescription>,
+    },
+    Object {
+        fields: std::collections::BTreeMap<String, TypeDescription>,
+    },
+}
+
+// Omission is the default; an explicitly supplied marker must be boolean.
+fn scale_marker<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(d).map(Some)
+}
+
+/// A caller-claimed generator precondition, not a guarantee about real inputs.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NumberDomain {
+    #[default]
+    Any,
+    Finite,
+    Integer,
+}
+
+impl TypeDescription {
+    fn validate_placement(
+        &self,
+        field: bool,
+        inside_array: bool,
+        marked: &mut usize,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Array { items, scale } => {
+                if *scale == Some(true) {
+                    *marked += 1;
+                    if inside_array {
+                        return Err(Error::invalid("scale:true cannot be inside an array"));
+                    }
+                }
+                items.validate_placement(false, true, marked)?;
+            }
+            Self::String { scale } => {
+                if *scale == Some(true) {
+                    *marked += 1;
+                    if inside_array {
+                        return Err(Error::invalid("scale:true cannot be inside an array"));
+                    }
+                }
+            }
+            Self::Optional { of } => {
+                if !field {
+                    return Err(Error::invalid(
+                        "optional is only supported on object fields (possibly wrapped)",
+                    ));
+                }
+                of.validate_placement(field, inside_array, marked)?;
+            }
+            Self::Nullable { of } => of.validate_placement(field, inside_array, marked)?,
+            Self::Object { fields } => {
+                for t in fields.values() {
+                    t.validate_placement(true, inside_array, marked)?;
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    fn validate_shape(&self, depth: usize, nodes: &mut usize) -> Result<(), Error> {
+        *nodes += 1;
+        if depth > 5 || *nodes > 128 {
+            return Err(Error::invalid(
+                "generator types are capped at depth 5 and 128 nodes",
+            ));
+        }
+        match self {
+            Self::Array { items, .. }
+            | Self::Nullable { of: items }
+            | Self::Optional { of: items } => items.validate_shape(depth + 1, nodes)?,
+            Self::Object { fields } => {
+                for t in fields.values() {
+                    t.validate_shape(depth + 1, nodes)?;
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mock {
+    pub batch_of: Option<String>,
+    #[serde(default)]
+    pub delay_ms: u32,
+    pub name: String,
+    #[serde(default)]
+    pub returns: Value,
+    #[serde(default)]
+    pub asynchronous: bool,
+}
+
+pub const MIN_RELATIVE_GAIN: f64 = 0.10;
+pub const MIN_ABSOLUTE_GAIN_US: f64 = 1.0;
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Thresholds {
+    pub min_relative_gain: f64,
+    pub min_absolute_gain_us: f64,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self {
+            min_relative_gain: MIN_RELATIVE_GAIN,
+            min_absolute_gain_us: MIN_ABSOLUTE_GAIN_US,
+        }
+    }
+}
+
+impl Thresholds {
+    pub fn is_valid(self) -> bool {
+        self.min_relative_gain.is_finite()
+            && (MIN_RELATIVE_GAIN..=1.0).contains(&self.min_relative_gain)
+            && self.min_absolute_gain_us.is_finite()
+            && self.min_absolute_gain_us >= MIN_ABSOLUTE_GAIN_US
+    }
+}
+
+pub struct ParsedManifest {
+    pub manifest: Manifest,
+    pub code_files: Vec<crate::code_file::Record>,
+    pub formatting: Vec<crate::execution::Formatting>,
+    pub resolved_packages: crate::packages::Resolution,
+    pub hash: String,
+    pub generation_seed: u32,
+    pub known_fix_rules: Vec<crate::known_fixes::RuleReport>,
+}
+
+pub fn parse(input: &[u8]) -> Result<ParsedManifest, Error> {
+    let base =
+        std::env::current_dir().map_err(|e| Error::internal("cannot resolve manifest base", e))?;
+    parse_with_base(input, &base)
+}
+
+pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedManifest, Error> {
+    let mut value: Value =
+        serde_json::from_slice(input).map_err(|e| Error::invalid(format!("invalid JSON: {e}")))?;
+    let code_files = crate::code_file::resolve(&mut value, base)?;
+    let manifest: Manifest = serde_json::from_value(value.clone())
+        .map_err(|e| Error::invalid(format!("invalid manifest: {e}")))?;
+    manifest.validate()?;
+    // serde_json's default Map sorts keys recursively. No preserve_order feature.
+    // Hash explicit input fields, not defaults added by deserialization.
+    let hash_value = if code_files.is_empty() {
+        value.clone()
+    } else {
+        serde_json::json!({"manifest":value,"code_files":code_files})
+    };
+    let canonical = serde_json::to_vec(&hash_value)
+        .map_err(|e| Error::internal("cannot canonicalize manifest", e))?;
+    let generator_fields = serde_json::json!({"original":value["original"],"inputs":value["inputs"],"mocks":value.get("mocks").cloned().unwrap_or(serde_json::json!([]))});
+    let generator_hash = Sha256::digest(
+        serde_json::to_vec(&generator_fields)
+            .map_err(|e| Error::internal("cannot derive generator seed", e))?,
+    );
+    let generation_seed = manifest
+        .inputs
+        .seed
+        .unwrap_or(u32::from_be_bytes(generator_hash[..4].try_into().unwrap()));
+    Ok(ParsedManifest {
+        manifest,
+        code_files,
+        formatting: Vec::new(),
+        resolved_packages: Default::default(),
+        known_fix_rules: Vec::new(),
+        generation_seed,
+        hash: format!("{:x}", Sha256::digest(canonical)),
+    })
+}
+
+impl Manifest {
+    pub fn validate(&self) -> Result<(), Error> {
+        crate::packages::validate_names(&self.packages, &self.language)?;
+        if let Some(pg) = &self.postgres {
+            if self.language != "sql" {
+                return Err(Error::invalid("postgres is only valid for SQL"));
+            }
+            pg.validate(&self.inputs)?;
+        }
+        if self.repo.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+            return Err(Error::invalid("repo path must not be empty"));
+        }
+        if self.mocks.len() > 8 {
+            return Err(Error::invalid("at most 8 mocks are supported"));
+        }
+        if let Some(types) = &self.inputs.types {
+            let mut nodes = 0;
+            let mut marked = 0;
+            for t in types {
+                t.validate_shape(0, &mut nodes)?;
+                t.validate_placement(false, false, &mut marked)?;
+            }
+            if marked > 1 {
+                return Err(Error::invalid(
+                    "at most one scale:true collection is supported",
+                ));
+            }
+        }
+        if self.version != 1 {
+            return Err(Error::invalid("manifest version must be 1"));
+        }
+        if !matches!(self.language.as_str(), "ts" | "js" | "sql") {
+            return Err(Error::new(
+                ExitCode::Unsupported,
+                "language not supported in v1 (expected ts, js, or sql)",
+            ));
+        }
+        if !self.thresholds.is_valid() {
+            return Err(Error::invalid(
+                "thresholds require min_relative_gain in [0.10, 1] and min_absolute_gain_us >= 1 microsecond",
+            ));
+        }
+        if self.language == "sql" {
+            if self.postgres.is_none() {
+                return Err(Error::invalid("SQL requires a postgres section"));
+            }
+            if self.repo.is_some() || !self.mocks.is_empty() {
+                return Err(Error::invalid("SQL does not support repo/mocks"));
+            }
+            if self.original.entry.is_some() {
+                return Err(Error::invalid("SQL original must not specify entry"));
+            }
+        } else if !self.original.entry.as_deref().is_some_and(is_identifier) {
+            return Err(Error::invalid(
+                "ts/js original.entry must be a simple function identifier",
+            ));
+        }
+        if let Some(runtime) = &self.runtime {
+            if runtime.node.as_ref().is_some_and(|s| s.trim().is_empty())
+                || runtime
+                    .postgres
+                    .as_ref()
+                    .is_some_and(|s| s.trim().is_empty())
+            {
+                return Err(Error::invalid("runtime version must not be empty"));
+            }
+            if (self.language == "sql" && runtime.node.is_some())
+                || (self.language != "sql" && runtime.postgres.is_some())
+            {
+                return Err(Error::invalid("runtime does not match language"));
+            }
+        }
+        if let Some(sizes) = &self.inputs.generated_sizes
+            && (sizes.len() != 3 || sizes.contains(&0) || sizes.windows(2).any(|w| w[0] >= w[1]))
+        {
+            return Err(Error::invalid(
+                "generated_sizes must contain three strictly increasing positive sizes",
+            ));
+        }
+        if self.mocks.iter().any(|m| !is_identifier(&m.name)) {
+            return Err(Error::invalid("mock names must be simple identifiers"));
+        }
+        let mut names = HashSet::new();
+        if self.mocks.iter().any(|m| !names.insert(&m.name)) {
+            return Err(Error::invalid("duplicate mock name"));
+        }
+        self.known_fixes.validate()?;
+        for mock in &self.mocks {
+            if mock.delay_ms > 5 || (mock.delay_ms > 0 && !mock.asynchronous) {
+                return Err(Error::invalid(
+                    "mock delay_ms requires asynchronous:true and is capped at 5ms",
+                ));
+            }
+            if let Some(base) = &mock.batch_of {
+                let target =
+                    self.mocks.iter().find(|m| &m.name == base).ok_or_else(|| {
+                        Error::invalid("batch_of must name an existing scalar mock")
+                    })?;
+                if mock.delay_ms != 0
+                    || target.batch_of.is_some()
+                    || !target.asynchronous
+                    || !mock.asynchronous
+                    || !mock.returns.is_null()
+                {
+                    return Err(Error::invalid(
+                        "batch_of requires async scalar and batch mocks; batch returns/delay_ms must be omitted/null/0",
+                    ));
+                }
+            }
+        }
+        self.validate_code(&self.original.code)?;
+        let mut ids = HashSet::new();
+        for candidate in &self.candidates {
+            if candidate.id.trim().is_empty() || candidate.id == "original" {
+                return Err(Error::invalid(
+                    "candidate id must be nonempty and must not be 'original'",
+                ));
+            }
+            if !ids.insert(&candidate.id) {
+                return Err(Error::invalid("duplicate candidate id"));
+            }
+            self.validate_code(&candidate.code)?;
+        }
+        Ok(())
+    }
+
+    fn validate_code(&self, code: &str) -> Result<(), Error> {
+        if code.trim().is_empty() {
+            return Err(Error::invalid("code must not be empty"));
+        }
+        if self.language != "sql" && looks_like_ui(code) {
+            return Err(Error::new(
+                ExitCode::Unsupported,
+                "React/JSX/TSX UI code is not supported in v1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+// Intentionally a heuristic, not a parser or security boundary (see docs).
+pub(crate) fn looks_like_ui(code: &str) -> bool {
+    let stripped = mask_literals_and_comments(code);
+    let lower = stripped.to_ascii_lowercase();
+    // React module strings disappear in the mask; inspect only real import/require
+    // prefixes in the original at positions that are not comments or literals.
+    let react_import = code.match_indices(['\'', '"']).any(|(i, quote)| {
+        let tail = &code[i + 1..];
+        stripped.as_bytes()[i] == code.as_bytes()[i]
+            && tail.starts_with(&format!("react{quote}"))
+            && {
+                let mut start = i.saturating_sub(96);
+                while !stripped.is_char_boundary(start) {
+                    start += 1;
+                }
+                let prefix: String = stripped[start..i].split_whitespace().collect();
+                prefix.ends_with("from")
+                    || prefix.ends_with("import")
+                    || prefix.ends_with("require(")
+                    || prefix.ends_with("import(")
+            }
+    });
+    react_import
+        || ["react.", "reactdom", "<>"]
+            .iter()
+            .any(|marker| lower.contains(marker))
+        || lower.split('>').any(|segment| {
+            let Some((_, tag)) = segment.rsplit_once('<') else {
+                return false;
+            };
+            if let Some(closing) = tag.strip_prefix('/') {
+                let name = closing.trim_end();
+                return name.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c));
+            }
+            tag.starts_with(|c: char| c.is_ascii_alphabetic()) && tag.trim_end().ends_with('/')
+        })
+}
+
+// Preserve byte positions and ASCII syntax outside literals/comments. Templates
+// are ignored as a whole, including interpolations; this is a UI hint, not a parser.
+pub(crate) fn mask_literals_and_comments(code: &str) -> String {
+    let b = code.as_bytes();
+    let mut out = b.to_vec();
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        if matches!(b[i], b'\'' | b'"' | b'`') {
+            let q = b[i];
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    i = (i + 2).min(b.len());
+                } else if b[i] == q {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if b[i..].starts_with(b"//") {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if b[i..].starts_with(b"/*") {
+            i += 2;
+            while i < b.len() && !b[i..].starts_with(b"*/") {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+        } else if b[i] == b'/' && regex_can_start(&out[..i]) {
+            let mut j = i + 1;
+            let mut class = false;
+            let mut end = None;
+            while j < b.len() && b[j] != b'\n' {
+                match b[j] {
+                    b'\\' => {
+                        j = (j + 2).min(b.len());
+                        continue;
+                    }
+                    b'[' => class = true,
+                    b']' => class = false,
+                    b'/' if !class => {
+                        j += 1;
+                        while j < b.len() && b[j].is_ascii_alphabetic() {
+                            j += 1;
+                        }
+                        end = Some(j);
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if let Some(end) = end {
+                i = end;
+            } else {
+                i += 1;
+                continue;
+            }
+        } else {
+            i += 1;
+            continue;
+        }
+        out[start..i].fill(b' ');
+        if matches!(b[start], b'\'' | b'"' | b'`') {
+            out[start] = b[start];
+        }
+    }
+    String::from_utf8(out).expect("masked ASCII or intact UTF-8")
+}
+
+// Bounded lexical hint, not a JS parser: distinguish division from a regex in
+// common operand positions, respecting escapes and character classes above.
+fn regex_can_start(prefix: &[u8]) -> bool {
+    let prefix = &prefix[prefix.len().saturating_sub(32)..];
+    let end = prefix
+        .iter()
+        .rposition(|c| !c.is_ascii_whitespace())
+        .map_or(0, |i| i + 1);
+    if end == 0 {
+        return true;
+    }
+    if b"=(:,![{;?&|+~-*%^<>".contains(&prefix[end - 1]) {
+        return true;
+    }
+    let start = prefix[..end]
+        .iter()
+        .rposition(|c| !c.is_ascii_alphanumeric() && *c != b'_' && *c != b'$')
+        .map_or(0, |i| i + 1);
+    [
+        b"return".as_slice(),
+        b"throw",
+        b"case",
+        b"yield",
+        b"void",
+        b"typeof",
+        b"delete",
+    ]
+    .contains(&&prefix[start..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn valid() -> Value {
+        json!({"version":1,"language":"js","original":{"code":"function f(x) { return x; }","entry":"f"},"candidates":[],"inputs":{"cases":[{"args":[1]}]}})
+    }
+
+    fn parse_value(value: Value) -> Result<ParsedManifest, Error> {
+        parse(&serde_json::to_vec(&value).unwrap())
+    }
+
+    #[test]
+    fn regexes_are_masked_without_masking_division_or_jsx() {
+        for code in [
+            r#"function f(s){return /<br\s*\/>/.test(s)}"#,
+            r#"const q=/"/;function f(s){return q.test(s)}"#,
+            r#"const f=s=>/[/'<>]/.test(s)"#,
+        ] {
+            assert!(!looks_like_ui(code), "{code}");
+        }
+        assert!(looks_like_ui("function f(){return <b/>;}"));
+        assert!(!looks_like_ui("function f(a,b){return a / b < 5 / 3;}"));
+        let quotes = "'x';".repeat(100_000);
+        assert!(!looks_like_ui(&quotes));
+    }
+    #[test]
+    fn generator_seed_ignores_candidate_changes() {
+        let a: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/full.json")).unwrap();
+        let mut b = a.clone();
+        b["candidates"] = serde_json::json!([]);
+        b["thresholds"] = serde_json::json!({"min_relative_gain":0.5});
+        let a = parse(&serde_json::to_vec(&a).unwrap()).unwrap();
+        let b = parse(&serde_json::to_vec(&b).unwrap()).unwrap();
+        assert_eq!(a.generation_seed, b.generation_seed);
+        assert_ne!(a.hash, b.hash);
+    }
+    #[test]
+    fn defaults_and_empty_candidates() {
+        let parsed = parse_value(valid()).unwrap();
+        assert!(parsed.manifest.candidates.is_empty());
+        assert_eq!(parsed.manifest.thresholds.min_relative_gain, 0.10);
+        assert_eq!(parsed.manifest.thresholds.min_absolute_gain_us, 1.0);
+        assert_eq!(parsed.hash.len(), 64);
+    }
+
+    #[test]
+    fn full_example_is_valid() {
+        parse(include_bytes!("../tests/fixtures/full.json")).unwrap();
+        let mut input: Value =
+            serde_json::from_slice(include_bytes!("../tests/fixtures/full.json")).unwrap();
+        input["candidates"][0]["source"] = json!("known-fix");
+        parse_value(input).unwrap();
+    }
+
+    #[test]
+    fn unknown_fields_rejected_at_every_object_level() {
+        for path in ["", "/original", "/inputs", "/inputs/cases/0"] {
+            let mut value = valid();
+            value.pointer_mut(path).unwrap()["typo"] = json!(true);
+            assert_eq!(
+                parse_value(value).err().unwrap().code,
+                ExitCode::InvalidManifest
+            );
+        }
+        for (key, value) in [
+            ("runtime", json!({"typo":true})),
+            ("thresholds", json!({"typo":true})),
+            (
+                "candidates",
+                json!([{"id":"a","code":"f()","source":"agent","typo":true}]),
+            ),
+        ] {
+            let mut input = valid();
+            input[key] = value;
+            assert_eq!(
+                parse_value(input).err().unwrap().code,
+                ExitCode::InvalidManifest
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_values() {
+        for (path, value) in [
+            ("/version", json!(2)),
+            ("/version", json!("1")),
+            ("/original/entry", json!("a.b")),
+            ("/original/entry", Value::Null),
+            ("/original/code", json!(" \n")),
+            ("/thresholds", json!({"min_relative_gain":1.1})),
+            ("/thresholds", json!({"min_absolute_gain_us":-1})),
+            ("/inputs/generated_sizes", json!([1, 1, 3])),
+            ("/runtime", json!({"node":""})),
+            ("/runtime", json!({"postgres":"17"})),
+            (
+                "/candidates",
+                json!([{"id":"original","code":"f()","source":"agent"}]),
+            ),
+            (
+                "/candidates",
+                json!([{"id":"a","code":"f()","source":"other"}]),
+            ),
+        ] {
+            let mut input = valid();
+            // pointer_mut only visits existing keys, so insert optional root fields here.
+            if path.matches('/').count() == 1 {
+                input[&path[1..]] = value;
+            } else if path == "/inputs/generated_sizes" {
+                input["inputs"]["generated_sizes"] = value;
+            } else {
+                *input.pointer_mut(path).unwrap() = value;
+            }
+            assert_eq!(
+                parse_value(input).err().unwrap().code,
+                ExitCode::InvalidManifest,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn threshold_floors_cannot_be_lowered() {
+        for thresholds in [
+            json!({"min_relative_gain": 0}),
+            json!({"min_relative_gain": 0.099999}),
+            json!({"min_absolute_gain_us": 0}),
+            json!({"min_absolute_gain_us": 0.999999}),
+        ] {
+            let mut input = valid();
+            input["thresholds"] = thresholds;
+            let error = parse_value(input).err().unwrap();
+            assert_eq!(error.code, ExitCode::InvalidManifest);
+            assert!(error.message.contains("[0.10, 1]"));
+            assert!(error.message.contains(">= 1 microsecond"));
+        }
+        let mut input = valid();
+        input["thresholds"] = json!({"min_relative_gain": 0.2, "min_absolute_gain_us": 2.0});
+        parse_value(input).unwrap();
+    }
+
+    #[test]
+    fn partial_threshold_defaults() {
+        let mut input = valid();
+        input["thresholds"] = json!({"min_relative_gain":0.2});
+        assert_eq!(
+            parse_value(input)
+                .unwrap()
+                .manifest
+                .thresholds
+                .min_absolute_gain_us,
+            1.0
+        );
+    }
+
+    #[test]
+    fn sql_has_no_function_entry() {
+        let mut input = valid();
+        input["language"] = json!("sql");
+        assert!(parse_value(input.clone()).is_err());
+        input["original"] = json!({"code":"SELECT $1"});
+        input["postgres"] = json!({"template":"snail_tpl_unit","parameters":[{"type":"int"}],"scales":[{"size":1,"args":[1],"jitter":[1]},{"size":10,"args":[10],"jitter":[1]},{"size":100,"args":[100],"jitter":[1]}]});
+        parse_value(input).unwrap();
+    }
+
+    #[test]
+    fn canonical_hash_ignores_whitespace_and_object_order() {
+        let first = parse_value(valid()).unwrap();
+        let input = br#"{ "inputs": {"cases": [{"args":[1]}]}, "candidates": [], "original": {"entry":"f", "code":"function f(x) { return x; }"}, "language":"js", "version":1 }"#;
+        assert_eq!(first.hash, parse(input).unwrap().hash);
+        let mut changed = valid();
+        changed["original"]["code"] = json!("function f(x) {return x;}");
+        assert_ne!(first.hash, parse_value(changed).unwrap().hash);
+    }
+
+    #[test]
+    fn canonical_hash_is_invariant_to_nested_key_order() {
+        // Keep these as raw input strings: constructing Value first would sort
+        // keys before parse(), masking a future preserve_order feature change.
+        let first = br#"{"version":1,"language":"js","original":{"code":"function f(x) { return x; }","entry":"f"},"candidates":[{"id":"a","code":"function f(x) { return x; }","source":"agent"}],"inputs":{"cases":[{"name":"object","args":[{"z":1,"a":{"y":2,"b":3}}]}]}}"#;
+        let reordered = br#"{"inputs":{"cases":[{"args":[{"a":{"b":3,"y":2},"z":1}],"name":"object"}]},"candidates":[{"source":"agent","code":"function f(x) { return x; }","id":"a"}],"original":{"entry":"f","code":"function f(x) { return x; }"},"language":"js","version":1}"#;
+        assert_eq!(parse(first).unwrap().hash, parse(reordered).unwrap().hash);
+    }
+
+    #[test]
+    fn number_domains_default_and_reject_unknown_or_misplaced_values() {
+        let mut v = valid();
+        for domain in [None, Some("any"), Some("finite"), Some("integer")] {
+            let mut number = json!({"type":"number"});
+            if let Some(d) = domain {
+                number["domain"] = json!(d);
+            }
+            v["inputs"]["types"] = json!([number]);
+            let parsed = parse_value(v.clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&parsed.manifest.inputs.types).unwrap()[0]["domain"],
+                domain.unwrap_or("any")
+            );
+        }
+        for bad in [
+            json!({"type":"number","domain":"positive"}),
+            json!({"type":"number","domain":null}),
+            json!({"type":"string","domain":"integer"}),
+        ] {
+            v["inputs"]["types"] = json!([bad]);
+            assert_eq!(
+                parse_value(v.clone()).err().unwrap().code,
+                ExitCode::InvalidManifest
+            );
+        }
+    }
+
+    #[test]
+    fn collection_markers_and_wrappers_are_strict_and_bounded() {
+        let mut v = valid();
+        for good in [
+            json!([{"type":"nullable","of":{"type":"array","scale":true,"items":{"type":"number"}}}]),
+            json!([{"type":"object","fields":{"note":{"type":"optional","of":{"type":"string","scale":false}}}}]),
+        ] {
+            v["inputs"]["types"] = good;
+            parse_value(v.clone()).unwrap();
+        }
+        for bad in [
+            json!([{"type":"nullable"}]),
+            json!([{"type":"nullable","of":{"type":"number"},"extra":1}]),
+            json!([{"type":"optional","of":{"type":"number"}}]),
+            json!([{"type":"nullable","of":{"type":"optional","of":{"type":"number"}}}]),
+            json!([{"type":"number","scale":true}]),
+            json!([{"type":"string","scale":null}]),
+            json!([{"type":"string","scale":"true"}]),
+            json!([{"type":"array","items":{"type":"string","scale":true}}]),
+            json!([{"type":"string","scale":true},{"type":"array","scale":true,"items":{"type":"number"}}]),
+        ] {
+            v["inputs"]["types"] = bad;
+            assert_eq!(
+                parse_value(v.clone()).err().unwrap().code,
+                ExitCode::InvalidManifest
+            );
+        }
+        let mut deep = json!({"type":"number"});
+        for _ in 0..6 {
+            deep = json!({"type":"nullable","of":deep});
+        }
+        v["inputs"]["types"] = json!([deep]);
+        assert!(parse_value(v).is_err());
+    }
+
+    #[test]
+    fn new_generator_and_mock_schema_is_strict_and_bounded() {
+        let mut v = valid();
+        v["inputs"]["types"] =
+            json!([{"type":"object","fields":{"items":{"type":"array","items":{"type":"date"}}}}]);
+        v["mocks"] = json!([{"name":"save","returns":null}]);
+        parse_value(v.clone()).unwrap();
+        for bad in [
+            json!([{"type":"array","items":{"type":"number","typo":true}}]),
+            json!([{"type":"unknown"}]),
+        ] {
+            v["inputs"]["types"] = bad;
+            assert_eq!(
+                parse_value(v.clone()).err().unwrap().code,
+                ExitCode::InvalidManifest
+            );
+        }
+        v["inputs"]["types"] = json!([]);
+        v["mocks"] = json!([{"name":"save"},{"name":"save"}]);
+        assert!(parse_value(v.clone()).is_err());
+        v["mocks"] = json!([]);
+        v["inputs"]["generated_sizes"] = json!([1, 10, 1000001]);
+        parse_value(v).unwrap(); // Old v1 size values still parse; runtime limits are exit 4.
+    }
+
+    #[test]
+    fn ui_heuristic_rejects_clear_jsx_markers() {
+        for code in [
+            "return <div />",
+            "return <Widget value={x} />",
+            "return <div>x</div>",
+            "return <>x</>",
+            "return </Widget>",
+            "import React from 'react'",
+            "import { createElement } from \"react\"",
+            "import 'react'",
+            "const React = require('react')",
+            "React.createElement('div')",
+            "ReactDOM.render(x)",
+        ] {
+            assert!(looks_like_ui(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn ui_heuristic_allows_normal_typescript() {
+        for code in [
+            "function f(x) { return \"<b>\" + x + \"</b>\"; }",
+            "const s = `</Tag><Widget />`; // React.createElement()",
+            "/* return <Widget /> */ function f(x) { return x; }",
+            "import /* 'react' */ x from 'elsewhere'",
+            "function f() { return `React.createElement('x')`; }",
+            "// import 'react'\nfunction f(x) { return x; }",
+            "function f<T extends object>(x: T) { return x; }",
+            "function f(x: Array<string | number>) { return x; }",
+            "function f(x: Map<string, number>) { return x; }",
+            "function f(a: number[]) { for (let i = 0; i<a.length; i++) a.map(x => x); }",
+            "const f = <T,>(x: T) => x",
+            "function f(x) { return x < 3; }",
+            "const f = <T>(x: T): T => x",
+            "const word = 'react'; function createRoot(x) { return x; }",
+        ] {
+            assert!(!looks_like_ui(code), "{code}");
+        }
+    }
+}

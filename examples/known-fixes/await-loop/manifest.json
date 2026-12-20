@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "language": "js",
+  "original": {
+    "code": "async function f(xs, get) { const out=[]; for(const x of xs) { out.push(await get(x)); } return out; }",
+    "entry": "f"
+  },
+  "candidates": [],
+  "inputs": {
+    "cases": [
+      {
+        "args": [
+          []
+        ]
+      },
+      {
+        "args": [
+          [
+            3,
+            1,
+            3
+          ]
+        ]
+      }
+    ],
+    "types": [
+      {
+        "type": "array",
+        "items": {
+          "type": "number",
+          "domain": "integer"
+        }
+      }
+    ],
+    "generated_sizes": [
+      2,
+      8,
+      24
+    ],
+    "seed": 42
+  },
+  "mocks": [
+    {
+      "name": "get",
+      "returns": 7,
+      "asynchronous": true,
+      "delay_ms": 1
+    }
+  ]
+}

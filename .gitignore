@@ -1,0 +1,9 @@
+/target
+
+# Local public-fixture evaluation scratch
+.local-checks/
+
+# Explicitly provisioned, pinned formatting test tool only
+/tests/tools/node_modules/
+
+/tests/package-fixture/node_modules/

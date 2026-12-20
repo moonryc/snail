@@ -1,0 +1,284 @@
+//! Read-only, bounded manifest source ranges. Paths never enter report metadata.
+use crate::error::Error;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Range {
+    pub path: PathBuf,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+#[derive(Serialize)]
+pub struct Record {
+    #[serde(skip)]
+    pub(crate) path: PathBuf,
+    pub variant: String,
+    pub file_hash: String,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+pub fn read(range: &Range, base: &Path, language: &str) -> Result<(String, String), Error> {
+    if range.start_line == 0 || range.end_line < range.start_line {
+        return Err(Error::invalid(
+            "code_file requires 1-based inclusive start_line <= end_line",
+        ));
+    }
+    let path = base.join(&range.path);
+    if !fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+        return Err(Error::invalid("code_file must be a regular UTF-8 file"));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        options.custom_flags(0x4); // O_NONBLOCK: never hang on a substituted FIFO.
+        #[cfg(target_os = "linux")]
+        options.custom_flags(0x800);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|_| Error::invalid("cannot read code_file"))?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(Error::invalid("code_file must be a regular UTF-8 file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(8 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::invalid("cannot read code_file"))?;
+    if bytes.len() > 8 * 1024 * 1024 {
+        return Err(Error::invalid("code_file exceeds 8 MiB"));
+    }
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_| Error::invalid("code_file must be UTF-8"))?;
+    let lines: Vec<_> = text.split_inclusive('\n').collect();
+    if range.end_line > lines.len() {
+        return Err(Error::invalid("code_file line range exceeds file"));
+    }
+    let start = lines[..range.start_line - 1].iter().map(|l| l.len()).sum();
+    let end = lines[..range.end_line].iter().map(|l| l.len()).sum();
+    let jsx = if language != "sql" {
+        let jsx_possible = path
+            .extension()
+            .is_some_and(|e| ["tsx", "jsx", "js", "mjs", "cjs"].iter().any(|v| e == *v));
+        crate::source_lex::source_context(text, jsx_possible)
+            .map_err(|_| Error::invalid("unsupported source context"))?
+    } else {
+        None
+    };
+    if jsx.is_some_and(|offset| offset < end) {
+        return Err(Error::invalid(
+            "unsupported source context: JSX before the range",
+        ));
+    }
+    // JSX after the range cannot alter prior boundaries; do not feed its text
+    // (including apostrophes) back into the ordinary JS lexer.
+    let lexical = if jsx.is_some() { &text[..end] } else { text };
+    crate::source_lex::boundaries(lexical, language, start, end)?;
+    if language != "sql"
+        && path.extension().is_some_and(|e| e == "tsx" || e == "jsx")
+        && !crate::source_lex::top_level_prefix(&text[..start])
+    {
+        return Err(Error::invalid(
+            "code_file range must start at top level in .tsx/.jsx",
+        ));
+    }
+    let code = lines[range.start_line - 1..range.end_line].concat();
+    if code.len() > 256 * 1024 {
+        return Err(Error::invalid("code_file range exceeds 256 KiB"));
+    }
+    Ok((code, format!("{:x}", Sha256::digest(&bytes))))
+}
+
+pub fn resolve(value: &mut Value, base: &Path) -> Result<Vec<Record>, Error> {
+    let language = value["language"].as_str().unwrap_or("").to_owned();
+    let mut records = Vec::new();
+    if let Some(original) = value.get_mut("original") {
+        resolve_variant(original, "original".into(), &language, base, &mut records)?;
+    }
+    if let Some(candidates) = value["candidates"].as_array_mut() {
+        for candidate in candidates {
+            let id = candidate["id"].as_str().unwrap_or("").to_owned();
+            resolve_variant(candidate, id, &language, base, &mut records)?;
+        }
+    }
+    Ok(records)
+}
+fn resolve_variant(
+    value: &mut Value,
+    variant: String,
+    language: &str,
+    base: &Path,
+    records: &mut Vec<Record>,
+) -> Result<(), Error> {
+    let Some(object) = value.as_object_mut() else {
+        return Ok(());
+    };
+    let Some(range) = object.remove("code_file") else {
+        return Ok(());
+    };
+    if object.contains_key("code") {
+        return Err(Error::invalid("supply exactly one of code or code_file"));
+    }
+    let range: Range =
+        serde_json::from_value(range).map_err(|_| Error::invalid("invalid code_file object"))?;
+    let (code, file_hash) = read(&range, base, language)?;
+    if language == "sql" {
+        let statements =
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &code)
+                .map_err(|_| Error::invalid("code_file range must parse as one SQL statement"))?;
+        if statements.len() != 1 {
+            return Err(Error::invalid(
+                "code_file range must parse as one SQL statement",
+            ));
+        }
+    } else if !function_shape(&code) {
+        return Err(Error::invalid(
+            "code_file range must contain one complete function declaration or binding",
+        ));
+    }
+    object.insert("code".into(), json!(code));
+    records.push(Record {
+        path: std::fs::canonicalize(base.join(&range.path))
+            .map_err(|_| Error::invalid("cannot resolve code_file"))?,
+        variant,
+        file_hash,
+        start_line: range.start_line,
+        end_line: range.end_line,
+    });
+    Ok(())
+}
+
+/// Conservative lexical gate; V8 syntax compilation runs separately before evaluation.
+/// Reject ambiguous ranges rather than accidentally including neighboring statements.
+pub(crate) fn function_shape(code: &str) -> bool {
+    let Some(masked) = crate::source_lex::mask_js(code) else {
+        return false;
+    };
+    let trimmed = masked.trim();
+    let text = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
+    let declaration = text
+        .strip_prefix("async ")
+        .unwrap_or(text)
+        .starts_with("function ");
+    if declaration {
+        // Return type literals/generics are conservatively refused when ambiguous.
+        let Some(start) = text.find('{') else {
+            return false;
+        };
+        let names: Vec<_> = text[..start]
+            .split("function ")
+            .skip(1)
+            .map(|s| {
+                s.chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || "_$".contains(*c))
+                    .collect::<String>()
+            })
+            .collect();
+        if names.is_empty() || names[0].is_empty() || names.iter().any(|n| n != &names[0]) {
+            return false;
+        }
+        return balanced_body(&text[start..]);
+    }
+    let Some(rest) = ["const ", "let ", "var "]
+        .iter()
+        .find_map(|p| text.strip_prefix(p))
+    else {
+        return false;
+    };
+    let Some((binding, expr)) = rest.split_once('=') else {
+        return false;
+    };
+    let name = binding.split(':').next().unwrap_or("").trim();
+    if !crate::manifest::is_identifier(name) {
+        return false;
+    }
+    let expr = expr.trim();
+    let expr = expr.strip_prefix("async ").unwrap_or(expr);
+    if expr.starts_with("function") {
+        return expr.find('{').is_some_and(|i| balanced_body(&expr[i..]));
+    }
+    let Some((args, body)) = expr.split_once("=>") else {
+        return false;
+    };
+    if !(args.trim().starts_with('(')
+        || crate::manifest::is_identifier(args.trim().split(':').next().unwrap_or("")))
+    {
+        return false;
+    }
+    if body.trim_start().starts_with('{') {
+        return balanced_body(body.trim());
+    }
+    // Concise arrow body must have no top-level comma, semicolon or extra declaration.
+    let mut depth = Vec::new();
+    for b in body.bytes() {
+        match b {
+            b'(' | b'[' | b'{' => depth.push(b),
+            b')' | b']' | b'}' => {
+                if depth.pop()
+                    != Some(match b {
+                        b')' => b'(',
+                        b']' => b'[',
+                        _ => b'{',
+                    })
+                {
+                    return false;
+                }
+            }
+            b',' | b';' if depth.is_empty() => return false,
+            _ => (),
+        }
+    }
+    !body.trim().is_empty() && depth.is_empty()
+}
+fn balanced_body(text: &str) -> bool {
+    let mut depth = 0usize;
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'{' {
+            depth += 1;
+        }
+        if b == b'}' {
+            let Some(next) = depth.checked_sub(1) else {
+                return false;
+            };
+            depth = next;
+            if depth == 0 {
+                return text[i + 1..].trim().is_empty();
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refuses_neighboring_statements_and_partial_functions() {
+        for code in [
+            "function f(x){return x}\nfunction g(){}",
+            "const f=x=>x; const g=x=>x",
+            "function f(){",
+            "const f=()=>1, g=()=>2",
+            "import x from 'x'",
+        ] {
+            assert!(!function_shape(code), "{code}");
+        }
+        for code in [
+            "function f(x: number){return x;}",
+            "const f = (x: number) => x * 2;",
+            "const f = x => ({x});",
+            "async function f(){return /[{}]/.test('{}');}",
+        ] {
+            assert!(function_shape(code), "{code}");
+        }
+    }
+}

@@ -1,0 +1,768 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "snail manifest v1",
+  "description": "Strict v1 schema with additive generator, mocks, repo and PostgreSQL fields. Runtime execution limits and cross-field validation are documented separately.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1,
+      "type": "integer"
+    },
+    "language": {
+      "enum": [
+        "ts",
+        "js",
+        "sql"
+      ]
+    },
+    "runtime": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "node": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "postgres": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": []
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "original": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "entry": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "code_file": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "start_line": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "end_line": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "path",
+            "start_line",
+            "end_line"
+          ]
+        }
+      },
+      "required": [],
+      "oneOf": [
+        {
+          "required": [
+            "code"
+          ],
+          "not": {
+            "required": [
+              "code_file"
+            ]
+          }
+        },
+        {
+          "required": [
+            "code_file"
+          ],
+          "not": {
+            "required": [
+              "code"
+            ]
+          }
+        }
+      ]
+    },
+    "candidates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "\\S",
+            "not": {
+              "const": "original"
+            }
+          },
+          "code": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "source": {
+            "enum": [
+              "agent",
+              "known-fix"
+            ]
+          },
+          "code_file": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1
+              },
+              "start_line": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "end_line": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "path",
+              "start_line",
+              "end_line"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "source"
+        ],
+        "oneOf": [
+          {
+            "required": [
+              "code"
+            ],
+            "not": {
+              "required": [
+                "code_file"
+              ]
+            }
+          },
+          {
+            "required": [
+              "code_file"
+            ],
+            "not": {
+              "required": [
+                "code"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "inputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "args": {
+                "type": "array"
+              }
+            },
+            "required": [
+              "args"
+            ]
+          }
+        },
+        "generated_sizes": {
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 18446744073709551615
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "types": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/typeDescription"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "seed": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      },
+      "required": [
+        "cases"
+      ]
+    },
+    "thresholds": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "min_relative_gain": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 1,
+          "default": 0.1
+        },
+        "min_absolute_gain_us": {
+          "type": "number",
+          "minimum": 1.0,
+          "default": 1.0
+        }
+      },
+      "required": []
+    },
+    "repo": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1
+    },
+    "mocks": {
+      "type": "array",
+      "maxItems": 8,
+      "default": [],
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z_$][A-Za-z0-9_$]*$"
+          },
+          "returns": {
+            "default": null
+          },
+          "asynchronous": {
+            "type": "boolean",
+            "default": false
+          },
+          "batch_of": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delay_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5,
+            "default": 0
+          }
+        },
+        "required": [
+          "name"
+        ]
+      }
+    },
+    "postgres": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "template": {
+              "type": "string",
+              "pattern": "^snail_tpl_[a-z0-9_]*$",
+              "maxLength": 63
+            },
+            "writing": {
+              "type": "boolean",
+              "default": false
+            },
+            "parameters": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "$ref": "#/$defs/sqlParameter"
+              }
+            },
+            "scales": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "size": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 18446744073709551615
+                  },
+                  "args": {
+                    "type": "array"
+                  },
+                  "jitter": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 1000000
+                    }
+                  }
+                },
+                "required": [
+                  "size",
+                  "args",
+                  "jitter"
+                ]
+              }
+            },
+            "statement_timeout_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2000,
+              "default": 500
+            }
+          },
+          "required": [
+            "template",
+            "parameters",
+            "scales"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "known_fixes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "disabled_rules": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "enum": [
+              "await-loop",
+              "batch-mock",
+              "offset-keyset",
+              "in-any"
+            ]
+          }
+        },
+        "unique_keys": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "table": {
+                "type": "string",
+                "pattern": "^[a-z_][a-z_0-9]*$"
+              },
+              "column": {
+                "type": "string",
+                "pattern": "^[a-z_][a-z_0-9]*$"
+              }
+            },
+            "required": [
+              "table",
+              "column"
+            ]
+          }
+        }
+      }
+    },
+    "packages": {
+      "type": "array",
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Exact installed CommonJS package specifiers; subpaths must be separately listed. TS/JS only; no installs."
+    }
+  },
+  "required": [
+    "version",
+    "language",
+    "original",
+    "candidates",
+    "inputs"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "language": {
+            "enum": [
+              "ts",
+              "js"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "original": {
+            "required": [
+              "entry"
+            ],
+            "properties": {
+              "entry": {
+                "type": "string",
+                "pattern": "^[A-Za-z_$][A-Za-z0-9_$]*$"
+              }
+            }
+          },
+          "runtime": {
+            "properties": {
+              "postgres": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "language": {
+            "const": "sql"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "original": {
+            "properties": {
+              "entry": {
+                "type": "null"
+              }
+            }
+          },
+          "runtime": {
+            "properties": {
+              "node": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "language": {
+            "const": "sql"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "postgres"
+        ],
+        "properties": {
+          "postgres": {
+            "type": "object"
+          },
+          "inputs": {
+            "properties": {
+              "types": {
+                "type": "null"
+              },
+              "generated_sizes": {
+                "type": "null"
+              }
+            }
+          },
+          "mocks": {
+            "maxItems": 0
+          },
+          "repo": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "postgres": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "typeDescription": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "number"
+            },
+            "domain": {
+              "type": "string",
+              "enum": [
+                "any",
+                "finite",
+                "integer"
+              ],
+              "default": "any"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "string"
+            },
+            "scale": {
+              "type": "boolean",
+              "description": "Select this one collection with true, or exclude it from default scaling with false. At most one true, never inside another array."
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "boolean"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "null"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "undefined"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "date"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "array"
+            },
+            "items": {
+              "$ref": "#/$defs/typeDescription"
+            },
+            "scale": {
+              "type": "boolean",
+              "description": "Select this one collection with true, or exclude it from default scaling with false. At most one true, never inside another array."
+            }
+          },
+          "required": [
+            "type",
+            "items"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "object"
+            },
+            "fields": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/typeDescription"
+              }
+            }
+          },
+          "required": [
+            "type",
+            "fields"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "nullable"
+            },
+            "of": {
+              "$ref": "#/$defs/typeDescription"
+            }
+          },
+          "required": [
+            "type",
+            "of"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "optional"
+            },
+            "of": {
+              "$ref": "#/$defs/typeDescription"
+            }
+          },
+          "required": [
+            "type",
+            "of"
+          ]
+        }
+      ]
+    },
+    "sqlParameter": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "enum": [
+                "int",
+                "bigint",
+                "numeric",
+                "text",
+                "timestamptz",
+                "number",
+                "string",
+                "boolean",
+                "date"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "enum": [
+                "array",
+                "nullable"
+              ]
+            },
+            "items": {
+              "$ref": "#/$defs/sqlParameter"
+            }
+          },
+          "required": [
+            "type",
+            "items"
+          ]
+        }
+      ]
+    }
+  }
+}
