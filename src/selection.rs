@@ -254,6 +254,28 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_synthetic_samples_cannot_win_on_medians() {
+        let base=crate::execution::summarize(16,&[732.0,780.0,810.0,856.0,880.0,943.0]).unwrap();
+        let measured=crate::execution::summarize(16,&[695.0,710.0,725.0,731.0,790.0,854.0]).unwrap();
+        assert!(base.median_us-measured.median_us>=base.median_us*0.1);
+        let candidate=Evaluation{id:"memo".into(),passed:true,timings:vec![measured]};
+        let decision=select(std::slice::from_ref(&base),std::slice::from_ref(&candidate),Thresholds::default());
+        assert_eq!(decision.winner,"original");
+        assert_eq!(not_selected_reason(&[base],&candidate,Thresholds::default(),&decision).as_deref(),Some("timing not resolved (cap reached)"));
+    }
+    #[test]
+    fn resolved_intervals_must_clear_conservative_gain_floors() {
+        let base=crate::execution::summarize(16,&[990.0,995.0,1000.0,1005.0,1010.0]).unwrap();
+        for (samples,expected) in [([880.0,890.0,895.0,900.0,909.0],"original"),([880.0,882.0,885.0,887.0,891.0],"rewrite")] {
+            let measured=crate::execution::summarize(16,&samples).unwrap();
+            let candidate=Evaluation{id:"rewrite".into(),passed:true,timings:vec![measured]};
+            assert_eq!(select(std::slice::from_ref(&base),&[candidate],Thresholds::default()).winner,expected);
+        }
+        let base=crate::execution::summarize(16,&[3.29,3.295,3.3,3.305,3.31]).unwrap();
+        let measured=crate::execution::summarize(16,&[2.28,2.285,2.29,2.295,2.3]).unwrap();
+        assert_eq!(select(&[base],&[Evaluation{id:"rewrite".into(),passed:true,timings:vec![measured]}],Thresholds::default()).winner,"original");
+    }
+    #[test]
     fn exact_threshold_is_inclusive() {
         assert_eq!(choose(&[candidate("a", [90.0, 180.0, 270.0])]).winner, "a");
     }
