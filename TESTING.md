@@ -133,3 +133,16 @@ The first full gate exposed default-string bound and post-timing fixture
 regressions from an unnecessary new built-in long edge. Built-in edges stay
 unchanged; explicit samples provide empty/Unicode/long content without changing
 the default bounded-string contract.
+
+## SQL shape contracts
+
+`src/sql.rs` adds four unit contract groups: scoped multiple/nested CTEs,
+VALUES/SELECT INSERT and writing gates, deterministic temporal/JSON expressions,
+and parameter ceilings (default 16, 17 opt-in, hard maximum 64). All four failed
+before implementation; 23 SQL unit functions pass after support (0.02 s without
+server-dependent checks). Real-server checks belong to the complete gate.
+`tests/postgres_review.rs::phase_two_cte_insert_temporal_json_and_parameter_contracts`
+passes in 6.69 s on its disposable PostgreSQL fixture: nested CTE equivalence,
+JSON set functions/aggregates and temporal values, INSERT final-state differences
+with identical RETURNING rows, data-modifying CTEs, 64 real typed parameters, and
+unchanged template contents. SQL setup, scratch cloning and rollback dominate.
