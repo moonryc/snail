@@ -374,6 +374,8 @@ function generate(t,index,size,edge,benchmark=false,coverage=null) {
     }
     case 'string': {
       if(coverage?.string===t) return coverage.sample;
+      // Samples supplement, never replace, unconstrained default edges.
+      if(edge && t.pattern===undefined) return stringEdges[index%stringEdges.length];
       const samples=t.samples || [],ordinal=benchmark?stringOrdinal:index;
       if(samples.length && ordinal%(samples.length+1)<samples.length) return samples[ordinal%(samples.length+1)];
       if(t.pattern!==undefined) return patternString(t,index,target?size:4,edge);
