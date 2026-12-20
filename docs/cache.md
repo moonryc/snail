@@ -100,3 +100,10 @@ confirmation. Only a candidate qualifying on the imported comparison is rejected
 as `unconfirmed cached timing` when fresh confirmation fails or is incomplete.
 Virtual enum definitions and the complete generated-input contract enter cache
 identity.
+
+Calibration preserves a shared input count for every variant. The baseline
+still targets20ms of work, but the fastest observed body also targets5ms,
+subject to the unchanged input-memory and slowest-variant wall caps. Two
+calibration batches are excluded from measured samples. Fresh cached-winner
+confirmation likewise calibrates two checked batches before its three fresh
+measured pairs. Tiny helpers are not exempt from timing qualification.

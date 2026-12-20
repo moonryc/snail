@@ -267,11 +267,13 @@ Fewer than three samples at any scale cannot win. A slow/unreachable server,
 connection/cleanup and OS scheduling mean these are not hard real-time process
 limits (TCP connect timeout is one second per address).
 
-Median + `[min,max]` sample range are reported. Fixed-n IID median coverage is
-`1 - 2^(1-n)` (75% at n=3); these are descriptive, **not significance or adaptive
-coverage guarantees**. The shared selector requires >=10% AND >=1 µs gain at the
-largest size; a smaller size fails only if BOTH >5% AND >the absolute floor
-slower. Every loser has `not_selected_reason`. An original failure/incomplete
+Median and the same order-statistic median interval used by adaptive stopping
+are reported: quick three-sample min/max has 75% fixed-n IID coverage; precise
+uses nominal 95% when enough samples, otherwise its lower conservative level.
+These are **not significance or adaptive coverage guarantees**. The shared
+selector requires resolved deciding-size intervals and >=10% AND >=1 µs gain
+from candidate upper bound to baseline lower bound, plus median floors.
+A smaller size fails only if BOTH >5% AND >the absolute floor slower. Every loser has `not_selected_reason`. An original failure/incomplete
 sampling retains the original, explicitly unverified, with exit 0.
 
 `report.postgres` records timeouts, seed, ordering/writing policy, calibrated

@@ -74,7 +74,9 @@ in a successful report with original retention if needed.
   - `confidence_level`: quick three-sample exploratory **0.75**, precise nominal
     **0.95** when enough samples; partial sets lower the conservative level or
     use null. Fixed-n IID interpretation only, **not adaptive-stop coverage**.
-    Intervals are descriptive, not a selection gate. See the sampling caveats.
+    Deciding-size intervals gate selection: resolved endpoint distances and
+    conservative bound-to-bound gain floors are required. See the sampling
+    caveats; this is not a formal significance proof.
   - `edge_cases_passed`: count of matching explicit/generated/benchmark checks,
     including both timezone sets; baseline count is its completed checks.
     Null means not completed/run. This is not a mathematical correctness proof.

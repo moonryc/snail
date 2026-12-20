@@ -314,3 +314,18 @@ unconstrained string edges, never replace them. `scaling.unique_arrays` records
 requested/actual length pairs observed in initial correctness and size probes
 (up to 64 distinct pairs per array), with a note that finite key domains can
 shorten arrays. This is not a claim of full requested cardinality in every call.
+
+The selector also requires both deciding-size intervals to have endpoint
+distances at most 5% of their medians. Candidate upper bound must be at least
+10% and 1 µs below baseline lower bound (or the manifest's stricter floors),
+inclusively. Median-only wins and unresolved deciding intervals retain the
+original with `timing not resolved (cap reached)`. Quick uses the same
+qualification while remaining exploratory. Sampling ranges remain heuristic,
+not sequential/significance proofs.
+
+Calibration preserves a shared input count for every variant. The baseline
+still targets20ms of work, but the fastest observed body also targets5ms,
+subject to the unchanged input-memory and slowest-variant wall caps. Two
+calibration batches are excluded from measured samples. Fresh cached-winner
+confirmation likewise calibrates two checked batches before its three fresh
+measured pairs. Tiny helpers are not exempt from timing qualification.

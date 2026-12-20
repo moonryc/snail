@@ -19,7 +19,7 @@ use crate::Mode;
 use crate::error::{Error, ExitCode};
 use crate::manifest::{Inputs, ParsedManifest};
 use crate::report::{Measurements, Report};
-use crate::selection::{self, ConfidenceRange, Evaluation, Timing};
+use crate::selection::{self, Evaluation, Timing};
 
 type SqlResult<T> = Result<T, String>;
 const MARKER: &str = "snail tool-only template v1";
@@ -359,6 +359,10 @@ pub struct RunOptions {
     pub allow_remote_plaintext: bool,
     pub progress: bool,
 }
+fn sql_timing(size: u64, data: &[f64]) -> Option<Timing> {
+    crate::execution::summarize(size, data)
+}
+
 #[cfg(test)]
 fn config(url: &str) -> Result<Config, Error> {
     config_with_options(url, RunOptions::default())
@@ -2988,7 +2992,10 @@ fn evaluate_queries(
         m.confidence_level = if m.samples_per_size.iter().any(|n| *n < 3) {
             None
         } else {
-            Some(1.0 - 2.0_f64.powi(1 - *m.samples_per_size.iter().min().unwrap() as i32))
+            Some(
+                0.95_f64
+                    .min(1.0 - 2.0_f64.powi(1 - *m.samples_per_size.iter().min().unwrap() as i32)),
+            )
         };
         m.sampling_status = Some(
             if capped {
@@ -3000,24 +3007,23 @@ fn evaluate_queries(
             }
             .into(),
         );
-        for (scale, data) in samples[i].iter_mut().enumerate() {
-            if data.len() >= 3 {
-                data.sort_by(f64::total_cmp);
-                let n = data.len();
-                let median = if n % 2 == 0 {
-                    (data[n / 2 - 1] + data[n / 2]) / 2.
-                } else {
-                    data[n / 2]
-                };
-                m.timings_per_size.push(Timing {
-                    size: pg.scales[scale].size,
-                    median_us: median,
-                    confidence_us: ConfidenceRange {
-                        lower: data[0],
-                        upper: data[n - 1],
-                    },
-                });
+        for (scale, data) in samples[i].iter().enumerate() {
+            if let Some(t) = sql_timing(pg.scales[scale].size, data) {
+                m.timings_per_size.push(t);
             }
+        }
+        if !capped && matches!(mode, Mode::Precise) {
+            m.sampling_status = Some(
+                if m.timings_per_size
+                    .last()
+                    .is_some_and(selection::interval_resolved)
+                {
+                    "stable: median interval half-width <=5%"
+                } else {
+                    "cap reached: interval unresolved"
+                }
+                .into(),
+            );
         }
     }
     for (i, enabled) in active.iter().enumerate() {
@@ -3107,6 +3113,23 @@ fn evaluate_queries(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn final_sql_interval_matches_the_sampling_interval() {
+        let mut data: Vec<f64> = (0..28).map(|i| 1000.0 + f64::from(i)).collect();
+        data[27] = 2000.0;
+        let stopping = crate::execution::summarize(10, &data).unwrap();
+        let final_timing = super::sql_timing(10, &data).unwrap();
+        assert_eq!(
+            final_timing.confidence_us.upper,
+            stopping.confidence_us.upper
+        );
+        assert_eq!(
+            final_timing.confidence_us.lower,
+            stopping.confidence_us.lower
+        );
+        assert!(super::selection::interval_resolved(&final_timing));
+    }
+
     use super::*;
     #[test]
     fn scratch_names_are_unique_under_concurrent_equal_clock_ticks() {

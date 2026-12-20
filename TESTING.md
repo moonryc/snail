@@ -176,5 +176,12 @@ sample-set tests cover unresolved intervals, narrow intervals whose bounds do
 not clear the gain floors, and inclusive conservative boundaries; no clock is
 read by these tests. Actual generator counts separately prove integer/finite
 number/unscaled-string distinctness within and across 30 calibration/timing
-batches plus three confirmation batches (15,888 distinct values per type,
+batches plus five confirmation batches (16,912 distinct values per type,
 0 repeats, 0.20 s). The existing content-memo timing regression remains.
+
+Calibration preserves a shared input count for every variant. The baseline
+still targets20ms of work, but the fastest observed body also targets5ms,
+subject to the unchanged input-memory and slowest-variant wall caps. Two
+calibration batches are excluded from measured samples. Fresh cached-winner
+confirmation likewise calibrates two checked batches before its three fresh
+measured pairs. Tiny helpers are not exempt from timing qualification.

@@ -4,6 +4,9 @@
 
 - Require resolved deciding-size timing intervals and gain floors between
   conservative confidence bounds; unresolved timing cannot select a winner.
+- Amortize fast candidates and cached confirmation with shared calibrated input
+  counts, without increasing memory/wall caps; align SQL final median intervals
+  with the intervals already used by adaptive stopping.
 
 - Reject indirect clock-reading temporal casts through nested/computed text,
   columns, text parameters and subqueries; retain fixed/typed temporal values

@@ -230,8 +230,9 @@ bounded exploratory sampling. Cache remains step 5.
 Require nonempty, strictly increasing positive sizes, finite positive medians,
 finite confidence bounds `0 <= lower <= median <= upper`, and matching sizes.
 Failed/invalid/incomplete candidates cannot win. Measured execution additionally
-requires all three sizes for scaled inputs (one for unscaled inputs). Confidence
-is descriptive, not a significance gate.
+requires all three sizes for scaled inputs (one for unscaled inputs). Both
+deciding-size intervals must be resolved and their conservative bounds must
+clear the floors below. This heuristic is not a formal significance proof.
 
 Require both floors at the **largest size**, inclusively:
 
