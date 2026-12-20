@@ -250,7 +250,7 @@ fn integer_domain_set_dedupe_wins_at_ten_thousand_but_any_keeps_negative_zero() 
         &[winner],
         json!([{"type":"array","items":{"type":"number","domain":"integer"}}]),
     );
-    input["inputs"]["generated_sizes"] = json!([500, 1000, 10000]);
+    input["inputs"]["generated_sizes"] = json!([2000, 4000, 10000]);
     let (output, report) = run_mode(dir.path(), &input, "precise");
     assert_eq!(report["decision"]["winner"], "c0", "{report:#}");
     assert_eq!(output.stdout, format!("{winner}\n").as_bytes());
