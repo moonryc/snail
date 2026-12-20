@@ -188,8 +188,11 @@ impl TypeDescription {
                 }
                 if let Some(p) = pattern {
                     let compiled = crate::string_pattern::compile(p)?;
+                    // Identical literals need only one validation per type.
                     if samples
                         .iter()
+                        .collect::<HashSet<_>>()
+                        .into_iter()
                         .any(|s| !crate::string_pattern::matches(&compiled, s))
                     {
                         return Err(Error::invalid("string sample does not match pattern"));

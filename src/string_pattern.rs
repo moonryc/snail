@@ -137,25 +137,35 @@ pub fn compile(text: &str) -> Result<Pattern, Error> {
 pub fn matches(pattern: &Pattern, sample: &str) -> bool {
     let text: Vec<_> = sample.chars().collect();
     pattern.iter().any(|branch| {
+        let min: usize = branch.iter().map(|a| a.min).sum();
+        let max: usize = branch.iter().map(|a| a.max).sum();
+        if text.len() < min || text.len() > max {
+            return false;
+        }
         let mut positions = vec![false; text.len() + 1];
         positions[0] = true;
+        // Interval NFA simulation: each atom's bounded repetition accepts a
+        // window of predecessor states inside one contiguous matching run.
+        // Prefix counts answer reachability in O(1); scan once per atom,
+        // rather than exploring every start/repetition pair. This is linear
+        // in input length times pattern atoms, independent of ambiguity.
         for atom in branch {
+            let mut prefix = vec![0usize; text.len() + 2];
+            for (i, reachable) in positions.iter().enumerate() {
+                prefix[i + 1] = prefix[i] + usize::from(*reachable);
+            }
             let mut next = vec![false; text.len() + 1];
-            for start in 0..=text.len() {
-                if !positions[start] {
+            let mut run_start = 0;
+            for end in 0..=text.len() {
+                if end > 0 && !atom.chars.contains(&text[end - 1]) {
+                    run_start = end;
+                }
+                if end < atom.min {
                     continue;
                 }
-                if atom.min == 0 {
-                    next[start] = true;
-                }
-                for n in 1..=atom.max.min(text.len() - start) {
-                    if !atom.chars.contains(&text[start + n - 1]) {
-                        break;
-                    }
-                    if n >= atom.min {
-                        next[start + n] = true;
-                    }
-                }
+                let lower = end.saturating_sub(atom.max).max(run_start);
+                let upper = end - atom.min;
+                next[end] = lower <= upper && prefix[upper + 1] > prefix[lower];
             }
             positions = next;
         }
@@ -197,11 +207,17 @@ mod tests {
     use super::*;
     #[test]
     fn ambiguous_sample_validation_is_linear_and_bounded() {
-        let pattern=compile(&"a*".repeat(16)).unwrap();
-        let sample="a".repeat(4096);
-        let start=std::time::Instant::now();
-        for _ in 0..64 {assert!(matches(&pattern,&sample));}
-        assert!(start.elapsed()<std::time::Duration::from_secs(1),"{:?}",start.elapsed());
+        let pattern = compile(&"a*".repeat(16)).unwrap();
+        let sample = "a".repeat(4096);
+        let start = std::time::Instant::now();
+        for _ in 0..64 {
+            assert!(matches(&pattern, &sample));
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
     }
     #[test]
     fn grammar_is_bounded_and_samples_match_whole_strings() {
