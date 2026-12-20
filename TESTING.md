@@ -146,3 +146,13 @@ passes in 6.69 s on its disposable PostgreSQL fixture: nested CTE equivalence,
 JSON set functions/aggregates and temporal values, INSERT final-state differences
 with identical RETURNING rows, data-modifying CTEs, 64 real typed parameters, and
 unchanged template contents. SQL setup, scratch cloning and rollback dominate.
+
+Review regressions: 10 string samples must not hide the empty edge; finite
+31/37/62-member enum, pattern and sample domains reject member-zero bugs both
+before and during timing; unique sample-key arrays must not collapse to one
+row through shared ordinals. Each failed with its previous behavior, then
+passed. Pattern validation of `a*` repeated 16 times against 64 4096-character
+samples failed the one-second contract before (18.16 s), then passed (0.26 s
+including the grammar test). An exhaustive small-input reference cross-checks
+interval-NFA matching. Reserved virtual export/member names fail schema
+validation. No containment probes were added.

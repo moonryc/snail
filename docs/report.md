@@ -206,3 +206,8 @@ never the usage journal or unhashed cache metadata.
 `not selected: unconfirmed cached timing` applies only to a would-be cached
 winner. Cached losers keep the selector's actual gain/regression reason; their
 unconfirmed provenance does not mean confirmation was necessary or attempted.
+
+For generated arrays with `unique_by`, `execution.scaling.unique_arrays` lists
+paths and requested/actual length pairs from initial correctness and size
+probes, plus a finite-domain truncation note. These observations are bounded
+and do not claim to enumerate all timed calls.

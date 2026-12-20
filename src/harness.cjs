@@ -306,18 +306,29 @@ function markFresh(t) {
 scaling.memo_sensitive=!scaled && !types.some(markFresh);
 scaling.correctness_nested_array_lengths=[9,17,64];
 const coveragePlans=[];
-function cover(t) {
-  if(t.type==='string') for(const sample of t.samples || []) push(coveragePlans,{string:t,sample});
+const uniqueRecords=new Map();
+scaling.unique_arrays=[];
+let recordUniqueProbes=false;
+function cover(t,path=[]) {
+  if(t.type==='enum') for(const value of t.values) push(coveragePlans,{enum:t,value});
+  if(t.type==='string') {
+    for(const sample of t.samples || []) push(coveragePlans,{string:t,sample});
+    if(t.pattern!==undefined) for(let branch=0;branch<plan.patterns[t.pattern].length;branch++) push(coveragePlans,{pattern:t,branch});
+  }
   if(t.type==='nullable' || t.type==='optional') {
     for(const branch of t.type==='nullable'?['null']:['missing','undefined']) push(coveragePlans,{wrapper:t,branch});
-    cover(t.of);
+    cover(t.of,path);
   } else if(t.type==='array') {
-    if(t.unique_by?.length) push(coveragePlans,{array:t,length:4093});
+    if(t.unique_by?.length) {
+      push(coveragePlans,{array:t,length:4093});
+      const record={path,requested_actual:[],observations:'initial correctness and size probes',note:'requested sizes are upper bounds; finite key domains may shorten arrays'};
+      uniqueRecords.set(t,record);push(scaling.unique_arrays,record);
+    }
     if(t!==scaled?.t) for(const length of [9,17,64]) push(coveragePlans,{array:t,length});
-    cover(t.items);
-  } else if(t.type==='object') for(const k of sort(keys(t.fields))) cover(t.fields[k]);
+    cover(t.items,[...path,'*']);
+  } else if(t.type==='object') for(const k of sort(keys(t.fields))) cover(t.fields[k],[...path,k]);
 }
-for(const t of types) cover(t);
+for(let i=0;i<types.length;i++) cover(types[i],[i]);
 const scaleAncestors=new SetCtor();
 function markScale(t) {
   let found=t===scaled?.t;
@@ -339,9 +350,19 @@ function position(index,part) { return (imul(index+1,31)+part+17)>>>0; }
 function fieldIndex(index,key) { let h=index;for(let i=0;i<key.length;i++) h=position(h,charCodeAt(key,i));return h; }
 const OMIT=Symbol('omitted field');
 function wrapperIndex(index) { return random(position(index,0x4f1bbc)); }
-let stringOrdinal=null;
-function patternString(t,index,size,edge) {
-  const branches=plan.patterns[t.pattern],branch=branches[index%branches.length];
+let finiteBase=0;
+const finiteOrdinals=new Map();
+function nextFinite(t) {
+  const ordinal=finiteOrdinals.get(t)??finiteBase;
+  finiteOrdinals.set(t,(ordinal+1)>>>0);
+  return ordinal;
+}
+function generatedArgs(index,size,edge,benchmark=false,coverage=null,ordinal=index) {
+  finiteBase=ordinal>>>0;finiteOrdinals.clear();
+  return arrayMap(types,(t,p)=>generate(t,position(index,p),size,edge,benchmark,coverage));
+}
+function patternString(t,index,size,edge,forcedBranch=null) {
+  const branches=plan.patterns[t.pattern],branch=branches[(forcedBranch??index)%branches.length];
   let out='';
   for(let i=0;i<branch.length;i++) {
     const atom=branch[i],r=random(position(index,i));
@@ -374,13 +395,16 @@ function generate(t,index,size,edge,benchmark=false,coverage=null) {
     }
     case 'string': {
       if(coverage?.string===t) return coverage.sample;
-      const samples=t.samples || [],ordinal=benchmark?stringOrdinal:index;
-      if(samples.length && ordinal%(samples.length+1)<samples.length) return samples[ordinal%(samples.length+1)];
-      if(t.pattern!==undefined) return patternString(t,index,target?size:4,edge);
+      // Samples supplement, never replace, unconstrained default edges.
+      if(edge && t.pattern===undefined) return stringEdges[index%stringEdges.length];
+      const samples=t.samples || [],ordinal=nextFinite(t);
+      if(coverage?.pattern===t) return patternString(t,ordinal,target?size:4,edge,coverage.branch);
+      if(!edge && samples.length && ordinal%(samples.length+1)<samples.length) return samples[ordinal%(samples.length+1)];
+      if(t.pattern!==undefined) return patternString(t,ordinal,target?size:4,edge);
       const length=target?size:4;
       return edge?stringEdges[index%stringEdges.length]:repeat(index%3===0?'e\u0301':index%3===1?'😀':'שלום',length)+S(random(index));
     }
-    case 'enum': return t.values[index%t.values.length];
+    case 'enum': return coverage?.enum===t?coverage.value:t.values[nextFinite(t)%t.values.length];
     case 'boolean': return !!(index%2);
     case 'null': return null;
     case 'undefined': return undefined;
@@ -400,6 +424,10 @@ function generate(t,index,size,edge,benchmark=false,coverage=null) {
           if(!setHas(seen,key)) {setAdd(seen,key);push(out,value);added=true;break;}
         }
         if(!added) break; // Finite/exhausted key domains never introduce duplicates.
+      }
+      if(recordUniqueProbes) {
+        const record=uniqueRecords.get(t);
+        if(record.requested_actual.length<64 && !record.requested_actual.some(r=>r.requested===length && r.actual===out.length)) push(record.requested_actual,{requested:length,actual:out.length});
       }
       return out;
     }
@@ -518,6 +546,7 @@ let currentCase=null;
 async function diagnosticInvoke(args) { if(diagnosticName && currentCase!==diagnosticName) return null; return invoke(args); }
 function progress(name,size_index=null) {currentCase=name;reply({nonce:activeRequest.nonce,op:'progress',case:name,size_index});}
 async function check() {
+  recordUniqueProbes=true;
   if(!fn) fn=runScript(script,context,{timeout:500});
   if(typeof fn !== 'function') throw new E('entry must be a function');
   const checks=[];
@@ -525,16 +554,17 @@ async function check() {
   for(let zone=0;zone<zones.length;zone++) {
     const tz=zones[zone];environment.TZ=tz;
     for(let i=0;i<plan.inputs.cases.length;i++) {const c=plan.inputs.cases[i];progress(`${tz}:explicit:${i}`);push(checks,checked(`${tz}:explicit:${i}`,await diagnosticInvoke(c.args)));}
-    if(types.length) for(let i=0;i<33;i++) {progress(`${tz}:edge:${i}`);push(checks,checked(`${tz}:edge:${i}`,await diagnosticInvoke(arrayMap(types,(t,p)=>generate(t,position(i,p),12,true)))));}
-    if(types.length) for(let i=0;i<16;i++) {progress(`${tz}:seeded:${i}`);push(checks,checked(`${tz}:seeded:${i}`,await diagnosticInvoke(arrayMap(types,(t,p)=>generate(t,position(random(i)%10000,p),1+random(i+16)%16,false)))));}
+    if(types.length) for(let i=0;i<33;i++) {progress(`${tz}:edge:${i}`);push(checks,checked(`${tz}:edge:${i}`,await diagnosticInvoke(generatedArgs(i,12,true))));}
+    if(types.length) for(let i=0;i<16;i++) {progress(`${tz}:seeded:${i}`);push(checks,checked(`${tz}:seeded:${i}`,await diagnosticInvoke(generatedArgs(random(i)%10000,1+random(i+16)%16,false,false,null,i))));}
     for(let i=0;i<coveragePlans.length;i++) {
-      const c=coveragePlans[i],name=`${tz}:${c.array?'nested-array':c.string?'sample':'wrapper'}:${i}:${c.length??c.branch??'literal'}`;
+      const c=coveragePlans[i],name=`${tz}:${c.array?'nested-array':c.string?'sample':c.enum?'enum':c.pattern?'pattern':'wrapper'}:${i}:${c.length??c.branch??'literal'}`;
       progress(name);
-      push(checks,checked(name,await diagnosticInvoke(arrayMap(types,(t,p)=>generate(t,position(i,p),4,false,false,c)))));
+      push(checks,checked(name,await diagnosticInvoke(generatedArgs(i,4,false,false,c))));
     }
   }
   environment.TZ='UTC';
   for(let i=0;i<plan.sizes.length;i++) {progress(`size:${plan.sizes[i]}`,i);push(checks,checked(`size:${plan.sizes[i]}`,await diagnosticInvoke(batchArgs(i,0,0))));}
+  recordUniqueProbes=false;
   return {checks,input_types:types,scaling};
 }
 // Different deterministic content per batch AND per call, identical across
@@ -542,9 +572,8 @@ async function check() {
 function batchArgs(index,batch,call) {
   // Coprime strides are collision-free over 30 rounds x 65536 calls before
   // the invertible per-position/per-field 32-bit mapping (range < 2^32).
-  stringOrdinal=(batch+call)>>>0;
   const derived=imul(batch+1,104729)+imul(call+1,7919)+19;
-  return types.length?arrayMap(types,(t,i)=>generate(t,position(derived,i),plan.sizes[index],false,true)):(plan.inputs.cases[0]?.args??[]);
+  return types.length?generatedArgs(derived,plan.sizes[index],false,true,null,batch+call):(plan.inputs.cases[0]?.args??[]);
 }
 let prepared=null, pending=null;
 async function dispatch(request) {

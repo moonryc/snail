@@ -407,7 +407,7 @@ It supports Unicode literals, ASCII alphanumeric classes/ranges (`[a-z0-9]`),
 `?`, `*`, `+`, `{m,n}`, and top-level `|`. Escape punctuation to use it literally.
 No groups, lookarounds, anchors, negated classes, dot, backreferences or shorthand
 classes. Unsupported/malformed patterns and nonmatching samples return exit 3.
-Patterns are <=256 bytes, <=32 alternatives; repeats are bounded to 256 (`*` is
+Patterns are <=256 bytes, <=64 alternatives; repeats are bounded to 256 (`*` is
 0..256, `+` is 1..256), total branch length <=4096 Unicode code points. These
 bounds cap pattern-generated sizes; patterns need not provide distinct content.
 Use explicit cases for other application preconditions.
@@ -433,3 +433,13 @@ refuses them. This supplies enum **objects**, not non-erasable TS enum declarati
 SQL supports `postgres.max_parameters` (default 16, hard max 64), nonrecursive
 CTEs, explicit writing INSERT and deterministic date/time/JSON expressions;
 see [the SQL contract](sql.md#deterministic-date-time-and-json-expressions).
+
+String samples are **additional** literal checks: they never replace the default
+empty/Unicode edges on strings without a pattern. Patterned strings keep every
+generated value inside the pattern. Every enum member, sample and alternation
+branch receives a dedicated untimed check. Finite-domain timed ordinals are
+independent of positional hashes and rotate per element and uniqueness retry;
+all variants still receive identical batches. Literal sample validation uses
+linear interval-NFA reachability (no ambiguous backtracking) and validates
+identical literals once per type. Virtual enum export/member names `__proto__`,
+`constructor` and `prototype` are refused.
