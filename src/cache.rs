@@ -104,6 +104,7 @@ pub fn keys(parsed: &ParsedManifest, runtime: &str, data: Option<&str>, mode: Mo
         .collect()
 }
 pub struct Session {
+    mode: Mode,
     dir: Option<PathBuf>,
     keys: Vec<String>,
     pub hits: Vec<Option<Entry>>,
@@ -122,6 +123,7 @@ impl Session {
             .and_then(|c| directory(c.workspace));
         if dir.is_none() {
             return Self {
+                mode,
                 dir: None,
                 keys: Vec::new(),
                 hits: vec![None; parsed.manifest.candidates.len() + 1],
@@ -177,7 +179,12 @@ impl Session {
                 Some(entry)
             })
             .collect();
-        Self { dir, keys, hits }
+        Self {
+            dir,
+            keys,
+            hits,
+            mode,
+        }
     }
     pub fn hit(&self, i: usize) -> bool {
         self.hits[i].is_some()
@@ -223,7 +230,13 @@ impl Session {
                     passed: true,
                     timings: timings(i),
                 };
-                (selection::select(&baseline, std::slice::from_ref(&candidate), thresholds).winner
+                (selection::select(
+                    &baseline,
+                    std::slice::from_ref(&candidate),
+                    thresholds,
+                    self.mode,
+                )
+                .winner
                     == candidate.id)
                     .then(|| (i, candidate.timings.last().unwrap().median_us))
             })
@@ -251,8 +264,13 @@ impl Session {
                     .filter(|c| c.confirmed)
                     .and_then(|c| c.candidate.as_ref())
                     .map(|t| t.median_us)
-            } else if selection::select(original, std::slice::from_ref(evaluation), thresholds)
-                .winner
+            } else if selection::select(
+                original,
+                std::slice::from_ref(evaluation),
+                thresholds,
+                self.mode,
+            )
+            .winner
                 == evaluation.id
             {
                 evaluation.timings.last().map(|t| t.median_us)
@@ -366,6 +384,7 @@ mod tests {
     #[test]
     fn cached_finalists_require_complete_fresh_evidence_and_rank_by_it() {
         let timing = |median| Timing {
+            samples: 8,
             size: 1,
             median_us: median,
             confidence_us: selection::ConfidenceRange {
@@ -384,6 +403,7 @@ mod tests {
             })
         };
         let session = Session {
+            mode: Mode::Quick,
             dir: None,
             keys: vec![],
             hits: vec![entry(100.), entry(0.001), entry(0.002)],
@@ -418,7 +438,11 @@ mod tests {
             "original"
         );
         next.cache_confirmation = Some(CacheConfirmation::measured(
-            1, &[100.; 3], &[10.; 3], thresholds,
+            1,
+            &[100.; 3],
+            &[10.; 3],
+            thresholds,
+            Mode::Quick,
         ));
         assert_eq!(
             session
@@ -428,7 +452,11 @@ mod tests {
         );
         // Even after both confirm, use fresh medians, not the forged order.
         first.cache_confirmation = Some(CacheConfirmation::measured(
-            1, &[100.; 3], &[50.; 3], thresholds,
+            1,
+            &[100.; 3],
+            &[50.; 3],
+            thresholds,
+            Mode::Quick,
         ));
         assert_eq!(
             session
@@ -437,9 +465,17 @@ mod tests {
             "next"
         );
         // Three samples and both unchanged floors are mandatory.
-        assert!(!CacheConfirmation::measured(1, &[100.; 2], &[10.; 2], thresholds).confirmed);
-        assert!(!CacheConfirmation::measured(1, &[100.; 3], &[95.; 3], thresholds).confirmed);
-        assert!(!CacheConfirmation::measured(1, &[1.; 3], &[0.5; 3], thresholds).confirmed);
+        assert!(
+            !CacheConfirmation::measured(1, &[100.; 2], &[10.; 2], thresholds, Mode::Quick)
+                .confirmed
+        );
+        assert!(
+            !CacheConfirmation::measured(1, &[100.; 3], &[95.; 3], thresholds, Mode::Quick)
+                .confirmed
+        );
+        assert!(
+            !CacheConfirmation::measured(1, &[1.; 3], &[0.5; 3], thresholds, Mode::Quick).confirmed
+        );
         // A discarded hint is still unconfirmed, not a new measurement.
         let parsed=crate::manifest::parse(&serde_json::to_vec(&json!({"version":1,"language":"js","known_fixes":{"enabled":false},"original":{"entry":"f","code":"function f(x){return x;}"},"candidates":[{"id":"first","source":"agent","code":"function f(x){return x;}"}],"inputs":{"seed":42,"cases":[{"args":[1]}],"types":[{"type":"number","domain":"integer"}],"generated_sizes":[2,8,24]}})).unwrap()).unwrap();
         let mut report = Report::step1(&parsed, Mode::Quick);

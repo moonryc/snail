@@ -1,7 +1,7 @@
 //! Pure selection seam: no execution, I/O, clocks, or randomness.
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::Thresholds;
+use crate::{Mode, manifest::Thresholds};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConfidenceRange {
@@ -11,6 +11,8 @@ pub struct ConfidenceRange {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Timing {
+    #[serde(default)]
+    pub samples: usize,
     pub size: u64,
     pub median_us: f64,
     pub confidence_us: ConfidenceRange,
@@ -82,6 +84,7 @@ fn qualification_failure(
     original: &[Timing],
     candidate: &Evaluation,
     thresholds: Thresholds,
+    mode: Mode,
 ) -> Option<String> {
     if !thresholds.is_valid() || !valid_timings(original) {
         return Some("baseline timings or thresholds invalid/unavailable".to_owned());
@@ -177,11 +180,12 @@ pub fn not_selected_reason(
     candidate: &Evaluation,
     thresholds: Thresholds,
     decision: &Decision,
+    mode: Mode,
 ) -> Option<String> {
     if candidate.id == decision.winner {
         return None;
     }
-    qualification_failure(original, candidate, thresholds).or_else(|| {
+    qualification_failure(original, candidate, thresholds, mode).or_else(|| {
         Some(if decision.winner == "original" {
             format!("selection unavailable: {}", decision.reason)
         } else {
@@ -197,14 +201,19 @@ pub fn not_selected_reason(
 /// the candidate upper bound to baseline lower bound, as well as median floors.
 /// A smaller-size regression disqualifies only when BOTH >5% and >the absolute
 /// floor. Among qualifiers, lowest largest-size median wins; manifest order ties.
-pub fn select(original: &[Timing], candidates: &[Evaluation], thresholds: Thresholds) -> Decision {
+pub fn select(
+    original: &[Timing],
+    candidates: &[Evaluation],
+    thresholds: Thresholds,
+    mode: Mode,
+) -> Decision {
     if !thresholds.is_valid() || !valid_timings(original) {
         return Decision::original("invalid_baseline_or_thresholds");
     }
     let mut winner = None;
     let mut best_largest_median = f64::INFINITY;
     for candidate in candidates {
-        if qualification_failure(original, candidate, thresholds).is_some() {
+        if qualification_failure(original, candidate, thresholds, mode).is_some() {
             continue;
         }
         let largest_median = candidate.timings.last().unwrap().median_us;
@@ -222,8 +231,55 @@ pub fn select(original: &[Timing], candidates: &[Evaluation], thresholds: Thresh
     }
 }
 
+pub fn minimum_samples(mode: Mode) -> usize {
+    if matches!(mode, Mode::Precise) { 8 } else { 3 }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn precise_requires_eight_samples_from_each_deciding_variant() {
+        for (baseline_n, candidate_n) in [(3, 8), (7, 8), (8, 3), (8, 7), (8, 8)] {
+            let mut base = timings([100.0; 3]);
+            base.truncate(1);
+            base[0].samples = baseline_n;
+            let mut measured = timings([80.0; 3]);
+            measured.truncate(1);
+            measured[0].samples = candidate_n;
+            let candidate = Evaluation {
+                id: "rewrite".into(),
+                passed: true,
+                timings: measured,
+            };
+            let decision = select(
+                &base,
+                std::slice::from_ref(&candidate),
+                Thresholds::default(),
+                Mode::Precise,
+            );
+            if baseline_n.min(candidate_n) < 8 {
+                assert_eq!(decision.winner, "original");
+                assert_eq!(
+                    not_selected_reason(
+                        &base,
+                        &candidate,
+                        Thresholds::default(),
+                        &decision,
+                        Mode::Precise
+                    )
+                    .unwrap(),
+                    format!("too few samples ({}<8)", baseline_n.min(candidate_n))
+                );
+            } else {
+                assert_eq!(decision.winner, "rewrite");
+            }
+            assert_eq!(
+                select(&base, &[candidate], Thresholds::default(), Mode::Quick).winner,
+                "rewrite"
+            );
+        }
+    }
+
     use super::*;
 
     fn timings(medians: [f64; 3]) -> Vec<Timing> {
@@ -231,6 +287,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(i, median)| Timing {
+                samples: 8,
                 size: 10_u64.pow(i as u32 + 1),
                 median_us: median,
                 confidence_us: ConfidenceRange {
@@ -256,6 +313,7 @@ mod tests {
             &timings([100.0, 200.0, 300.0]),
             candidates,
             Thresholds::default(),
+            Mode::Precise,
         )
     }
 
@@ -268,9 +326,20 @@ mod tests {
         ] {
             let base = timings([10.0, 10.0, a]);
             let rewrite = candidate("rewrite", [10.0, 10.0, b]);
-            let decision = select(&base, std::slice::from_ref(&rewrite), Thresholds::default());
-            let reason =
-                not_selected_reason(&base, &rewrite, Thresholds::default(), &decision).unwrap();
+            let decision = select(
+                &base,
+                std::slice::from_ref(&rewrite),
+                Thresholds::default(),
+                Mode::Precise,
+            );
+            let reason = not_selected_reason(
+                &base,
+                &rewrite,
+                Thresholds::default(),
+                &decision,
+                Mode::Precise,
+            )
+            .unwrap();
             assert!(reason.contains(expected), "{reason}");
             assert!(!reason.contains("gain -"), "{reason}");
         }
@@ -292,10 +361,18 @@ mod tests {
             std::slice::from_ref(&base),
             std::slice::from_ref(&candidate),
             Thresholds::default(),
+            Mode::Precise,
         );
         assert_eq!(decision.winner, "original");
         assert_eq!(
-            not_selected_reason(&[base], &candidate, Thresholds::default(), &decision).as_deref(),
+            not_selected_reason(
+                &[base],
+                &candidate,
+                Thresholds::default(),
+                &decision,
+                Mode::Precise
+            )
+            .as_deref(),
             Some("timing not resolved (cap reached)")
         );
     }
@@ -317,7 +394,8 @@ mod tests {
                 select(
                     std::slice::from_ref(&base),
                     &[candidate],
-                    Thresholds::default()
+                    Thresholds::default(),
+                    Mode::Quick
                 )
                 .winner,
                 expected
@@ -333,7 +411,8 @@ mod tests {
                     passed: true,
                     timings: vec![measured]
                 }],
-                Thresholds::default()
+                Thresholds::default(),
+                Mode::Quick
             )
             .winner,
             "original"
@@ -356,7 +435,8 @@ mod tests {
                 select(
                     &timings([baseline; 3]),
                     &[candidate("a", [rewritten; 3])],
-                    Thresholds::default()
+                    Thresholds::default(),
+                    Mode::Precise
                 )
                 .winner,
                 expected,
@@ -390,10 +470,21 @@ mod tests {
         for (t, size) in rewrite.timings.iter_mut().zip([10, 1000, 10000]) {
             t.size = size;
         }
-        let decision = select(&base, std::slice::from_ref(&rewrite), Thresholds::default());
+        let decision = select(
+            &base,
+            std::slice::from_ref(&rewrite),
+            Thresholds::default(),
+            Mode::Precise,
+        );
         assert_eq!(decision.winner, "set");
         assert_eq!(
-            not_selected_reason(&base, &rewrite, Thresholds::default(), &decision),
+            not_selected_reason(
+                &base,
+                &rewrite,
+                Thresholds::default(),
+                &decision,
+                Mode::Precise
+            ),
             None
         );
     }
@@ -402,10 +493,21 @@ mod tests {
     fn two_microseconds_and_fifty_percent_small_regression_still_loses() {
         let base = timings([4.0, 106.0, 8078.0]);
         let rewrite = candidate("set", [6.0, 34.6, 473.0]);
-        let decision = select(&base, std::slice::from_ref(&rewrite), Thresholds::default());
+        let decision = select(
+            &base,
+            std::slice::from_ref(&rewrite),
+            Thresholds::default(),
+            Mode::Precise,
+        );
         assert_eq!(decision.winner, "original");
-        let reason =
-            not_selected_reason(&base, &rewrite, Thresholds::default(), &decision).unwrap();
+        let reason = not_selected_reason(
+            &base,
+            &rewrite,
+            Thresholds::default(),
+            &decision,
+            Mode::Precise,
+        )
+        .unwrap();
         assert!(
             reason.contains("regression at size 10: +2.000 us (+50.00%)"),
             "{reason}"
@@ -428,6 +530,7 @@ mod tests {
                     min_relative_gain: 0.1,
                     min_absolute_gain_us: allowance,
                 },
+                Mode::Precise,
             );
             assert_eq!(
                 decision.winner, winner,
@@ -444,9 +547,17 @@ mod tests {
             &base,
             std::slice::from_ref(&insufficient),
             Thresholds::default(),
+            Mode::Precise,
         );
         assert_eq!(
-            not_selected_reason(&base, &insufficient, Thresholds::default(), &decision).unwrap(),
+            not_selected_reason(
+                &base,
+                &insufficient,
+                Thresholds::default(),
+                &decision,
+                Mode::Precise
+            )
+            .unwrap(),
             "largest size gain 4.20% < 10.00%"
         );
         let small = timings([1.0; 3]);
@@ -455,19 +566,32 @@ mod tests {
             &small,
             std::slice::from_ref(&insufficient),
             Thresholds::default(),
+            Mode::Precise,
         );
         assert!(
-            not_selected_reason(&small, &insufficient, Thresholds::default(), &decision)
-                .unwrap()
-                .contains("0.500 us < 1.000 us")
+            not_selected_reason(
+                &small,
+                &insufficient,
+                Thresholds::default(),
+                &decision,
+                Mode::Precise
+            )
+            .unwrap()
+            .contains("0.500 us < 1.000 us")
         );
         let fast = candidate("fast", [10.0, 20.0, 100.0]);
         let slower = candidate("slower", [10.0, 20.0, 200.0]);
-        let decision = select(&base, &[fast], Thresholds::default());
+        let decision = select(&base, &[fast], Thresholds::default(), Mode::Precise);
         assert!(
-            not_selected_reason(&base, &slower, Thresholds::default(), &decision)
-                .unwrap()
-                .contains("slower than winner fast")
+            not_selected_reason(
+                &base,
+                &slower,
+                Thresholds::default(),
+                &decision,
+                Mode::Precise
+            )
+            .unwrap()
+            .contains("slower than winner fast")
         );
     }
 
@@ -485,7 +609,7 @@ mod tests {
         let mut rewrite = candidate("a", [90.0; 3]);
         rewrite.timings.truncate(1);
         assert_eq!(
-            select(&base[..1], &[rewrite], Thresholds::default()).winner,
+            select(&base[..1], &[rewrite], Thresholds::default(), Mode::Precise).winner,
             "a"
         );
     }
@@ -496,7 +620,8 @@ mod tests {
             select(
                 &timings([1.0; 3]),
                 &[candidate("a", [0.5; 3])],
-                Thresholds::default()
+                Thresholds::default(),
+                Mode::Precise
             )
             .winner,
             "original"
@@ -506,7 +631,13 @@ mod tests {
             min_absolute_gain_us: 1.0,
         };
         assert_eq!(
-            select(&timings([10.0; 3]), &[candidate("a", [9.0; 3])], thresholds).winner,
+            select(
+                &timings([10.0; 3]),
+                &[candidate("a", [9.0; 3])],
+                thresholds,
+                Mode::Precise
+            )
+            .winner,
             "a"
         );
     }
@@ -553,9 +684,18 @@ mod tests {
 
     #[test]
     fn invalid_baseline_or_thresholds_keep_original() {
-        assert_eq!(select(&[], &[], Thresholds::default()).winner, "original");
         assert_eq!(
-            select(&timings([f64::NAN; 3]), &[], Thresholds::default()).reason,
+            select(&[], &[], Thresholds::default(), Mode::Precise).winner,
+            "original"
+        );
+        assert_eq!(
+            select(
+                &timings([f64::NAN; 3]),
+                &[],
+                Thresholds::default(),
+                Mode::Precise
+            )
+            .reason,
             "invalid_baseline_or_thresholds"
         );
         assert_eq!(
@@ -565,7 +705,8 @@ mod tests {
                 Thresholds {
                     min_relative_gain: f64::NAN,
                     min_absolute_gain_us: 1.0
-                }
+                },
+                Mode::Precise
             )
             .winner,
             "original"
@@ -585,7 +726,13 @@ mod tests {
             },
         ] {
             assert_eq!(
-                select(&timings([10.0; 3]), &[candidate("a", [1.0; 3])], thresholds).reason,
+                select(
+                    &timings([10.0; 3]),
+                    &[candidate("a", [1.0; 3])],
+                    thresholds,
+                    Mode::Precise
+                )
+                .reason,
                 "invalid_baseline_or_thresholds"
             );
         }

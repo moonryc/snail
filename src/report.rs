@@ -78,6 +78,7 @@ impl CacheConfirmation {
         baseline: &[f64],
         candidate: &[f64],
         thresholds: crate::manifest::Thresholds,
+        mode: crate::Mode,
     ) -> Self {
         let original = crate::execution::summarize(size, baseline);
         let measured = crate::execution::summarize(size, candidate);
@@ -91,6 +92,7 @@ impl CacheConfirmation {
                         timings: vec![value.clone()],
                     }],
                     thresholds,
+                    mode,
                 )
                 .winner
                     == "confirmation"

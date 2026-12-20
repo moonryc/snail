@@ -2958,6 +2958,7 @@ fn evaluate_queries(
                 &fresh[0],
                 &fresh[1],
                 parsed.manifest.thresholds,
+                mode,
             ))
         })();
         match result {
@@ -3069,6 +3070,7 @@ fn evaluate_queries(
                     &report.original_measurements.timings_per_size,
                     std::slice::from_ref(e),
                     parsed.manifest.thresholds,
+                    mode,
                 )
                 .winner
                     == e.id
@@ -3080,6 +3082,7 @@ fn evaluate_queries(
                 e,
                 parsed.manifest.thresholds,
                 &report.decision,
+                mode,
             )
         });
         if c.id == report.decision.winner {

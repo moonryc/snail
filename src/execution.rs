@@ -498,6 +498,7 @@ pub(crate) fn summarize(size: u64, samples: &[f64]) -> Option<Timing> {
         k += 1;
     }
     Some(Timing {
+        samples: n,
         size,
         median_us: median,
         confidence_us: ConfidenceRange {
@@ -1435,6 +1436,7 @@ pub fn evaluate_cached<'a>(
                 &fresh[0],
                 &fresh[1],
                 manifest.thresholds,
+                mode,
             ))
         })();
         match result {
@@ -1632,6 +1634,7 @@ pub fn evaluate_cached<'a>(
                         &report.original_measurements.timings_per_size,
                         std::slice::from_ref(evaluation),
                         parsed.manifest.thresholds,
+                        mode,
                     )
                     .winner
                         == evaluation.id
@@ -1650,6 +1653,7 @@ pub fn evaluate_cached<'a>(
                     evaluation,
                     parsed.manifest.thresholds,
                     &report.decision,
+                    mode,
                 )
             });
             candidate.reason = candidate.not_selected_reason.clone(); // Keep existing report consumers working.
