@@ -19,7 +19,7 @@ use crate::Mode;
 use crate::error::{Error, ExitCode};
 use crate::manifest::{Inputs, ParsedManifest};
 use crate::report::{Measurements, Report};
-use crate::selection::{self, ConfidenceRange, Evaluation, Timing};
+use crate::selection::{self, Evaluation, Timing};
 
 type SqlResult<T> = Result<T, String>;
 const MARKER: &str = "snail tool-only template v1";
@@ -374,6 +374,10 @@ pub struct RunOptions {
     pub allow_remote_plaintext: bool,
     pub progress: bool,
 }
+fn sql_timing(size: u64, data: &[f64]) -> Option<Timing> {
+    crate::execution::summarize(size, data)
+}
+
 #[cfg(test)]
 fn config(url: &str) -> Result<Config, Error> {
     config_with_options(url, RunOptions::default())
@@ -2882,7 +2886,12 @@ fn evaluate_queries(
         .as_mut()
         .unwrap()
         .calibrated_iterations_per_size = iterations.clone();
-    let rounds = if matches!(mode, Mode::Quick) { 3 } else { 28 };
+    let rounds = if matches!(mode, Mode::Quick) {
+        3
+    } else {
+        selection::MAX_PRECISE_ROUNDS
+    };
+    let mut stopped_by_bounds = false;
     let mut capped = false;
     let mut previous_round = Duration::from_millis(50);
     for round in 0..if all_cached { 0 } else { rounds } {
@@ -2985,9 +2994,8 @@ fn evaluate_queries(
                 }
             }
         }
-        if matches!(mode, Mode::Precise)
-            && round >= 7
-            && samples.iter().enumerate().all(|(i, sizes)| {
+        if matches!(mode, Mode::Precise) && round >= 7 {
+            let stable = samples.iter().enumerate().all(|(i, sizes)| {
                 !active[i]
                     || cache.hit(i)
                     || sizes.iter().all(|v| {
@@ -2995,9 +3003,17 @@ fn evaluate_queries(
                             (t.confidence_us.upper - t.confidence_us.lower) / t.median_us <= 0.05
                         })
                     })
-            })
-        {
-            break;
+            });
+            let decided = cache.sampling_decided(
+                &active,
+                &samples,
+                &pg.scales.iter().map(|s| s.size).collect::<Vec<_>>(),
+                parsed.manifest.thresholds,
+            );
+            if stable || decided {
+                stopped_by_bounds = decided && !stable;
+                break;
+            }
         }
     }
     // Confirm imported comparisons before repeating all checks on the same DB.
@@ -3010,7 +3026,20 @@ fn evaluate_queries(
         let result = (|| -> Result<crate::report::CacheConfirmation, (usize, String)> {
             let count = iterations[2];
             let mut fresh = [Vec::new(), Vec::new()];
-            for round in 0..3 {
+            let mut previous_pair = Duration::ZERO;
+            let mut confirmation_budget = false;
+            for round in 0..if matches!(mode, Mode::Quick) {
+                3
+            } else {
+                selection::MAX_PRECISE_ROUNDS
+            } {
+                if sampling_deadline.saturating_duration_since(Instant::now())
+                    < previous_pair.mul_f64(1.4)
+                {
+                    confirmation_budget = true;
+                    break;
+                }
+                let pair_start = Instant::now();
                 let mut args = Vec::new();
                 let mut oracle = Vec::new();
                 for call in 0..count {
@@ -3055,13 +3084,31 @@ fn evaluate_queries(
                     }
                     fresh[usize::from(i != 0)].push(total / count as f64);
                 }
+                previous_pair = pair_start.elapsed();
+                if fresh[0].len() >= selection::minimum_samples(mode)
+                    && sql_timing(sizes[2], &fresh[0])
+                        .zip(sql_timing(sizes[2], &fresh[1]))
+                        .is_some_and(|(b, c)| {
+                            selection::bounds_decided(&b, &c, parsed.manifest.thresholds, mode)
+                        })
+                {
+                    break;
+                }
             }
-            Ok(crate::report::CacheConfirmation::measured(
+            let mut confirmation = crate::report::CacheConfirmation::measured(
                 sizes[2],
                 &fresh[0],
                 &fresh[1],
                 parsed.manifest.thresholds,
-            ))
+                mode,
+            );
+            if confirmation_budget
+                && !confirmation.confirmed
+                && confirmation.samples >= selection::minimum_samples(mode)
+            {
+                confirmation.reason = Some("budget reached".into());
+            }
+            Ok(confirmation)
         })();
         match result {
             Ok(confirmation) => {
@@ -3092,39 +3139,38 @@ fn evaluate_queries(
         let m = measurements(report, i);
         m.samples_per_size = samples[i].iter().map(Vec::len).collect();
         m.post_timing_checks_passed = active[i];
-        m.confidence_level = if m.samples_per_size.iter().any(|n| *n < 3) {
-            None
-        } else {
-            Some(1.0 - 2.0_f64.powi(1 - *m.samples_per_size.iter().min().unwrap() as i32))
-        };
         m.sampling_status = Some(
             if capped {
                 "quick budget reached / wall-budget cap; complete earlier rounds retained"
             } else if matches!(mode, Mode::Quick) {
                 "quick exploratory range"
             } else {
-                "adaptive 8–28 rounds; descriptive range (stable or cap)"
+                "adaptive 8–128 rounds; descriptive range (decision, precision, or cap)"
             }
             .into(),
         );
-        for (scale, data) in samples[i].iter_mut().enumerate() {
-            if data.len() >= 3 {
-                data.sort_by(f64::total_cmp);
-                let n = data.len();
-                let median = if n % 2 == 0 {
-                    (data[n / 2 - 1] + data[n / 2]) / 2.
-                } else {
-                    data[n / 2]
-                };
-                m.timings_per_size.push(Timing {
-                    size: pg.scales[scale].size,
-                    median_us: median,
-                    confidence_us: ConfidenceRange {
-                        lower: data[0],
-                        upper: data[n - 1],
-                    },
-                });
+        for (scale, data) in samples[i].iter().enumerate() {
+            if let Some(t) = sql_timing(pg.scales[scale].size, data) {
+                m.timings_per_size.push(t);
             }
+        }
+        m.confidence_level = selection::confidence_level(&m.timings_per_size);
+        if !capped && matches!(mode, Mode::Precise) {
+            m.sampling_status = Some(
+                if m.timings_per_size
+                    .last()
+                    .is_some_and(selection::interval_resolved)
+                {
+                    "stable: median interval half-width <=5%"
+                } else {
+                    if stopped_by_bounds {
+                        "bound decision resolved; median interval wider than 5%"
+                    } else {
+                        "round cap reached: median interval wider than 5%"
+                    }
+                }
+                .into(),
+            );
         }
     }
     for (i, enabled) in active.iter().enumerate() {
@@ -3165,11 +3211,18 @@ fn evaluate_queries(
     }
     for (offset, (c, e)) in report.candidates.iter_mut().zip(&evaluations).enumerate() {
         c.not_selected_reason = c.reason.clone().or_else(|| {
+            if capped
+                && (e.timings.len() != 3
+                    || report.original_measurements.timings_per_size.len() != 3)
+            {
+                return Some("budget reached".into());
+            }
             if !cache.permits_selection(offset + 1, &c.measurements)
                 && selection::select(
                     &report.original_measurements.timings_per_size,
                     std::slice::from_ref(e),
                     parsed.manifest.thresholds,
+                    mode,
                 )
                 .winner
                     == e.id
@@ -3181,6 +3234,7 @@ fn evaluate_queries(
                 e,
                 parsed.manifest.thresholds,
                 &report.decision,
+                mode,
             )
         });
         if c.id == report.decision.winner {
@@ -3214,6 +3268,42 @@ fn evaluate_queries(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn final_sql_interval_matches_the_sampling_interval() {
+        let mut data: Vec<f64> = (0..28).map(|i| 1000.0 + f64::from(i)).collect();
+        data[27] = 2000.0;
+        let stopping = crate::execution::summarize(10, &data).unwrap();
+        let final_timing = super::sql_timing(10, &data).unwrap();
+        assert_eq!(
+            final_timing.confidence_us.upper,
+            stopping.confidence_us.upper
+        );
+        assert_eq!(
+            final_timing.confidence_us.lower,
+            stopping.confidence_us.lower
+        );
+        assert!(super::selection::interval_resolved(&final_timing));
+    }
+
+    #[test]
+    fn sql_outlier_pair_does_not_veto_a_resolved_fivefold_gain() {
+        let mut base = vec![100.0; 28];
+        base[0] = 80.0;
+        base[27] = 120.0;
+        let baseline = super::sql_timing(10, &base).unwrap();
+        let fast = super::sql_timing(10, &[20.0; 28]).unwrap();
+        let decision = super::selection::select(
+            &[baseline],
+            &[super::Evaluation {
+                id: "rewrite".into(),
+                passed: true,
+                timings: vec![fast],
+            }],
+            crate::manifest::Thresholds::default(),
+            crate::Mode::Precise,
+        );
+        assert_eq!(decision.winner, "rewrite");
+    }
     use super::*;
     #[test]
     fn scratch_names_are_unique_under_concurrent_equal_clock_ticks() {

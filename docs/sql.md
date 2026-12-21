@@ -261,17 +261,20 @@ network transfer, row decoding/collection; excludes BEGIN/SET/ROLLBACK, input
 generation, state snapshots, sorting/digest and comparison. Round order rotates
 A/B/C, B/C/A, C/A/B. Quick uses three exploratory rounds and an eight-second
 evaluation budget plus two seconds reserved for report/cleanup; precise uses adaptive
-8–28 rounds (until stable or a cap) and 60 seconds. Reserve budget
+8–128 rounds (until a bound decision, precision target, or cap) and 60 seconds. Reserve budget
 for postchecks/EXPLAIN; retain only complete rounds on sampling exhaustion.
 Fewer than three samples at any scale cannot win. A slow/unreachable server,
 connection/cleanup and OS scheduling mean these are not hard real-time process
 limits (TCP connect timeout is one second per address).
 
-Median + `[min,max]` sample range are reported. Fixed-n IID median coverage is
-`1 - 2^(1-n)` (75% at n=3); these are descriptive, **not significance or adaptive
-coverage guarantees**. The shared selector requires >=10% AND >=1 µs gain at the
-largest size; a smaller size fails only if BOTH >5% AND >the absolute floor
-slower. Every loser has `not_selected_reason`. An original failure/incomplete
+Median and the same order-statistic median interval used by adaptive stopping
+are reported: quick three-sample min/max has 75% fixed-n IID coverage; precise
+requires at least 8 fresh deciding samples and reports their actual fixed-n
+order-statistic coverage (at least 95%, e.g. 99.21875% at 8 samples).
+These are **not significance or adaptive coverage guarantees**. The shared
+selector requires >=10% AND >=1 µs gain
+from candidate upper bound to baseline lower bound, plus median floors.
+A smaller size fails only if BOTH >5% AND >the absolute floor slower. Every loser has `not_selected_reason`. An original failure/incomplete
 sampling retains the original, explicitly unverified, with exit 0.
 
 `report.postgres` records timeouts, seed, ordering/writing policy, calibrated

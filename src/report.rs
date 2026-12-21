@@ -69,6 +69,7 @@ pub struct CacheConfirmation {
     pub original: Option<Timing>,
     pub candidate: Option<Timing>,
     pub samples: usize,
+    pub confidence_level: Option<f64>,
     pub confirmed: bool,
     pub reason: Option<String>,
 }
@@ -78,39 +79,62 @@ impl CacheConfirmation {
         baseline: &[f64],
         candidate: &[f64],
         thresholds: crate::manifest::Thresholds,
+        mode: crate::Mode,
     ) -> Self {
         let original = crate::execution::summarize(size, baseline);
         let measured = crate::execution::summarize(size, candidate);
-        let confirmed = match (&original, &measured) {
-            (Some(base), Some(value)) => {
-                crate::selection::select(
-                    std::slice::from_ref(base),
-                    &[crate::selection::Evaluation {
+        let samples = baseline.len().min(candidate.len());
+        let reason = if samples < crate::selection::minimum_samples(mode) {
+            Some(format!(
+                "too few samples ({}<{})",
+                samples,
+                crate::selection::minimum_samples(mode)
+            ))
+        } else {
+            match (&original, &measured) {
+                (Some(base), Some(value)) => {
+                    let evaluation = crate::selection::Evaluation {
                         id: "confirmation".into(),
                         passed: true,
                         timings: vec![value.clone()],
-                    }],
-                    thresholds,
-                )
-                .winner
-                    == "confirmation"
+                    };
+                    let decision = crate::selection::select(
+                        std::slice::from_ref(base),
+                        std::slice::from_ref(&evaluation),
+                        thresholds,
+                        mode,
+                    );
+                    crate::selection::not_selected_reason(
+                        std::slice::from_ref(base),
+                        &evaluation,
+                        thresholds,
+                        &decision,
+                        mode,
+                    )
+                }
+                _ => Some("fresh samples invalid or incomplete".into()),
             }
-            _ => false,
         };
         Self {
             original,
             candidate: measured,
-            samples: baseline.len().min(candidate.len()),
-            confirmed,
-            reason: (!confirmed)
-                .then(|| "fresh largest-size gain floors not met or samples incomplete".into()),
+            samples,
+            confidence_level: crate::selection::median_interval_parameters(baseline.len())
+                .zip(crate::selection::median_interval_parameters(
+                    candidate.len(),
+                ))
+                .map(|(b, c)| b.1.min(c.1)),
+            confirmed: reason.is_none(),
+            reason,
         }
     }
+
     pub fn incomplete(reason: String) -> Self {
         Self {
             original: None,
             candidate: None,
             samples: 0,
+            confidence_level: None,
             confirmed: false,
             reason: Some(reason),
         }

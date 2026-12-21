@@ -104,6 +104,7 @@ pub fn keys(parsed: &ParsedManifest, runtime: &str, data: Option<&str>, mode: Mo
         .collect()
 }
 pub struct Session {
+    mode: Mode,
     dir: Option<PathBuf>,
     keys: Vec<String>,
     pub hits: Vec<Option<Entry>>,
@@ -122,6 +123,7 @@ impl Session {
             .and_then(|c| directory(c.workspace));
         if dir.is_none() {
             return Self {
+                mode,
                 dir: None,
                 keys: Vec::new(),
                 hits: vec![None; parsed.manifest.candidates.len() + 1],
@@ -152,14 +154,18 @@ impl Session {
                 if bytes.len() > 32 * 1024 {
                     return None;
                 }
-                let entry: Entry = serde_json::from_slice(&bytes).ok()?;
+                let mut entry: Entry = serde_json::from_slice(&bytes).ok()?;
                 if entry.key != *key
                     || !entry.passed
                     || !valid_hash(&entry.check_digest)
                     || entry.timings.is_empty()
                     || entry.timings.len() > 3
                     || entry.samples.len() != entry.timings.len()
-                    || entry.samples.iter().any(|n| *n < 3)
+                    || entry
+                        .samples
+                        .iter()
+                        .any(|n| *n < 3 || *n > selection::MAX_PRECISE_ROUNDS)
+                    || entry.samples.last().copied().unwrap_or(0) < selection::minimum_samples(mode)
                     || entry.timings.iter().any(|t| {
                         !t.median_us.is_finite()
                             || t.median_us <= 0.
@@ -170,6 +176,11 @@ impl Session {
                 {
                     return None;
                 }
+                // Older entries keep counts separately; interval narrowness
+                // cannot substitute for measured evidence.
+                for (timing, n) in entry.timings.iter_mut().zip(&entry.samples) {
+                    timing.samples = *n;
+                }
                 // A touch implements LRU without adding arbitrary metadata to schema.
                 if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
                     let _ = f.set_modified(std::time::SystemTime::now());
@@ -177,7 +188,12 @@ impl Session {
                 Some(entry)
             })
             .collect();
-        Self { dir, keys, hits }
+        Self {
+            dir,
+            keys,
+            hits,
+            mode,
+        }
     }
     pub fn hit(&self, i: usize) -> bool {
         self.hits[i].is_some()
@@ -187,7 +203,44 @@ impl Session {
         self.hit(0) || self.hit(i)
     }
     pub fn permits_selection(&self, i: usize, m: &Measurements) -> bool {
-        !self.needs_confirmation(i) || m.cache_confirmation.as_ref().is_some_and(|c| c.confirmed)
+        !self.needs_confirmation(i)
+            || m.cache_confirmation
+                .as_ref()
+                .is_some_and(|c| c.confirmed && c.samples >= selection::minimum_samples(self.mode))
+    }
+    fn summaries(&self, i: usize, samples: &[Vec<Vec<f64>>], sizes: &[u64]) -> Vec<Timing> {
+        self.hits[i]
+            .as_ref()
+            .map(|e| e.timings.clone())
+            .unwrap_or_else(|| {
+                samples[i]
+                    .iter()
+                    .zip(sizes)
+                    .filter_map(|(v, size)| crate::execution::summarize(*size, v))
+                    .collect()
+            })
+    }
+    /// Cached hints may stop/prune planning; fresh confirmation still gates selection.
+    pub fn sampling_decided(
+        &self,
+        active: &[bool],
+        samples: &[Vec<Vec<f64>>],
+        sizes: &[u64],
+        thresholds: crate::manifest::Thresholds,
+    ) -> bool {
+        if !active[0] {
+            return false;
+        }
+        self.summaries(0, samples, sizes)
+            .last()
+            .is_some_and(|base| {
+                active.iter().enumerate().skip(1).all(|(i, yes)| {
+                    !yes || self.hit(i)
+                        || self.summaries(i, samples, sizes).last().is_some_and(|t| {
+                            selection::bounds_decided(base, t, thresholds, self.mode)
+                        })
+                })
+            })
     }
     /// Cached summaries may rank/prune work, never authorize a winner.
     pub fn confirmation_order(
@@ -200,18 +253,7 @@ impl Session {
         if !active[0] {
             return vec![];
         }
-        let timings = |i: usize| {
-            self.hits[i]
-                .as_ref()
-                .map(|e| e.timings.clone())
-                .unwrap_or_else(|| {
-                    samples[i]
-                        .iter()
-                        .zip(sizes)
-                        .filter_map(|(v, size)| crate::execution::summarize(*size, v))
-                        .collect()
-                })
-        };
+        let timings = |i| self.summaries(i, samples, sizes);
         let baseline = timings(0);
         let mut order: Vec<_> = (1..active.len())
             .filter_map(|i| {
@@ -223,7 +265,13 @@ impl Session {
                     passed: true,
                     timings: timings(i),
                 };
-                (selection::select(&baseline, std::slice::from_ref(&candidate), thresholds).winner
+                (selection::select(
+                    &baseline,
+                    std::slice::from_ref(&candidate),
+                    thresholds,
+                    self.mode,
+                )
+                .winner
                     == candidate.id)
                     .then(|| (i, candidate.timings.last().unwrap().median_us))
             })
@@ -248,11 +296,16 @@ impl Session {
             let median = if self.needs_confirmation(offset + 1) {
                 m.cache_confirmation
                     .as_ref()
-                    .filter(|c| c.confirmed)
+                    .filter(|c| c.confirmed && c.samples >= selection::minimum_samples(self.mode))
                     .and_then(|c| c.candidate.as_ref())
                     .map(|t| t.median_us)
-            } else if selection::select(original, std::slice::from_ref(evaluation), thresholds)
-                .winner
+            } else if selection::select(
+                original,
+                std::slice::from_ref(evaluation),
+                thresholds,
+                self.mode,
+            )
+            .winner
                 == evaluation.id
             {
                 evaluation.timings.last().map(|t| t.median_us)
@@ -364,8 +417,32 @@ mod tests {
     use super::*;
     use crate::report::CacheConfirmation;
     #[test]
+    fn precise_cache_confirmation_needs_eight_fresh_samples() {
+        let thresholds = crate::manifest::Thresholds::default();
+        for n in 3..8 {
+            let result = CacheConfirmation::measured(
+                1,
+                &vec![100.0; n],
+                &vec![20.0; n],
+                thresholds,
+                Mode::Precise,
+            );
+            assert!(!result.confirmed);
+            assert_eq!(result.reason, Some(format!("too few samples ({n}<8)")));
+        }
+        assert!(
+            CacheConfirmation::measured(1, &[100.0; 8], &[20.0; 8], thresholds, Mode::Precise)
+                .confirmed
+        );
+        assert!(
+            CacheConfirmation::measured(1, &[100.0; 3], &[20.0; 3], thresholds, Mode::Quick)
+                .confirmed
+        );
+    }
+    #[test]
     fn cached_finalists_require_complete_fresh_evidence_and_rank_by_it() {
         let timing = |median| Timing {
+            samples: 8,
             size: 1,
             median_us: median,
             confidence_us: selection::ConfidenceRange {
@@ -384,6 +461,7 @@ mod tests {
             })
         };
         let session = Session {
+            mode: Mode::Quick,
             dir: None,
             keys: vec![],
             hits: vec![entry(100.), entry(0.001), entry(0.002)],
@@ -418,7 +496,11 @@ mod tests {
             "original"
         );
         next.cache_confirmation = Some(CacheConfirmation::measured(
-            1, &[100.; 3], &[10.; 3], thresholds,
+            1,
+            &[100.; 3],
+            &[10.; 3],
+            thresholds,
+            Mode::Quick,
         ));
         assert_eq!(
             session
@@ -428,7 +510,11 @@ mod tests {
         );
         // Even after both confirm, use fresh medians, not the forged order.
         first.cache_confirmation = Some(CacheConfirmation::measured(
-            1, &[100.; 3], &[50.; 3], thresholds,
+            1,
+            &[100.; 3],
+            &[50.; 3],
+            thresholds,
+            Mode::Quick,
         ));
         assert_eq!(
             session
@@ -437,9 +523,17 @@ mod tests {
             "next"
         );
         // Three samples and both unchanged floors are mandatory.
-        assert!(!CacheConfirmation::measured(1, &[100.; 2], &[10.; 2], thresholds).confirmed);
-        assert!(!CacheConfirmation::measured(1, &[100.; 3], &[95.; 3], thresholds).confirmed);
-        assert!(!CacheConfirmation::measured(1, &[1.; 3], &[0.5; 3], thresholds).confirmed);
+        assert!(
+            !CacheConfirmation::measured(1, &[100.; 2], &[10.; 2], thresholds, Mode::Quick)
+                .confirmed
+        );
+        assert!(
+            !CacheConfirmation::measured(1, &[100.; 3], &[95.; 3], thresholds, Mode::Quick)
+                .confirmed
+        );
+        assert!(
+            !CacheConfirmation::measured(1, &[1.; 3], &[0.5; 3], thresholds, Mode::Quick).confirmed
+        );
         // A discarded hint is still unconfirmed, not a new measurement.
         let parsed=crate::manifest::parse(&serde_json::to_vec(&json!({"version":1,"language":"js","known_fixes":{"enabled":false},"original":{"entry":"f","code":"function f(x){return x;}"},"candidates":[{"id":"first","source":"agent","code":"function f(x){return x;}"}],"inputs":{"seed":42,"cases":[{"args":[1]}],"types":[{"type":"number","domain":"integer"}],"generated_sizes":[2,8,24]}})).unwrap()).unwrap();
         let mut report = Report::step1(&parsed, Mode::Quick);

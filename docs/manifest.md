@@ -230,14 +230,19 @@ bounded exploratory sampling. Cache remains step 5.
 Require nonempty, strictly increasing positive sizes, finite positive medians,
 finite confidence bounds `0 <= lower <= median <= upper`, and matching sizes.
 Failed/invalid/incomplete candidates cannot win. Measured execution additionally
-requires all three sizes for scaled inputs (one for unscaled inputs). Confidence
-is descriptive, not a significance gate.
+requires all three sizes for scaled inputs (one for unscaled inputs). The
+deciding-size conservative bounds must clear the floors below, with at least 8
+fresh precise samples (3 in exploratory quick mode). This heuristic is not a formal significance proof.
 
 Require both floors at the **largest size**, inclusively:
 
 ```text
 original_median - candidate_median >= original_median * min_relative_gain
 original_median - candidate_median >= min_absolute_gain_us
+
+# Also required at the deciding (largest) size:
+original_lower_bound - candidate_upper_bound >= original_lower_bound * min_relative_gain
+original_lower_bound - candidate_upper_bound >= min_absolute_gain_us
 ```
 
 A **smaller** size disqualifies only when **both** allowances are exceeded:
@@ -447,3 +452,14 @@ all variants still receive identical batches. Literal sample validation uses
 linear interval-NFA reachability (no ambiguous backtracking) and validates
 identical literals once per type. Virtual enum export/member names `__proto__`,
 `constructor` and `prototype` are refused.
+
+Deciding-size conservative bounds must clear both floors. Width alone neither
+accepts nor rejects a winner: a wide but clearly separated pair can qualify,
+while narrow overlapping intervals cannot. A 5% precision target is only an
+adaptive stopping heuristic/report label. Precise requires 8 fresh samples per
+deciding variant (otherwise `too few samples (N<8)`); quick requires 3 and remains
+exploratory. Bounds that cannot clear the floors report
+`conservative gain below the floors`. A real budget stop with missing timings
+reports `budget reached`. Smaller-size regression allowances are unchanged.
+Failure logs from CI are retained as artifacts; missing log files make the
+upload step fail explicitly.

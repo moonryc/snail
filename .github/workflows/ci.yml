@@ -34,6 +34,7 @@ jobs:
         with:
           name: rust-test-logs
           path: target/test-groups/*.log
+          if-no-files-found: error
           retention-days: 7
   postgres:
     runs-on: ubuntu-latest

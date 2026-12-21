@@ -152,11 +152,35 @@ fn nested_array_scales_and_nested_values_stay_bounded() {
 }
 
 #[test]
+fn small_helper_must_win_with_amortized_sample_work() {
+    let report=run_many_mode(
+        "function f(n){let sum=0;for(let repeat=0;repeat<20;repeat++){sum=0;for(let i=0;i<4;i++)sum+=Math.sqrt(Math.abs(n)+i);}return sum;}",
+        json!([{"id":"rewrite","code":"function f(n){let sum=0;for(let i=0;i<4;i++)sum+=Math.sqrt(Math.abs(n)+i);return sum;}","source":"agent"}]),
+        json!([{"type":"number","domain":"integer"}]),Some(json!([16,64,256])),"precise").0;
+    assert_eq!(report["decision"]["winner"], "rewrite", "{report:#}");
+    let count = report["execution"]["calibrated_iterations_per_size"][0]
+        .as_u64()
+        .unwrap();
+    let fast = report["candidates"][0]["measurements"]["timings_per_size"][0]["median_us"]
+        .as_f64()
+        .unwrap();
+    let slow = report["original_measurements"]["timings_per_size"][0]["median_us"]
+        .as_f64()
+        .unwrap();
+    eprintln!(
+        "small helper: baseline={slow:.3}us candidate={fast:.3}us calls/sample={count} candidate work/sample={:.3}us",
+        count as f64 * fast
+    );
+    assert!(count as f64 * fast >= 10.0, "{report:#}");
+    assert!(slow >= fast * 5.0, "{report:#}");
+}
+
+#[test]
 fn scalar_faster_candidate_wins_at_one_unscaled_input_size() {
     let report = run_many_mode(
-        "function f(n) { for(let i=0;i<5000;i++) Math.sqrt(i); return n; }",
-        json!([{"id":"rewrite","code":"function f(n) { return n; }","source":"agent"}]),
-        json!([{"type":"number"}]),
+        "function f(n){let sum=0;for(let repeat=0;repeat<20;repeat++){sum=0;for(let i=0;i<4;i++)sum+=Math.sqrt(Math.abs(n)+i);}return sum;}",
+        json!([{"id":"rewrite","code":"function f(n){let sum=0;for(let i=0;i<4;i++)sum+=Math.sqrt(Math.abs(n)+i);return sum;}","source":"agent"}]),
+        json!([{"type":"number","domain":"integer"}]),
         Some(json!([10, 100, 1000])),
         "precise",
     )
@@ -176,6 +200,17 @@ fn scalar_faster_candidate_wins_at_one_unscaled_input_size() {
         "positive winner test must complete"
     );
     assert_eq!(report["decision"]["winner"], "rewrite", "{report:#}");
+    let count = report["execution"]["calibrated_iterations_per_size"][0]
+        .as_u64()
+        .unwrap();
+    let fast = report["candidates"][0]["measurements"]["timings_per_size"][0]["median_us"]
+        .as_f64()
+        .unwrap();
+    eprintln!(
+        "scalar helper: calls/sample={count}, candidate={fast:.3}us, work/sample={:.3}us",
+        count as f64 * fast
+    );
+    assert!(count as f64 * fast >= 10.0, "{report:#}");
     assert_eq!(report["original_measurements"]["edge_cases_passed"], 101);
     assert_eq!(
         report["candidates"][0]["measurements"]["post_timing_checks_passed"],

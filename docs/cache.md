@@ -74,8 +74,8 @@ remain in force; cleanup is never skipped to emit an unverified winner.
 
 Cache files are editable and are not a speed authority. Imported summaries may
 order or prune candidates only. If either the candidate **or baseline** uses
-cached timing, selection requires three short fresh alternating candidate /
-baseline rounds at the largest timed size (the single point for unscaled runs),
+cached timing, selection requires at least 8 fresh alternating candidate /
+baseline measured rounds in precise, or 3 exploratory rounds in quick, at the largest timed size (the single point for unscaled runs),
 using the same gain floors. Fresh inputs and every timed outcome are checked;
 all same-context post-checks run after confirmation. Finalists are ranked by
 fresh candidate medians, never edited cache medians. Disagreement, incomplete
@@ -100,3 +100,11 @@ confirmation. Only a candidate qualifying on the imported comparison is rejected
 as `unconfirmed cached timing` when fresh confirmation fails or is incomplete.
 Virtual enum definitions and the complete generated-input contract enter cache
 identity.
+
+Calibration preserves a shared input count for every variant. The baseline
+keeps its per-mode work target (20 ms precise, 2 ms quick), while the fastest
+observed body targets a 1 ms floor,
+subject to the unchanged input-memory and slowest-variant wall caps. Two
+calibration batches are excluded from measured samples. Fresh cached-winner
+confirmation likewise calibrates two checked batches before 8–128 fresh measured pairs in precise (until a bound decision or
+budget/sample cap), or 3 in quick. Tiny helpers are not exempt from timing qualification.

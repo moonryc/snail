@@ -10,8 +10,10 @@ use std::{
 };
 
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-const ORIGINAL: &str = "function f(n) { for(let i=0;i<25000;i++) Math.sqrt(i); return n + 1; }";
-const FORMATTED: &str = "function f(n) {\n  return n + 1;\n}\n";
+const ORIGINAL: &str = "function f(n){let sum=0;for(let repeat=0;repeat<20;repeat++){sum=0;for(let i=0;i<4;i++)sum+=Math.sqrt(Math.abs(n)+i);}return sum+n+1;}";
+const CANDIDATE: &str =
+    "function f(n){let sum=0;for(let i=0;i<4;i++)sum+=Math.sqrt(Math.abs(n)+i);return sum+n+1;}";
+const FORMATTED: &str = "function f(n) {\n  let sum = 0;\n  for (let i = 0; i < 4; i++) sum += Math.sqrt(Math.abs(n) + i);\n  return sum + n + 1;\n}\n";
 fn repo(root: &Path, formatter: Option<&str>) -> std::path::PathBuf {
     let repo = root.join("repo");
     fs::create_dir_all(repo.join("src")).unwrap();
@@ -144,7 +146,7 @@ fn formatter_failure_or_broken_install_refuses_candidate_before_checks() {
         if broken {
             fs::remove_file(repo.join("node_modules/prettier/cli.cjs")).unwrap();
         }
-        let (report, output) = run(dir.path(), &repo, "function f(n){return n+1;}");
+        let (report, output) = run(dir.path(), &repo, CANDIDATE);
         let c = &report["candidates"][0];
         assert_eq!(c["formatting"]["status"], "refused", "{report:#}");
         assert_eq!(c["status"], "failed");
@@ -171,7 +173,7 @@ fn formatted_semantic_changes_still_fail_all_normal_checks() {
             "const fs=require('node:fs');if(process.argv.includes('--write'))fs.writeFileSync(process.argv.at(-1),'function f(n) { return n - 1; }\\n');",
         ),
     );
-    let (report, output) = run(dir.path(), &repo, "function f(n){return n+1;}");
+    let (report, output) = run(dir.path(), &repo, CANDIDATE);
     let c = &report["candidates"][0];
     assert_eq!(c["formatting"]["status"], "formatted");
     assert_eq!(c["status"], "failed", "{report:#}");
@@ -189,7 +191,7 @@ fn formatted_semantic_changes_still_fail_all_normal_checks() {
 fn absent_prettier_leaves_candidate_bytes_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let repo = repo(dir.path(), None);
-    let code = "function f(n){return n+1;}";
+    let code = CANDIDATE;
     let (report, output) = run(dir.path(), &repo, code);
     assert!(report["candidates"][0].get("formatting").is_none());
     assert!(
@@ -218,8 +220,8 @@ fn installed_prettier_interoperability_when_explicitly_supplied() {
     fs::create_dir(repo.join("node_modules")).unwrap();
     std::os::unix::fs::symlink(package, repo.join("node_modules/prettier")).unwrap();
     fs::write(repo.join(".prettierrc.json"), r#"{"semi":false}"#).unwrap();
-    let (report, output) = run(dir.path(), &repo, "function f(n){return n+1;}");
-    let expected = "function f(n) {\n  return n + 1\n}\n";
+    let (report, output) = run(dir.path(), &repo, CANDIDATE);
+    let expected = "function f(n) {\n  let sum = 0\n  for (let i = 0; i < 4; i++) sum += Math.sqrt(Math.abs(n) + i)\n  return sum + n + 1\n}\n";
     let c = &report["candidates"][0];
     assert_eq!(c["formatting"]["status"], "formatted", "{report:#}");
     assert_eq!(
@@ -276,8 +278,8 @@ fn reviewer_inherited_config_overrides_and_editorconfig_use_the_real_file_path()
     // Hoisted installation, matching the reviewer's subpackage regression.
     install_fixture(&parent, &package);
     fs::remove_file(repo.join(".prettierrc.json")).unwrap();
-    let (report, output) = run(dir.path(), &repo, "function f(n){return n+1;}");
-    let expected = "function f(n) {\n      return n + 1\n}\n";
+    let (report, output) = run(dir.path(), &repo, CANDIDATE);
+    let expected = "function f(n) {\n      let sum = 0\n      for (let i = 0; i < 4; i++) sum += Math.sqrt(Math.abs(n) + i)\n      return sum + n + 1\n}\n";
     assert_eq!(
         report["candidates"][0]["formatting"]["output_hash"],
         format!("{:x}", Sha256::digest(expected.as_bytes())),
@@ -297,7 +299,7 @@ fn reviewer_ignored_file_is_explicitly_skipped_and_not_a_raw_winner() {
         ),
     );
     fs::write(repo.join(".prettierignore"), "src/f.js\n").unwrap();
-    let (report, output) = run(dir.path(), &repo, "function f(n){return n+1;}");
+    let (report, output) = run(dir.path(), &repo, CANDIDATE);
     let c = &report["candidates"][0];
     assert_eq!(c["formatting"]["status"], "skipped (ignored)", "{report:#}");
     assert_eq!(c["measurements"]["timed_calls_checked"], 0);
@@ -318,7 +320,7 @@ fn reviewer_real_prettier_ignores_and_preserves_distinct_bounded_failure_diagnos
         let input = if kind == "syntax" {
             "function f(n){return ;;;;;; } broken@"
         } else {
-            "function f(n){return n+1;}"
+            CANDIDATE
         };
         if kind == "ignored" {
             fs::write(repo.join(".prettierignore"), "src/f.js\n").unwrap();
@@ -372,7 +374,7 @@ fn unsupported_parent_config_import_fails_closed_with_named_context() {
         "module.exports={semi:false};",
     )
     .unwrap();
-    let (report, output) = run(dir.path(), &repo, "function f(n){return n+1;}");
+    let (report, output) = run(dir.path(), &repo, CANDIDATE);
     let c = &report["candidates"][0];
     assert_eq!(c["formatting"]["status"], "refused", "{report:#}");
     assert!(

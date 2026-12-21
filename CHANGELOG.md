@@ -10,6 +10,17 @@
 - Add explicit `pg-template --adopt NAME` for existing idle databases owned by
   the connected role on the supplied server, with atomic marking and precise
   refusal reasons. Preserve database identity/data/settings; touch no others.
+- Require at least 8 fresh deciding samples for precise winners and precise
+  cached confirmation (quick stays exploratory at 3); report failed timing
+  predicates distinctly and count observations in each timing summary.
+
+- Require deciding-size gain floors between conservative confidence bounds;
+  interval narrowness alone cannot authorize a winner. Use up to 128 precise
+  rounds inside unchanged budgets, stopping on clear bounds or the precision
+  target; report actual fixed-n interval coverage.
+- Amortize fast candidates and cached confirmation with shared calibrated input
+  counts, without increasing memory/wall caps; align SQL final median intervals
+  with the intervals already used by adaptive stopping.
 
 - Reject indirect clock-reading temporal casts through nested/computed text,
   columns, text parameters and subqueries; retain fixed/typed temporal values
