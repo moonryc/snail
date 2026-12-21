@@ -1,6 +1,6 @@
-//! Database-scoped statistics, using the same owned scratch lifecycle as SQL.
+//! Role-scoped statistics, using the same owned scratch lifecycle as SQL.
 use super::*;
-use crate::query_count::{Counts, DatabaseCounters, StatementCount};
+use crate::query_count::{Counts, StatementCount};
 
 pub const PRELOAD_REQUIRED: &str = "pg_stat_statements must be loaded; start PostgreSQL with -c shared_preload_libraries=pg_stat_statements";
 
@@ -40,7 +40,6 @@ pub(crate) struct CountDatabase {
     role: Option<RunRole>,
     dbid: u32,
     statistics_epoch: (i64, String),
-    counter_baseline: (DatabaseCounters, Option<String>),
     pub url: String,
     pub port: u16,
 }
@@ -101,7 +100,6 @@ impl CountDatabase {
             role: None,
             dbid: 0,
             statistics_epoch: (0, String::new()),
-            counter_baseline: (DatabaseCounters::default(), None),
             url: String::new(),
             port,
         };
@@ -123,15 +121,6 @@ impl CountDatabase {
                 .map_err(|_| runtime("cannot connect to query-count clone"))?,
         );
         let monitor = self.monitor.as_mut().unwrap();
-        let version: i32 = monitor
-            .query_one("SELECT current_setting('server_version_num')::integer", &[])
-            .map_err(|_| runtime("cannot inspect PostgreSQL version"))?
-            .get(0);
-        if version < 150000 {
-            return Err(runtime(
-                "query_count needs PostgreSQL 15+ for synchronous statistics snapshots",
-            ));
-        }
         // Only the monitor disables its own statistics. Test sessions inherit the
         // server's normal tracking. No query-text subtraction or global reset.
         let track: String = monitor
@@ -181,6 +170,13 @@ impl CountDatabase {
             monitor.batch_execute(&format!("GRANT USAGE,CREATE ON SCHEMA {} TO {}; GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA {} TO {}; GRANT USAGE,SELECT,UPDATE ON ALL SEQUENCES IN SCHEMA {} TO {}",quote(&schema),quote(&role.name),quote(&schema),quote(&role.name),quote(&schema),quote(&role.name)))
                 .map_err(|_|runtime("cannot grant clone-local test privileges"))?;
         }
+        let reset_rights:bool=monitor.query_one("SELECT EXISTS(SELECT 1 FROM pg_proc WHERE proname='pg_stat_statements_reset' AND has_function_privilege($1::oid,oid,'EXECUTE'))",&[&role.id])
+            .map_err(|_|runtime("cannot inspect test-role statistics-reset permissions"))?.get(0);
+        if reset_rights {
+            return Err(runtime(
+                "run role can execute pg_stat_statements_reset; query count not trustworthy",
+            ));
+        }
         role.check_connect(self.dbid)?;
         self.url = format!(
             "postgresql://{}:{}@{host}:{}/{}?connect_timeout=2",
@@ -196,27 +192,12 @@ impl CountDatabase {
         let monitor = self.monitor.as_mut().unwrap();
         // Both the old three-argument and newer four-argument (defaulted last
         // argument) signatures support this call. Never fall back to global reset.
-        monitor.query_one("SELECT pg_stat_statements_reset(0::oid,$1::oid,0::bigint)", &[&self.dbid])
-            .map_err(|_| Error::new(ExitCode::Unsupported, "database-scoped pg_stat_statements_reset unavailable or denied; global reset and parallel fallback refused"))?;
+        monitor.query_one("SELECT pg_stat_statements_reset($1::oid,0::oid,0::bigint)", &[&self.role.as_ref().unwrap().id])
+            .map_err(|_| Error::new(ExitCode::Unsupported, "role-scoped pg_stat_statements_reset unavailable or denied; global reset refused"))?;
         self.statistics_epoch = epoch(monitor)?;
-        monitor
-            .query_one("SELECT pg_stat_force_next_flush()", &[])
-            .map_err(|_| runtime("cannot flush monitoring statistics before test"))?;
-        self.counter_baseline = database_counters(&mut self.scratch.admin, self.dbid)?;
         Ok(())
     }
     pub fn counts(&mut self) -> Result<Counts, Error> {
-        let (after, reset) = database_counters(&mut self.scratch.admin, self.dbid)?;
-        let base = &self.counter_baseline.0;
-        let counters = DatabaseCounters {
-            transactions: after.transactions.saturating_sub(base.transactions),
-            tuples_returned: after.tuples_returned.saturating_sub(base.tuples_returned),
-            tuples_fetched: after.tuples_fetched.saturating_sub(base.tuples_fetched),
-        };
-        let stable = reset == self.counter_baseline.1
-            && after.transactions >= base.transactions
-            && after.tuples_returned >= base.tuples_returned
-            && after.tuples_fetched >= base.tuples_fetched;
         let monitor_pid: i32 = self
             .monitor
             .as_mut()
@@ -243,20 +224,17 @@ impl CountDatabase {
         if epoch(monitor)? != self.statistics_epoch {
             return Err(Error::new(
                 ExitCode::Unsupported,
-                "pg_stat_statements entries were evicted or globally reset; query count incomplete",
+                "query count not trustworthy",
             ));
         }
-        let rows = monitor.query("SELECT query, calls, rows FROM pg_stat_statements WHERE dbid=$1 ORDER BY calls DESC, queryid, userid, toplevel", &[&self.dbid])
-            .map_err(|_| runtime("cannot read clone query-count statistics"))?;
+        let rows = statement_rows(monitor, self.role.as_ref().unwrap().id)?;
         if epoch(monitor)? != self.statistics_epoch {
             return Err(Error::new(
                 ExitCode::Unsupported,
-                "pg_stat_statements entries were evicted or globally reset; query count incomplete",
+                "query count not trustworthy",
             ));
         }
         let mut counts = Counts {
-            database_counters: counters,
-            trustworthy: stable,
             calls: 0,
             rows: 0,
             distinct_statements: rows.len(),
@@ -278,8 +256,6 @@ impl CountDatabase {
                 });
             }
         }
-        counts.trustworthy &= counts.database_counters.transactions
-            <= counts.calls.saturating_mul(2).saturating_add(2);
         Ok(counts)
     }
     pub fn cleanup(mut self) -> Result<(), Error> {
@@ -291,28 +267,15 @@ impl CountDatabase {
         Ok(())
     }
 }
-fn database_counters(
-    admin: &mut Client,
-    dbid: u32,
-) -> Result<(DatabaseCounters, Option<String>), Error> {
-    admin
-        .query_one("SELECT pg_stat_clear_snapshot()", &[])
-        .map_err(|_| runtime("cannot clear database statistics snapshot"))?;
-    let row=admin.query_one("SELECT xact_commit+xact_rollback,tup_returned,tup_fetched,stats_reset::text FROM pg_stat_database WHERE datid=$1",&[&dbid])
-        .map_err(|_|runtime("cannot read independent database counters"))?;
-    Ok((
-        DatabaseCounters {
-            transactions: row.get::<_, i64>(0) as u64,
-            tuples_returned: row.get::<_, i64>(1) as u64,
-            tuples_fetched: row.get::<_, i64>(2) as u64,
-        },
-        row.get(3),
-    ))
+fn statement_rows(monitor: &mut Client, role: u32) -> Result<Vec<postgres::Row>, Error> {
+    monitor.query("SELECT query,calls,rows FROM pg_stat_statements WHERE userid=$1 ORDER BY calls DESC,queryid,dbid,toplevel",&[&role])
+        .map_err(|_|runtime("cannot read role-wide query-count statistics"))
 }
 const ROLE_MARKER: &str = "snail query-count role v1";
 struct RunRole {
     admin: Client,
     name: String,
+    id: u32,
     password: String,
     cleaned: bool,
 }
@@ -345,6 +308,7 @@ impl RunRole {
         let mut role = Self {
             admin,
             name,
+            id: 0,
             password,
             cleaned: false,
         };
@@ -359,6 +323,18 @@ impl RunRole {
                 quote(&role.name)
             ))
             .map_err(|_| runtime("cannot mark query-count role for cleanup"))?;
+        role.id = role
+            .admin
+            .query_one("SELECT oid FROM pg_roles WHERE rolname=$1", &[&role.name])
+            .map_err(|_| runtime("cannot determine test-role identity"))?
+            .get(0);
+        let monitor_membership:bool=role.admin.query_one("SELECT pg_has_role($1,'pg_monitor','MEMBER') OR pg_has_role($1,'pg_read_all_stats','MEMBER') OR pg_has_role($1,current_user,'MEMBER')",&[&role.name])
+            .map_err(|_|runtime("cannot inspect test-role memberships"))?.get(0);
+        if monitor_membership {
+            return Err(runtime(
+                "run role has monitoring privileges; query count not trustworthy",
+            ));
+        }
         let version: i32 = role
             .admin
             .query_one("SELECT current_setting('server_version_num')::integer", &[])
@@ -367,7 +343,7 @@ impl RunRole {
         let unsafe_parameter = if version >= 150000 {
             role.admin
                 .query_one(
-                    "SELECT has_parameter_privilege($1,'pg_stat_statements.track','SET')",
+                    "SELECT EXISTS(SELECT 1 FROM pg_settings WHERE name IN ('pg_stat_statements.track','pg_stat_statements.track_utility','pg_stat_statements.track_planning') AND has_parameter_privilege($1,name,'SET'))",
                     &[&role.name],
                 )
                 .map_err(|_| runtime("cannot inspect statistics parameter privileges"))?
@@ -512,4 +488,73 @@ fn encode_bytes(value: &[u8]) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn role_statistics_include_every_database_not_only_the_clone() {
+        let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+            eprintln!("SKIP: explicit disposable SNAIL_TEST_PG_URL required");
+            return;
+        };
+        let config: Config = url.parse().unwrap();
+        let mut admin = config.connect(NoTls).unwrap();
+        let first = format!("count_fixture_a_{}", std::process::id());
+        let second = format!("count_fixture_b_{}", std::process::id());
+        admin
+            .batch_execute(&format!("CREATE DATABASE {first}"))
+            .unwrap();
+        admin
+            .batch_execute(&format!("CREATE DATABASE {second}"))
+            .unwrap();
+        let mut role = RunRole::create(&config).unwrap();
+        let role_id: u32 = admin
+            .query_one("SELECT oid FROM pg_roles WHERE rolname=$1", &[&role.name])
+            .unwrap()
+            .get(0);
+        admin
+            .batch_execute(&format!(
+                "GRANT CONNECT ON DATABASE {first},{second} TO {}",
+                quote(&role.name)
+            ))
+            .unwrap();
+        let mut cfg = config.clone();
+        cfg.user(&role.name).password(&role.password).dbname(&first);
+        let mut client = cfg.connect(NoTls).unwrap();
+        client.query_one("SELECT 1", &[]).unwrap();
+        drop(client);
+        cfg.dbname(&second);
+        let mut client = cfg.connect(NoTls).unwrap();
+        for _ in 0..3 {
+            client.query_one("SELECT 1", &[]).unwrap();
+        }
+        drop(client);
+        cfg = config.clone();
+        cfg.dbname(&first);
+        let mut monitor = cfg.connect(NoTls).unwrap();
+        monitor
+            .batch_execute(
+                "SET pg_stat_statements.track='none'; CREATE EXTENSION pg_stat_statements",
+            )
+            .unwrap();
+        let calls: i64 = statement_rows(&mut monitor, role_id)
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<_, i64>(1))
+            .sum();
+        drop(monitor);
+        admin
+            .batch_execute(&format!("DROP DATABASE {first}"))
+            .unwrap();
+        admin
+            .batch_execute(&format!("DROP DATABASE {second}"))
+            .unwrap();
+        role.cleanup().unwrap();
+        assert_eq!(
+            calls, 4,
+            "role-wide observations must count work in both databases"
+        );
+    }
 }

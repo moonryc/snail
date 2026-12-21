@@ -22,7 +22,7 @@ Use [`kind: "query_count"`](docs/query-count.md) to run a trusted repository tes
 against independent code copies and template database clones. Passing rewrites
 need repeatable query-call counts, a 20% reduction (configurable, minimum 10%) and
 no more than 10% extra rows. No timing verdict is used. Requires a disposable
-local PostgreSQL 15+ server with `-c shared_preload_libraries=pg_stat_statements`.
+local PostgreSQL 14+ server with `-c shared_preload_libraries=pg_stat_statements`.
 Never use a shared/dev server. Database inventory and clone-only LOGIN checks
 refuse unsafe configurations before tests run; [setup](docs/query-count.md)
 requires explicit administrator CONNECT provisioning.

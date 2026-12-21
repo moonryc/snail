@@ -6,9 +6,10 @@
   marked templates/exact-name clones. Use fresh restricted clone-only LOGIN
   credentials; refuse cross-database CONNECT or statistics-parameter SET rights,
   clean roles on errors/signals, and sweep marked inactive stale roles.
-- Cross-check statement counts against independent database transaction/tuple
-  deltas and refuse untrustworthy counts. Query-count now requires PostgreSQL 15+
-  and explicit disposable-server CONNECT provisioning, never a shared/dev server.
+- Count all database IDs for the isolated test-role identity; refuse monitoring
+  memberships, reset-function execution or tracking-parameter SET authority.
+  Reset/eviction epoch changes refuse as `query count not trustworthy`.
+  Disposable-server CONNECT provisioning is explicit, never on a shared/dev server.
 
 - Add strict `kind: "query_count"` manifests for trusted repository tests and ORM
   N+1 checks: fully copied repositories/dependencies, source-range replacements,

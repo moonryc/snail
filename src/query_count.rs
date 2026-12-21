@@ -54,16 +54,8 @@ pub(crate) struct StatementCount {
     pub calls: u64,
     pub rows: u64,
 }
-#[derive(Default, Serialize)]
-pub(crate) struct DatabaseCounters {
-    pub transactions: u64,
-    pub tuples_returned: u64,
-    pub tuples_fetched: u64,
-}
 #[derive(Serialize)]
 pub(crate) struct Counts {
-    pub database_counters: DatabaseCounters,
-    pub trustworthy: bool,
     pub calls: u64,
     pub rows: u64,
     pub distinct_statements: usize,
@@ -223,13 +215,8 @@ pub fn run(
                     manifest.timeout_s,
                 )?;
                 let counts = db.counts()?;
-                let reason = if !counts.trustworthy {
-                    Some("query count not trustworthy".into())
-                } else {
-                    reason
-                };
                 Ok(Run {
-                    passed: passed && counts.trustworthy,
+                    passed,
                     exit_code,
                     wall_ms,
                     counts,
@@ -250,12 +237,7 @@ pub fn run(
         }
         let deterministic = runs[0].counts.calls == runs[1].counts.calls;
         let passed = runs.iter().all(|r| r.passed) && deterministic;
-        let reason = if runs
-            .iter()
-            .any(|r| r.reason.as_deref() == Some("query count not trustworthy"))
-        {
-            Some("query count not trustworthy".into())
-        } else if !deterministic {
+        let reason = if !deterministic {
             Some("nondeterministic query count".into())
         } else if !passed {
             Some("test failed".into())
@@ -268,20 +250,6 @@ pub fn run(
             reason,
             runs,
         });
-    }
-    if variants[0].passed {
-        for i in 1..variants.len() {
-            if variants[i].passed
-                && variants[i]
-                    .runs
-                    .iter()
-                    .zip(&variants[0].runs)
-                    .any(|(candidate, base)| counter_mismatch(&base.counts, &candidate.counts))
-            {
-                variants[i].passed = false;
-                variants[i].reason = Some("query count not trustworthy".into());
-            }
-        }
     }
     let winner = select(&variants, manifest.min_relative_gain);
     let document = serde_json::json!({
@@ -307,17 +275,6 @@ pub fn run(
         .write_all(crate::stdout_code(code).as_bytes())
         .map_err(|e| Error::internal("cannot write stdout", e))?;
     Ok(())
-}
-fn counter_mismatch(base: &Counts, candidate: &Counts) -> bool {
-    if candidate.calls >= base.calls || base.calls == 0 {
-        return false;
-    }
-    let ratio = 2.0 * candidate.calls as f64 / base.calls as f64;
-    let b = &base.database_counters;
-    let c = &candidate.database_counters;
-    c.transactions as f64 > b.transactions as f64 * ratio + 2.0
-        && (c.tuples_returned as f64 + c.tuples_fetched as f64)
-            > (b.tuples_returned as f64 + b.tuples_fetched as f64) * ratio + 2.0
 }
 fn select(variants: &[Variant], gain: f64) -> usize {
     let base = &variants[0];
@@ -695,8 +652,6 @@ mod tests {
                     exit_code: Some(0),
                     wall_ms: 1.0,
                     counts: Counts {
-                        database_counters: DatabaseCounters::default(),
-                        trustworthy: true,
                         calls,
                         rows,
                         distinct_statements: 1,
@@ -706,30 +661,6 @@ mod tests {
                 })
                 .collect(),
         }
-    }
-    #[test]
-    fn independent_counters_reject_disproportionate_call_drops() {
-        let mut base = variant("original", 10, 10, true);
-        let mut candidate = variant("candidate", 2, 10, true);
-        base.runs[0].counts.database_counters = DatabaseCounters {
-            transactions: 11,
-            tuples_returned: 100,
-            tuples_fetched: 100,
-        };
-        candidate.runs[0].counts.database_counters = DatabaseCounters {
-            transactions: 11,
-            tuples_returned: 100,
-            tuples_fetched: 100,
-        };
-        assert!(counter_mismatch(
-            &base.runs[0].counts,
-            &candidate.runs[0].counts
-        ));
-        candidate.runs[0].counts.database_counters.transactions = 3;
-        assert!(
-            !counter_mismatch(&base.runs[0].counts, &candidate.runs[0].counts),
-            "legitimate batching may preserve tuple work"
-        );
     }
     #[test]
     fn selection_counts_not_wall_time_and_keeps_manifest_ties() {

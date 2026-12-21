@@ -295,3 +295,11 @@ in this targeted invocation), plus four pure units in 0.01 s. Signal contracts
 assert the LOGIN exists before INT/TERM and that both clone/role disappear;
 stale-role contracts retain an unmarked control role and drop marked old roles
 only after stale clone dependencies are removed.
+
+Role-wide accounting replaces the workload-dependent database-counter heuristic:
+its isolated two-database unit failed first (2 calls observed instead of 4), then
+passed in 0.35 s after filtering all database IDs by the test role's userid.
+Permissions, not inferred transaction/tuple ratios, protect tracking/reset state;
+PostgreSQL 14 remains supported. The integration matrix separately disqualifies
+tracking changes, scoped resets and cross-database work, and rejects a template
+that grants PUBLIC reset-function execution.

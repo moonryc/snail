@@ -506,54 +506,6 @@ fn query_count_refuses_login_with_connect_to_another_database() {
 }
 
 #[test]
-fn query_count_rejects_inconsistent_independent_database_counters() {
-    let _lock = server_lock();
-    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
-        eprintln!("SKIP: explicit disposable SNAIL_TEST_PG_URL required");
-        return;
-    };
-    let root = tempfile::tempdir().unwrap();
-    let repo = fixture(root.path());
-    let template = format!("snail_tpl_query_counters_{}", std::process::id());
-    import(&root.path().join("setup"), &url, &template);
-    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-    // Explicit fixture configuration: utility commands still change transaction
-    // counters even when the optional utility-statement tracker is disabled.
-    admin
-        .batch_execute("GRANT SET ON PARAMETER pg_stat_statements.track_utility TO PUBLIC")
-        .unwrap();
-    let work = root.path().join("run");
-    let mut m = manifest(&repo, &template);
-    let code=BATCH.replace("const parents =","await client.query('SET pg_stat_statements.track_utility=off'); for(let i=0;i<20;i++){await client.query('BEGIN');await client.query('COMMIT');} const parents =");
-    m["candidates"] = json!([{"id":"untracked-utilities","code":code}]);
-    let out = run(&work, Some(&url), &m);
-    admin
-        .batch_execute("REVOKE SET ON PARAMETER pg_stat_statements.track_utility FROM PUBLIC")
-        .unwrap();
-    drop(admin);
-    drop_template(&url, &template);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let report: Value =
-        serde_json::from_slice(&fs::read(work.join("report.json")).unwrap()).unwrap();
-    assert_eq!(report["decision"]["winner"], "original");
-    assert_eq!(report["variants"][1]["passed"], false);
-    assert_eq!(
-        report["variants"][1]["reason"],
-        "query count not trustworthy"
-    );
-    assert!(
-        report["variants"][1]["runs"][0]["counts"]["database_counters"]["transactions"]
-            .as_u64()
-            .unwrap()
-            >= 20
-    );
-}
-
-#[test]
 fn query_count_sweeps_only_old_marked_inactive_roles_after_clones() {
     let _lock = server_lock();
     let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
@@ -716,5 +668,78 @@ fn query_count_refuses_public_statistics_parameter_permissions() {
     assert!(
         String::from_utf8_lossy(&out.stderr)
             .contains("run role can change pg_stat_statements.track")
+    );
+}
+
+#[test]
+fn query_count_disqualifies_tracking_reset_and_cross_database_candidates() {
+    let _lock = server_lock();
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!("SKIP: explicit disposable SNAIL_TEST_PG_URL required");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let repo = fixture(root.path());
+    let template = format!("snail_tpl_query_integrity_{}", std::process::id());
+    import(&root.path().join("setup"), &url, &template);
+    let tracking=BATCH.replace("const parents =","await client.query('SET pg_stat_statements.track=none');for(let i=0;i<20;i++)await client.query('SELECT 1');await client.query('SET pg_stat_statements.track=top');const parents =");
+    let reset=BATCH.replace("const parents =","for(let i=0;i<20;i++)await client.query('SELECT 1');await client.query(\"SELECT pg_stat_statements_reset(0::oid,(SELECT oid FROM pg_database WHERE datname=current_database()),0::bigint)\");const parents =");
+    let cross=BATCH.replace("const parents =","const {Client}=require('pg');const otherUrl=new URL(process.env.DATABASE_URL);otherUrl.pathname='/postgres';const other=new Client({connectionString:otherUrl.toString()});await other.connect();try{for(let i=0;i<20;i++)await other.query('SELECT 1');}finally{await other.end();}const parents =");
+    let mut m = manifest(&repo, &template);
+    m["candidates"] = json!([{"id":"tracking-change","code":tracking},{"id":"scoped-reset","code":reset},{"id":"other-database","code":cross}]);
+    let work = root.path().join("run");
+    let out = run(&work, Some(&url), &m);
+    drop_template(&url, &template);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value =
+        serde_json::from_slice(&fs::read(work.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["decision"]["winner"], "original");
+    assert_eq!(report["variants"][0]["passed"], true);
+    for i in 1..4 {
+        assert_eq!(report["variants"][i]["passed"], false);
+    }
+}
+#[test]
+fn query_count_refuses_templates_with_public_reset_execution() {
+    let _lock = server_lock();
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!("SKIP: explicit disposable SNAIL_TEST_PG_URL required");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let repo = fixture(root.path());
+    let template = format!("snail_tpl_query_reset_acl_{}", std::process::id());
+    import(&root.path().join("setup"), &url, &template);
+    let mut cfg: postgres::Config = url.parse().unwrap();
+    cfg.dbname(&template);
+    let mut admin = cfg.connect(postgres::NoTls).unwrap();
+    admin
+        .batch_execute("CREATE EXTENSION pg_stat_statements")
+        .unwrap();
+    for row in admin
+        .query(
+            "SELECT oid::regprocedure::text FROM pg_proc WHERE proname='pg_stat_statements_reset'",
+            &[],
+        )
+        .unwrap()
+    {
+        let function: String = row.get(0);
+        admin
+            .batch_execute(&format!("GRANT EXECUTE ON FUNCTION {function} TO PUBLIC"))
+            .unwrap();
+    }
+    drop(admin);
+    let mut m = manifest(&repo, &template);
+    m["candidates"] = json!([]);
+    let out = run(&root.path().join("run"), Some(&url), &m);
+    drop_template(&url, &template);
+    assert_eq!(out.status.code(), Some(6));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("run role can execute pg_stat_statements_reset")
     );
 }
