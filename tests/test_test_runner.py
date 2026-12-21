@@ -89,3 +89,6 @@ class CiSkipPolicy(unittest.TestCase):
             else:
                 self.assertIn('--test '+target+' ',workflow)
         self.assertFalse(any(name.startswith('prettier::') for name in allowed))
+
+    def test_measurable_floor_timing_contract_is_not_parallel_safe(self):
+        self.assertNotIn('scalar_candidate_below_floors_loses_at_one_unscaled_input_size',runner.SAFE)

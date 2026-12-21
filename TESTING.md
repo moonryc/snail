@@ -336,3 +336,24 @@ had previously bypassed libtest capture via direct stderr writes; captured
 `eprintln!` now gives them per-test attribution. The older reported 12 macOS DB
 skips were therefore 21 actual skips, not 12. Main's formatter workflow already
 used `SNAIL_TEST_PRETTIER_PACKAGE`; no obsolete prefix was present there.
+
+### Concurrent clone publication and credential statements
+
+The publication-barrier unit failed before the fix because CONNECT inspection
+crossed an unfinished publisher's advisory lock. Afterward it waits until the
+clone loses PUBLIC CONNECT (0.48 s). A two-process query-count contract checks
+both invocations finish and select the batch candidate (4.08 s). Database units
+share a fixture mutex so intentional unpublished-clone states cannot interfere
+with other database fixtures.
+
+The password-statistics unit failed before client-side verifiers/utility
+suppression, then passed (0.13 s). A separate pure contract verifies CREATE ROLE
+contains a SCRAM verifier, not the plaintext password, independently of tracking
+configuration; the real-driver role unit also verifies login interoperability.
+The two new DB units and parallel integration contract have exact macOS skip
+exemptions with PostgreSQL counterpart coverage (34 exemptions total).
+
+A measurable-floor timing contract had been listed as parallel-safe and failed
+under CI contention even though the original correctly remained selected. It is
+now serialized without weakening its assertion; a runner contract failed before
+that scheduling correction. There are 19 runner contracts.

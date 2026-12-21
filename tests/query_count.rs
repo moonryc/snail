@@ -842,3 +842,49 @@ fn query_count_normal_exit_cleans_detached_children_not_unrelated_processes() {
         }
     }
 }
+
+#[test]
+fn parallel_query_count_runs_publish_restricted_clones_before_connect_checks() {
+    let _lock = server_lock();
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!("SKIP: explicit disposable SNAIL_TEST_PG_URL required");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let repo = fixture(root.path());
+    let template = format!("snail_tpl_query_parallel_{}", std::process::id());
+    import(&root.path().join("setup"), &url, &template);
+    let m = manifest(&repo, &template);
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    let barrier = std::sync::Barrier::new(3);
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            barrier.wait();
+            run(&first, Some(&url), &m)
+        });
+        let b = scope.spawn(|| {
+            barrier.wait();
+            run(&second, Some(&url), &m)
+        });
+        barrier.wait();
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    drop_template(&url, &template);
+    assert!(
+        a.status.success(),
+        "first: {}",
+        String::from_utf8_lossy(&a.stderr)
+    );
+    assert!(
+        b.status.success(),
+        "second: {}",
+        String::from_utf8_lossy(&b.stderr)
+    );
+    for work in [first, second] {
+        let report: Value =
+            serde_json::from_slice(&fs::read(work.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["decision"]["winner"], "batch");
+        assert_eq!(report["scratch_cleaned"], true);
+    }
+}

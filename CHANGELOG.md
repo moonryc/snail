@@ -2,6 +2,12 @@
 
 ## 1.4.0
 
+- Serialize clone publication and CONNECT audits with a session advisory lock so
+  parallel query-count runs do not reject each other's fresh clones.
+- Create LOGINs using client-generated SCRAM verifiers; suppress utility tracking
+  when permitted and atomically mark roles for cleanup, without plaintext SQL passwords.
+- Keep measurable-floor timing contracts out of the parallel correctness pool.
+
 - Fail CI on required test skips/ignored tests; allow only exact, explained
   database exemptions in the macOS job, with zero-skip PostgreSQL coverage.
   Attribute direct-stderr SQL fixture skips correctly instead of counting passes.

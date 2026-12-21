@@ -196,7 +196,13 @@ After all setup, snail resolves the clone's database OID and the fresh test-role
 OID, then calls `pg_stat_statements_reset(run_role_oid, 0::oid, 0::bigint)`. This
 role-scoped signature is mandatory: unavailable/denied signatures refuse with
 exit 4, **never a global reset**. Unique role IDs isolate concurrent invocations;
-variants within an invocation run serially. A missing clone OID still refuses
+variants within an invocation run serially. Clone creation plus immediate
+`REVOKE CONNECT FROM PUBLIC`, and the run-role CONNECT audit, take the same fixed
+session advisory lock in `postgres` (including when the supplied URL names a
+different maintenance database). This prevents concurrent invocations from
+observing another run's not-yet-restricted clone. Lock acquisition is bounded
+at 10 seconds; the administrative account needs CONNECT on `postgres`. The lock
+is released before running any test. A missing clone OID still refuses
 with exit 4: `the clone's dbid can't be determined`. Keep the dedicated server's
 statistics configuration stable.
 
@@ -212,6 +218,13 @@ score merely by changing the database name. The monitor resets only that unique
 role's entries, never other users' entries. Before/after snapshots of
 `pg_stat_statements_info.stats_reset` and `dealloc` must be identical; a global
 reset or eviction refuses with **`query count not trustworthy`**.
+
+Role creation sends only a client-generated SCRAM-SHA-256 verifier (using the
+PostgreSQL protocol library), never the plaintext password in SQL. When permitted,
+`SET LOCAL pg_stat_statements.track_utility=off` also excludes that administrative
+statement. Creation and cleanup marking commit atomically, so an interrupted
+creation cannot leave an unmarked committed role. The plaintext credential is
+only used for the fresh clone-role connection URL, never the report.
 
 The test role must have no `pg_monitor`/`pg_read_all_stats` or monitor-role
 membership, no parameter SET rights for statement tracking, and no EXECUTE on

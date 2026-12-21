@@ -22,6 +22,12 @@ use crate::report::{Measurements, Report};
 use crate::selection::{self, Evaluation, Timing};
 
 mod query_count_db;
+
+#[cfg(test)]
+fn database_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|error| error.into_inner())
+}
 pub(crate) use query_count_db::CountDatabase;
 pub use query_count_db::statements_loaded;
 
@@ -3294,6 +3300,7 @@ fn evaluate_queries(
 mod tests {
     #[test]
     fn adoption_state_rechecks_restrictions_while_locked() {
+        let _database_lock = super::database_test_lock();
         let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
             eprintln!("SKIP locked adoption contract: disposable server URL unset");
             return;
@@ -3830,6 +3837,7 @@ mod tests {
     }
     #[test]
     fn real_transactions_rollback_and_server_readonly() {
+        let _database_lock = super::database_test_lock();
         let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
             eprintln!("SKIP real transaction proof: SNAIL_TEST_PG_URL unset");
             return;

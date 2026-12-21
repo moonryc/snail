@@ -91,7 +91,18 @@ impl CountDatabase {
     pub fn create(url: &str, template: &str, options: RunOptions) -> Result<Self, Error> {
         let (config, host) = Self::checked_config(url, template, options)?;
         let role_config = config.clone();
-        let mut scratch = Scratch::create(config, template, None)?;
+        let mut scratch = {
+            let _publication = PublicationGuard::acquire(&role_config)?;
+            let mut scratch = Scratch::create(config, template, None)?;
+            scratch
+                .admin
+                .batch_execute(&format!(
+                    "REVOKE CONNECT ON DATABASE {} FROM PUBLIC",
+                    quote(&scratch.name)
+                ))
+                .map_err(|_| runtime("cannot restrict clone CONNECT privileges"))?;
+            scratch
+        };
         sweep_run_roles(&mut scratch.admin)?;
         let port = scratch.config.get_ports().first().copied().unwrap_or(5432);
         let mut result = Self {
@@ -157,8 +168,7 @@ impl CountDatabase {
         let role = self.role.as_mut().unwrap();
         monitor
             .batch_execute(&format!(
-                "REVOKE CONNECT ON DATABASE {} FROM PUBLIC; GRANT CONNECT ON DATABASE {} TO {}",
-                quote(&self.scratch.name),
+                "GRANT CONNECT ON DATABASE {} TO {}",
                 quote(&self.scratch.name),
                 quote(&role.name)
             ))
@@ -271,9 +281,48 @@ fn statement_rows(monitor: &mut Client, role: u32) -> Result<Vec<postgres::Row>,
     monitor.query("SELECT query,calls,rows FROM pg_stat_statements WHERE userid=$1 ORDER BY calls DESC,queryid,dbid,toplevel",&[&role])
         .map_err(|_|runtime("cannot read role-wide query-count statistics"))
 }
+// Advisory locks are database-local, so every caller uses postgres regardless of
+// the URL's maintenance database. Never hold this lock while the test executes.
+const PUBLICATION_LOCK: i64 = 0x736e61696c716370;
+struct PublicationGuard {
+    session: Client,
+}
+impl PublicationGuard {
+    fn acquire(config: &Config) -> Result<Self, Error> {
+        let mut config = config.clone();
+        config.dbname("postgres");
+        let mut session = config
+            .connect(NoTls)
+            .map_err(|_| runtime("cannot connect for clone-publication coordination"))?;
+        session
+            .batch_execute("SET statement_timeout='10s'; SET lock_timeout='0'")
+            .map_err(|_| runtime("cannot configure clone-publication coordination"))?;
+        session
+            .query_one("SELECT pg_advisory_lock($1)", &[&PUBLICATION_LOCK])
+            .map_err(|_| runtime("clone-publication lock unavailable or timed out"))?;
+        Ok(Self { session })
+    }
+}
+impl Drop for PublicationGuard {
+    fn drop(&mut self) {
+        let _ = self
+            .session
+            .query_one("SELECT pg_advisory_unlock($1)", &[&PUBLICATION_LOCK]);
+    }
+}
+
+fn role_create_statement(name: &str, password: &str) -> String {
+    let verifier = postgres_protocol::password::scram_sha_256(password.as_bytes());
+    format!(
+        "CREATE ROLE {} LOGIN PASSWORD '{}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT",
+        quote(name),
+        verifier
+    )
+}
 const ROLE_MARKER: &str = "snail query-count role v1";
 struct RunRole {
     admin: Client,
+    config: Config,
     name: String,
     id: u32,
     password: String,
@@ -303,26 +352,56 @@ impl RunRole {
         admin
             .batch_execute("SET statement_timeout='2s'; SET lock_timeout='500ms'")
             .map_err(|_| runtime("cannot configure test-role administration"))?;
-        admin.batch_execute(&format!("CREATE ROLE {} LOGIN PASSWORD '{}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT",quote(&name),password))
-            .map_err(|_|runtime("cannot create restricted query-count LOGIN role; CREATEROLE is required"))?;
+        let identity = admin
+            .query_one(
+                "SELECT current_user::regrole::oid,current_setting('server_version_num')::integer",
+                &[],
+            )
+            .map_err(|_| runtime("cannot identify test-role administrator"))?;
+        let owner: u32 = identity.get(0);
+        let version: i32 = identity.get(1);
+        let can_hide_utility: bool = if version >= 150000 {
+            admin.query_one("SELECT has_parameter_privilege(current_user,'pg_stat_statements.track_utility','SET')",&[])
+                .map_err(|_|runtime("cannot inspect role-administration tracking privileges"))?.get(0)
+        } else {
+            admin
+                .query_one("SELECT rolsuper FROM pg_roles WHERE oid=$1", &[&owner])
+                .map_err(|_| runtime("cannot inspect role-administration tracking privileges"))?
+                .get(0)
+        };
+        // Established client-side SCRAM formatting: no plaintext password enters
+        // a SQL command, even when statement/error logging cannot be disabled.
+        let role_statement = role_create_statement(&name, &password);
+        let mut transaction = admin
+            .transaction()
+            .map_err(|_| runtime("cannot begin test-role creation"))?;
+        if can_hide_utility {
+            transaction
+                .batch_execute("SET LOCAL pg_stat_statements.track_utility=off")
+                .map_err(|_| runtime("cannot suppress role-administration utility tracking"))?;
+        }
+        transaction.batch_execute(&role_statement).map_err(|_| {
+            runtime("cannot create restricted query-count LOGIN role; CREATEROLE is required")
+        })?;
+        // Mark in the same transaction so a hard interruption cannot publish an
+        // unmarked role that the conservative stale sweep would have to retain.
+        transaction
+            .batch_execute(&format!(
+                "COMMENT ON ROLE {} IS '{ROLE_MARKER} owner {owner}'",
+                quote(&name)
+            ))
+            .map_err(|_| runtime("cannot mark query-count role for cleanup"))?;
+        transaction
+            .commit()
+            .map_err(|_| runtime("cannot commit test-role creation"))?;
         let mut role = Self {
             admin,
+            config: config.clone(),
             name,
             id: 0,
             password,
             cleaned: false,
         };
-        let owner: u32 = role
-            .admin
-            .query_one("SELECT current_user::regrole::oid", &[])
-            .map_err(|_| runtime("cannot identify test-role administrator"))?
-            .get(0);
-        role.admin
-            .batch_execute(&format!(
-                "COMMENT ON ROLE {} IS '{ROLE_MARKER} owner {owner}'",
-                quote(&role.name)
-            ))
-            .map_err(|_| runtime("cannot mark query-count role for cleanup"))?;
         role.id = role
             .admin
             .query_one("SELECT oid FROM pg_roles WHERE rolname=$1", &[&role.name])
@@ -335,11 +414,6 @@ impl RunRole {
                 "run role has monitoring privileges; query count not trustworthy",
             ));
         }
-        let version: i32 = role
-            .admin
-            .query_one("SELECT current_setting('server_version_num')::integer", &[])
-            .map_err(|_| runtime("cannot inspect statistics parameter privileges"))?
-            .get(0);
         let unsafe_parameter = if version >= 150000 {
             role.admin
                 .query_one(
@@ -360,6 +434,7 @@ impl RunRole {
         Ok(role)
     }
     fn check_connect(&mut self, clone: u32) -> Result<(), Error> {
+        let _publication = PublicationGuard::acquire(&self.config)?;
         let other:bool=self.admin.query_one("SELECT EXISTS(SELECT 1 FROM pg_database WHERE oid<>$2 AND has_database_privilege($1,oid,'CONNECT'))",&[&self.name,&clone])
             .map_err(|_|runtime("cannot inspect test-role CONNECT privileges"))?.get(0);
         if other {
@@ -494,7 +569,106 @@ fn encode_bytes(value: &[u8]) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn role_statement_contains_a_scram_verifier_not_the_plain_password() {
+        let password = "fixture-password-only";
+        let statement = role_create_statement("fixture_role", password);
+        assert!(statement.contains("PASSWORD 'SCRAM-SHA-256$"));
+        assert!(!statement.contains(password));
+    }
+    #[test]
+    fn connect_checks_wait_for_clone_publication() {
+        let _database_lock = super::super::database_test_lock();
+        let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+            eprintln!("SKIP: explicit disposable SNAIL_TEST_PG_URL required");
+            return;
+        };
+        let config: Config = url.parse().unwrap();
+        let mut admin = config.connect(NoTls).unwrap();
+        let mut role = RunRole::create(&config).unwrap();
+        let first = format!("publication_first_{}", std::process::id());
+        let second = format!("publication_second_{}", std::process::id());
+        admin
+            .batch_execute(&format!("CREATE DATABASE {first}"))
+            .unwrap();
+        admin.batch_execute(&format!("REVOKE CONNECT ON DATABASE {first} FROM PUBLIC; GRANT CONNECT ON DATABASE {first} TO {}",quote(&role.name))).unwrap();
+        let id: u32 = admin
+            .query_one("SELECT oid FROM pg_database WHERE datname=$1", &[&first])
+            .unwrap()
+            .get(0);
+        // Model a publisher while its new clone still has default PUBLIC CONNECT.
+        let key: i64 = 0x736e61696c716370;
+        admin
+            .query_one("SELECT pg_advisory_lock($1)", &[&key])
+            .unwrap();
+        admin
+            .batch_execute(&format!("CREATE DATABASE {second}"))
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = role.check_connect(id);
+            tx.send(()).unwrap();
+            (role, result)
+        });
+        let crossed_barrier = rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_ok();
+        admin
+            .batch_execute(&format!("REVOKE CONNECT ON DATABASE {second} FROM PUBLIC"))
+            .unwrap();
+        admin
+            .query_one("SELECT pg_advisory_unlock($1)", &[&key])
+            .unwrap();
+        let (mut role, result) = worker.join().unwrap();
+        admin
+            .batch_execute(&format!("DROP DATABASE {first}"))
+            .unwrap();
+        admin
+            .batch_execute(&format!("DROP DATABASE {second}"))
+            .unwrap();
+        role.cleanup().unwrap();
+        assert!(
+            !crossed_barrier,
+            "CONNECT check crossed an unfinished clone-publication barrier"
+        );
+        assert!(result.is_ok());
+    }
+    #[test]
+    fn role_administration_never_records_the_plain_password() {
+        let _database_lock = super::super::database_test_lock();
+        let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+            eprintln!("SKIP: explicit disposable SNAIL_TEST_PG_URL required");
+            return;
+        };
+        let config: Config = url.parse().unwrap();
+        let mut admin = config.connect(NoTls).unwrap();
+        admin
+            .batch_execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+            .unwrap();
+        let mut role = RunRole::create(&config).unwrap();
+        let exposed: bool = admin
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_statements WHERE position($1 in query)>0)",
+                &[&role.password],
+            )
+            .unwrap()
+            .get(0);
+        let stored: String = admin
+            .query_one(
+                "SELECT rolpassword FROM pg_authid WHERE rolname=$1",
+                &[&role.name],
+            )
+            .unwrap()
+            .get(0);
+        role.cleanup().unwrap();
+        assert!(stored.starts_with("SCRAM-SHA-256$"));
+        assert!(
+            !exposed,
+            "role administration recorded a plaintext password"
+        );
+    }
+    #[test]
     fn role_statistics_include_every_database_not_only_the_clone() {
+        let _database_lock = super::super::database_test_lock();
         let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
             eprintln!("SKIP: explicit disposable SNAIL_TEST_PG_URL required");
             return;

@@ -30,7 +30,6 @@ SAFE = {
     "explicit_marker_overrides_default_and_false_disables_scaling",
     "incomplete_baseline_always_has_calibration_or_timing_context",
     "post_timing_timeout_keeps_its_exact_size_and_case",
-    "scalar_candidate_below_floors_loses_at_one_unscaled_input_size",
     "optional_nullable_compositions_cover_null_undefined_and_missing",
     "correctness_cases_exceed_nested_array_timing_bound",
     "small_domains_and_verdict_basis_are_visible_in_summary_text",
