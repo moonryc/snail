@@ -152,7 +152,6 @@ fn discover(
 mod tests {
     use super::*;
     #[test]
-    #[cfg(target_os = "macos")]
     fn dependency_directories_are_linked_without_reading_their_contents() {
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");

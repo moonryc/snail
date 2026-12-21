@@ -93,7 +93,8 @@ comment/string/template ranges and adjacent declarations/methods are refused.
 Candidates are inner declarations, without an export or class wrapper. Copied
 replacements keep the original export or class-member context. Method
 replacements keep the method name and async modifier; method-form candidate code
-is also accepted. See [source-range shapes](manifest.md#read-only-source-ranges). Tests load the replaced file normally,
+is also accepted. Methods/candidates using `this` or `super` are refused; valid
+TS access/override modifiers are retained. See [source-range shapes](manifest.md#read-only-source-ranges). Tests load the replaced file normally,
 so their normal Node/TypeScript loader/compiler decides executable syntax.
 There are at most 16 candidates, each at most 256 KiB. IDs are unique/nonblank;
 `original` is reserved. The original code comes from the selected range.
@@ -174,7 +175,7 @@ The disposable-server guard and clone-only login add the database identity
 boundary. A tracked ORM URL naming another database must not be usable with the
 run credentials; hardcoded administrative credentials remain caller-trusted
 code and are not a reason to use a shared server.
-On Linux there is **no OS filesystem/network isolation** for this trusted-test
+On Linux, link-free runs have **no OS filesystem/network isolation** for this trusted-test
 path. Source bytes, modes, mtimes and file inventory are checked after each run;
 a detected change refuses with exit 4:
 `the test touches anything outside the workdir copy if detectable`.
