@@ -209,23 +209,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
-name = "snail"
-version = "1.3.0"
-dependencies = [
- "bytes",
- "chrono",
- "clap",
- "fallible-iterator",
- "postgres",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "signal-hook",
- "sqlparser",
- "tempfile",
-]
-
-[[package]]
 name = "colorchoice"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -864,6 +847,24 @@ name = "smallvec"
 version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+
+[[package]]
+name = "snail"
+version = "1.4.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "clap",
+ "fallible-iterator",
+ "postgres",
+ "postgres-protocol",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "signal-hook",
+ "sqlparser",
+ "tempfile",
+]
 
 [[package]]
 name = "socket2"

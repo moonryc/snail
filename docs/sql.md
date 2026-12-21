@@ -31,7 +31,8 @@ be visible to other local processes; protect your host and credentials.
 ```sh
 # Only if YOU want a local throwaway test server (not done by snail):
 docker run --rm -d --name snail-pg-test -p 55432:5432 \
-  -e POSTGRES_PASSWORD=snail_fixture_only postgres:18-bookworm
+  -e POSTGRES_PASSWORD=snail_fixture_only postgres:18-bookworm \
+  -c shared_preload_libraries=pg_stat_statements
 export PG_URL=postgres://postgres:snail_fixture_only@localhost:55432/postgres
 
 # Explicit, once per data revision. Only trusted, transaction-compatible plain
@@ -435,3 +436,11 @@ literal format and remain allowed. `allballs` is not a relative keyword.
 Fixed special temporal values `epoch`, `infinity`, `-infinity` and `allballs`
 remain allowed (case-insensitive, ignoring surrounding whitespace); they do not
 read the clock. PostgreSQL still enforces which temporal target accepts each.
+
+## Counting repository-test queries
+
+[`kind: "query_count"`](query-count.md) reuses template/clone/cleanup operations
+but runs a caller-trusted test on a code copy and counts its completed workload
+with `pg_stat_statements`. It does not use the SQL-candidate allowlist, rollback
+oracle or timing selector. Read its different trust, permission and platform
+limits before running ORM/application tests.

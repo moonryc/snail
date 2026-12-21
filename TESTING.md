@@ -106,6 +106,7 @@ Provision pinned fixtures before the full gate (test setup only):
 ```sh
 npm ci --prefix tests/tools --ignore-scripts --no-audit --no-fund
 npm ci --prefix tests/package-fixture --ignore-scripts --no-audit --no-fund
+npm ci --prefix tests/query-count-fixture --ignore-scripts --no-audit --no-fund
 export SNAIL_TEST_PRETTIER_PACKAGE="$PWD/tests/tools/node_modules/prettier"
 # Suppress default journal writes from tests that do not explicitly test logging:
 export SNAIL_USAGE_LOG=off
@@ -221,3 +222,144 @@ the two-server self-skip: 13 discovered,12 passed,1 skipped (17.624 s including 
 `TOTAL` includes the Python contracts, and every count tuple now has
 passed/failed/ignored/skipped columns. The full gate supplies both independent
 throwaway servers, so none of those contracts is skipped.
+
+## Query-count trusted-test contracts
+
+Provision `tests/query-count-fixture` with `npm ci --ignore-scripts` (test setup
+only). The primary disposable server must use
+`-c shared_preload_libraries=pg_stat_statements`; leave the second disposable
+server unpreloaded for the exact missing-preload refusal. Query-count tests are
+serial in the full gate and exercise real `pg@8.16.3` queries, never sandbox
+probes. Use `cargo test --locked --offline --test query_count -- --test-threads=1`
+for the targeted group. No runtime package installation is permitted.
+
+| Date | Type / file | Wall time | Slowest step | Lesson |
+|---|---|---|---|---|
+| 2026-12-20 | Trusted repository-test query counts, `tests/query_count.rs`, `tests/query-count-fixture` | 4 contracts, 8.56 s | N+1 matrix: 12 fresh clone/copy executions | Disable tracking only in the monitor session; scoped reset after setup means exactly 6 versus 2 calls with 10 rows each. Copy dependencies rather than link them; assert env scrubbing and source bytes/mtime/mode independently. |
+
+Follow-up targeted validation: 3 pure query-count units pass (0.01 s); the four
+real-server contracts pass in 8.88 s, including a child process killed with its
+test group, whole-file lexical refusal and copy-confined npm executable links.
+Statistics observation now refuses evictions/global resets and leftover sessions;
+setup-error cleanup uses the ordinary explicit cleanup path.
+
+First complete query-count gate: **282 discovered, 279 passed, 3 failed, 0
+ignored/skipped**, 266.724 s. The query-count group itself passed 4/4 in 8.239 s.
+Two doctor contracts exposed the added structured check and ordinary-role
+visibility of `shared_preload_libraries`; doctor now checks the extension's
+registered GUC without requiring settings-read privileges, and the structure
+assertion includes the new check. The other failure was the existing explicit
+`template has open connections` refusal during fixture import, not a candidate
+mismatch. Dedicated immutable test servers disable autovacuum at startup; no
+production idleness checks, timeouts or connection guards are relaxed. The CI
+query-count server uses the same fixture-only startup setting.
+
+Final full gate: **282 discovered, 282 passed, 0 failed, 0 ignored, 0 skipped**
+in **270.942 s** (7 Python accounting contracts, 113 Rust unit tests, 162 Rust
+integration contracts; doctests also pass). The query-count group passed 4/4 in
+8.280 s. `cargo fmt --check`, `cargo clippy --locked --offline --all-targets --
+-D warnings`, and `cargo build --locked --offline` pass. Both dedicated
+PostgreSQL containers were stopped after an independent fixture replay.
+
+| Variant | Test exits (two repeats) | Calls | Rows | Distinct statements | Selection |
+|---|---|---|---|---|---|
+| original | 0, 0 | 6, 6 | 10, 10 | 2, 2 | baseline |
+| batch | 0, 0 | 2, 2 | 10, 10 | 2, 2 | winner |
+| tie | 0, 0 | 2, 2 | 10, 10 | 2, 2 | later manifest tie |
+| broken | 1, 1 | 0, 0 | 0, 0 | 0, 0 | test failed |
+| rows | 0, 0 | 3, 3 | 110, 110 | 3, 3 | row-growth guard |
+| unstable | 0, 0 | 2, 3 | 10, 11 | 2, 3 | nondeterministic query count |
+
+## Disposable-server and clone-login contracts
+
+`tests/query_count.rs` now serializes its server-wide fixture changes. A new
+unrelated-database contract failed before the guard (exit 0 instead of 6), then
+passed in 1.08 s. The clone-only LOGIN audit failed against the old administrator
+URL, then passed in 2.00 s; the PUBLIC CONNECT refusal likewise failed before
+(exit 0 instead of 6), then passed in 1.38 s. Audits inspect role flags,
+`has_database_privilege`, parameter SET permission, fresh credentials, clone-local
+DDL and role deletion; no sandbox-escape tests are used.
+
+The fixture administrator explicitly applies `tests/query-count-fixture/provision.sql`
+to its **new disposable server** and revokes PUBLIC CONNECT on each imported
+fixture template. The evaluator never changes CONNECT on system/template/other
+databases. The ordinary-role doctor fixture explicitly grants/revokes its own
+CONNECT permission, rather than relying on PUBLIC.
+
+The independent-counter regression first selected the low-count candidate
+incorrectly, then passes after recording per-clone transaction/tuple deltas
+(2.94 s). Its explicit fixture parameter permission permits utility bookkeeping
+without statement tracking; independent counters still see 20 transactions.
+The prior 10-contract group passes in 17.02 s (one missing-secondary-server skip
+in this targeted invocation), plus four pure units in 0.01 s. Signal contracts
+assert the LOGIN exists before INT/TERM and that both clone/role disappear;
+stale-role contracts retain an unmarked control role and drop marked old roles
+only after stale clone dependencies are removed.
+
+Role-wide accounting replaces the workload-dependent database-counter heuristic:
+its isolated two-database unit failed first (2 calls observed instead of 4), then
+passed in 0.35 s after filtering all database IDs by the test role's userid.
+Permissions, not inferred transaction/tuple ratios, protect tracking/reset state;
+PostgreSQL 14 remains supported. The integration matrix separately disqualifies
+tracking changes, scoped resets and cross-database work, and rejects a template
+that grants PUBLIC reset-function execution.
+
+The timeout child contract now includes an ordinary detached grandchild. It
+failed before marker cleanup (both detached PIDs survived the process-group
+kill), explicitly removed its own leftovers, then passed in 4.26 s. Cleanup
+reports the found PIDs and a copy-local JSON record. A normal-exit contract also
+checks detached-child disqualification and leaves an unmarked control process
+untouched. Inspection uses BSD-style `ps eww -U <uid>` on macOS/Linux, never logs
+command/environment text, and fails closed if unavailable.
+
+### CI skips are explicit failures
+
+`SNAIL_CI=1 python3 scripts/test.py` fails on every self-skip or ignored test
+unless an exact target/test **and diagnostic** is listed in
+`tests/ci-skips.json`, with a reason. The macOS job selects
+`SNAIL_CI_SKIP_PROFILE=macos-without-postgres`: its 31 database-only exemptions
+are all executed by the PostgreSQL job. Formatter/package fixtures have no
+exemption. Uncaptured SKIP diagnostics, unnamed ignored summaries, and unknown
+profiles fail closed. Python contracts may not skip.
+
+The PostgreSQL job captures `--show-output` (including successful test output)
+and invokes `python3 scripts/test.py --check-log <log>`: this zero-skip checker
+also fails on ignored tests, missing summaries or failures. Both CI jobs set
+`SNAIL_CI=1`; shell pipefail preserves Cargo failures. The SQL doctor adoption
+target is included so each macOS exemption has counterpart coverage.
+
+The nine original synthetic policy contracts failed before enforcement; all
+18 runner contracts now pass. Exact-test verification exercised all 31 DB-only
+self-skips without URLs: the profile accepted each expected diagnostic, an empty
+allowlist rejected all 31, and none was counted as a pass. Nine older DB skips
+had previously bypassed libtest capture via direct stderr writes; captured
+`eprintln!` now gives them per-test attribution. The older reported 12 macOS DB
+skips were therefore 21 actual skips, not 12. Main's formatter workflow already
+used `SNAIL_TEST_PRETTIER_PACKAGE`; no obsolete prefix was present there.
+
+### Concurrent clone publication and credential statements
+
+The publication-barrier unit failed before the fix because CONNECT inspection
+crossed an unfinished publisher's advisory lock. Afterward it waits until the
+clone loses PUBLIC CONNECT (0.48 s). A two-process query-count contract checks
+both invocations finish and select the batch candidate (4.08 s). Database units
+share a fixture mutex so intentional unpublished-clone states cannot interfere
+with other database fixtures.
+
+The password-statistics unit failed before client-side verifiers/utility
+suppression, then passed (0.13 s). A separate pure contract verifies CREATE ROLE
+contains a SCRAM verifier, not the plaintext password, independently of tracking
+configuration; the real-driver role unit also verifies login interoperability.
+The two new DB units and parallel integration contract have exact macOS skip
+exemptions with PostgreSQL counterpart coverage (35 exemptions total).
+
+A measurable-floor timing contract had been listed as parallel-safe and failed
+under CI contention even though the original correctly remained selected. It is
+now serialized without weakening its assertion; a runner contract failed before
+that scheduling correction. There are 20 runner contracts.
+
+The complete gate exposed one older scratch-cleanup unit that omitted both the
+shared database-fixture mutex and a missing-URL diagnostic. It could overlap the
+publication fixture and silently count as passing on macOS. It now shares the
+mutex and reports an exact covered exemption. A failing-before runner contract
+checks PostgreSQL environment guards for captured skip diagnostics.

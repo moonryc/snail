@@ -32,3 +32,11 @@ transaction.
 Successful TS/JS evaluations print one stderr summary with verdict basis and
 scaled path (plus `memo-sensitive` when applicable); stdout still contains only
 the selected code. SQL does not print the TS/JS scaling summary; optional `--pg-progress` adds a scratch lifecycle event on stderr (also on interrupted/error runs).
+
+Query-count manifests have additional [exit-4 safety refusals](query-count.md):
+missing `db_url_env`, URL/non-clone endpoint arguments, copy failure, detected
+source changes, unavailable clone dbid or scoped statistics. Missing
+`pg_stat_statements` preload is **exit 6**, including `doctor --pg-url`; the
+diagnostic includes `-c shared_preload_libraries=pg_stat_statements`. Ordinary
+doctor check failures remain exit 7. Failed/nondeterministic variants are reported
+and cannot win; original retention is exit 0.

@@ -10,6 +10,8 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 20
     env:
+      SNAIL_CI: '1'
+      SNAIL_CI_SKIP_PROFILE: macos-without-postgres
       SNAIL_TEST_PRETTIER_PACKAGE: ${{ github.workspace }}/tests/tools/node_modules/prettier
     steps:
       - uses: actions/checkout@v4
@@ -20,6 +22,8 @@ jobs:
         run: npm ci --prefix tests/tools --ignore-scripts --no-audit --no-fund
       - name: Provision pinned package fixture (test setup only, no lifecycle scripts)
         run: npm ci --prefix tests/package-fixture --ignore-scripts --no-audit --no-fund
+      - name: Provision pinned query-count fixture (no lifecycle scripts)
+        run: npm ci --prefix tests/query-count-fixture --ignore-scripts --no-audit --no-fund
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -40,17 +44,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
-      postgres:
-        image: postgres:18-bookworm
-        env:
-          POSTGRES_PASSWORD: snail_ci_fixture_only
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 20
       postgres_other:
         image: postgres:18-bookworm
         env:
@@ -63,18 +56,44 @@ jobs:
           --health-timeout 5s
           --health-retries 20
     env:
+      SNAIL_CI: '1'
       SNAIL_TEST_PG_DIAGNOSTICS: '1'
-      SNAIL_TEST_PG_URL: postgres://postgres:snail_ci_fixture_only@localhost:5432/postgres
+      SNAIL_TEST_PG_URL: postgres://postgres:snail_ci_fixture_only@127.0.0.1:5432/postgres
       SNAIL_TEST_PG_OTHER_URL: postgres://postgres:snail_ci_fixture_only@localhost:5433/postgres
     steps:
       - uses: actions/checkout@v4
+      - name: Start disposable PostgreSQL with query statistics preloaded
+        run: >-
+          docker run --rm -d --name snail-query-count-pg
+          -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=snail_ci_fixture_only
+          postgres:18-bookworm -c shared_preload_libraries=pg_stat_statements -c autovacuum=off
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Provision pinned query-count fixture (no lifecycle scripts)
+        run: npm ci --prefix tests/query-count-fixture --ignore-scripts --no-audit --no-fund
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - run: cargo fetch --locked
+      - name: Restrict CONNECT on the new disposable server
+        run: docker exec -i snail-query-count-pg psql -U postgres -d postgres -v ON_ERROR_STOP=1 < tests/query-count-fixture/provision.sql
       - run: cargo fmt --check
       - run: cargo clippy --locked --offline --all-targets -- -D warnings
       # Seatbelt unit tests belong to the macOS job; Linux exercises SQL here.
-      - run: cargo test --locked --offline --lib sql::tests
-      - run: cargo test --locked --offline --test postgres --test postgres_review --test pg_adopt --test known_fixes --test cache -- --nocapture
+      - name: SQL unit contracts (no skips)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --offline --lib sql:: -- --show-output 2>&1 | tee target/ci-postgres-unit.log
+          python3 scripts/test.py --check-log target/ci-postgres-unit.log
+      - name: Database integration contracts (no skips)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --offline --test postgres --test postgres_review --test pg_adopt --test adoption --test known_fixes --test cache --test query_count -- --show-output 2>&1 | tee target/ci-postgres-integration.log
+          python3 scripts/test.py --check-log target/ci-postgres-integration.log
       - run: cargo build --locked --offline
+      - name: Stop disposable query-count server
+        if: always()
+        run: docker stop snail-query-count-pg
