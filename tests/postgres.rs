@@ -157,8 +157,7 @@ fn assert_no_scratch(admin: &mut Client) {
 #[test]
 fn real_postgres_contract() {
     let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
-        let _ = writeln!(
-            std::io::stderr(),
+        eprintln!(
             "SKIP PostgreSQL real-server suite: set SNAIL_TEST_PG_URL to a disposable server (CI runs it)"
         );
         return;

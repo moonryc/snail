@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "snail manifest v1",
-  "description": "Strict v1 schema with additive generator, mocks, repo and PostgreSQL fields. Runtime execution limits and cross-field validation are documented separately.",
+  "title": "snail timing manifest v1",
+  "description": "Strict timing-manifest v1 schema with additive generator, mocks, repo and PostgreSQL fields. Query-count manifests use query-count.schema.json. Runtime execution limits and cross-field validation are documented separately.",
   "type": "object",
   "additionalProperties": false,
   "properties": {

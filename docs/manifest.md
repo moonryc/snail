@@ -1,5 +1,9 @@
 # Manifest v1
 
+This page describes function/SQL timing manifests. The separate strict
+[`kind: "query_count"` manifest](query-count.md) uses a trusted repository test
+and database statistics instead of generated inputs and timing.
+
 `snail --workdir ./work [--report report.json] [--mode quick|precise]` reads one
 UTF-8 JSON object on stdin (maximum 8 MiB; excess is exit 3). Unknown fields are rejected on **every schema
 object**; test argument objects and mock return values are arbitrary JSON data.

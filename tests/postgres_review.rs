@@ -14,10 +14,7 @@ struct Fixture {
 impl Fixture {
     fn new(label: &str) -> Option<Self> {
         let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
-            let _ = writeln!(
-                std::io::stderr(),
-                "SKIP SQL review {label}: SNAIL_TEST_PG_URL unset"
-            );
+            eprintln!("SKIP SQL review {label}: SNAIL_TEST_PG_URL unset");
             return None;
         };
         let lock = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());

@@ -38,7 +38,8 @@ Port 55440 must be free; for parallel runs use another host port and the matchin
 CONTAINER_NAME="snail-example-$$"
 docker inspect "$CONTAINER_NAME" >/dev/null 2>&1 && { echo "$CONTAINER_NAME already exists; pick another name/port" >&2; exit 1; }
 docker run --rm -d --name "$CONTAINER_NAME" -p 127.0.0.1:55440:5432 \
-  -e POSTGRES_PASSWORD=snail_fixture_only postgres:18-bookworm || exit 1
+  -e POSTGRES_PASSWORD=snail_fixture_only postgres:18-bookworm \
+  -c shared_preload_libraries=pg_stat_statements || exit 1
 trap 'docker stop "$CONTAINER_NAME" >/dev/null 2>&1' EXIT
 for attempt in $(seq 1 60); do
   if docker exec "$CONTAINER_NAME" pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then break; fi
@@ -448,3 +449,11 @@ literal format and remain allowed. `allballs` is not a relative keyword.
 Fixed special temporal values `epoch`, `infinity`, `-infinity` and `allballs`
 remain allowed (case-insensitive, ignoring surrounding whitespace); they do not
 read the clock. PostgreSQL still enforces which temporal target accepts each.
+
+## Counting repository-test queries
+
+[`kind: "query_count"`](query-count.md) reuses template/clone/cleanup operations
+but runs a caller-trusted test on a code copy and counts its completed workload
+with `pg_stat_statements`. It does not use the SQL-candidate allowlist, rollback
+oracle or timing selector. Read its different trust, permission and platform
+limits before running ORM/application tests.

@@ -8,6 +8,7 @@ pub mod init;
 pub mod known_fixes;
 pub mod manifest;
 pub mod packages;
+pub mod query_count;
 pub mod report;
 pub mod selection;
 pub mod sql;

@@ -12,6 +12,9 @@ code is run. Official Node metadata and compatibility are checked, not binary
 provenance/signatures. Network access is denied by the same execution profile;
 the diagnostic attempts only a denied literal-loopback socket, with no DNS or
 successful connection. No external network is used unless `--pg-url` is explicit.
+PostgreSQL checks also inspect the statistics preload for query-count readiness
+([details](query-count.md)); reachable servers missing it return exit 6 with
+`-c shared_preload_libraries=pg_stat_statements`. Other failed checks return 7.
 PostgreSQL checks are read-only: connect and inspect the current role's CREATEDB
 or superuser bit, never create a database. The existing local-only/plaintext
 policy applies (`--pg-allow-remote-plaintext` explicitly opts into remote use).

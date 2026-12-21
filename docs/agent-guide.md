@@ -23,7 +23,8 @@ Known-fix proposals are on by default; `--known-fixes off` disables them. They p
 7. `snail doctor` checks local readiness (normally a few seconds; exit 0 = OK, 7 = a check failed). See adoption.md for probe limits.
 8. Use precise mode for decisions; selection needs ≥8 samples at the largest size, for both the baseline and the candidate. Check `decision.reason` and each `not_selected_reason` (e.g. “too few samples (N<8)”, “interval coverage below required level”, “conservative gain below the floors”); keep the original when no candidate qualifies.
 9. Manifest options (see manifest and SQL docs): `unique_by` on arrays; string `samples`/`pattern`; `enum` + virtual `imports`; `max_parameters` (default 16, max 64). SQL supports CTEs, INSERT (marked writing), date/time + JSON functions; `snail pg-template --adopt NAME`.
-10. Bugs and features: contact the snail maintainers.
+10. Query-count mode runs the repo's own test outside the sandbox and needs a disposable Postgres server started with pg_stat_statements, where every database belongs to snail; never a shared or dev server (snail refuses one with exit 6). See [query-count.md](query-count.md).
+11. Bugs and features: contact the snail maintainers.
 Full docs: [Quick start](../README.md), [manifest](manifest.md), [SQL](sql.md), [known fixes](known-fixes.md), [examples](../examples/README.md).
 More: [exit codes](exit-codes.md), [execution and limits](execution.md), [reports](report.md), [cache](cache.md), [adoption](adoption.md).
 

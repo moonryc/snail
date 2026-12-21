@@ -1,6 +1,39 @@
 # Changelog
 
-## Unreleased
+## 1.4.0
+
+- Serialize clone publication and CONNECT audits with a session advisory lock so
+  parallel query-count runs do not reject each other's fresh clones.
+- Create LOGINs using client-generated SCRAM verifiers; suppress utility tracking
+  when permitted and atomically mark roles for cleanup, without plaintext SQL passwords.
+- Keep measurable-floor timing contracts out of the parallel correctness pool.
+
+- Fail CI on required test skips/ignored tests; allow only exact, explained
+  database exemptions in the macOS job, with zero-skip PostgreSQL coverage.
+  Attribute direct-stderr SQL fixture skips correctly instead of counting passes.
+
+- Give trusted query-count tests a unique process marker; kill and report marked
+  detached descendants after exit/timeout/signals and refuse incomplete cleanup.
+
+- Refuse query-count execution unless all non-system databases are tool-owned
+  marked templates/exact-name clones. Use fresh restricted clone-only LOGIN
+  credentials; refuse cross-database CONNECT or statistics-parameter SET rights,
+  clean roles on errors/signals, and sweep marked inactive stale roles.
+- Count all database IDs for the isolated test-role identity; refuse monitoring
+  memberships, reset-function execution or tracking-parameter SET authority.
+  Reset/eviction epoch changes refuse as `query count not trustworthy`.
+  Disposable-server CONNECT provisioning is explicit, never on a shared/dev server.
+
+- Add strict `kind: "query_count"` manifests for trusted repository tests and ORM
+  N+1 checks: fully copied repositories/dependencies, source-range replacements,
+  fresh template clones, scoped `pg_stat_statements` resets, scrubbed test env,
+  process-group timeouts and macOS clone-port/write containment.
+- Require two passing runs with identical call counts; select by configurable
+  query reduction (20% default, 10% minimum) and a per-repeat row-growth guard,
+  never timing. Keep normalized statement reports only in the workdir.
+- Doctor checks the statistics preload; missing preload returns exit 6 with the
+  exact PostgreSQL startup flag. Add pinned real-driver fixtures and preloaded
+  disposable PostgreSQL CI coverage.
 
 ## 1.3.0
 

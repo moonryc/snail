@@ -12,3 +12,4 @@ __pycache__/
 
 # Local snail example workdirs
 .snail-work/
+/tests/query-count-fixture/node_modules/
