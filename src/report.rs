@@ -24,7 +24,7 @@ pub struct Report<'a> {
     pub verdict_note: Option<&'static str>,
     pub memo_sensitive: Option<bool>,
     pub candidates: Vec<CandidateReport<'a>>,
-    pub known_fixes: &'a [crate::known_fixes::RuleReport],
+    pub known_fixes: Vec<crate::known_fixes::RuleReport>,
     pub runtime_versions: RuntimeVersions<'a>,
     pub original_measurements: Measurements,
     pub execution: Option<ExecutionDetails>,
@@ -203,7 +203,7 @@ impl<'a> Report<'a> {
     }
     pub fn step1(parsed: &'a ParsedManifest, mode: Mode) -> Self {
         Self {
-            known_fixes: &parsed.known_fix_rules,
+            known_fixes: parsed.known_fix_rules.clone(),
             tool_version: env!("CARGO_PKG_VERSION"),
             manifest_hash: &parsed.hash,
             code_files: &parsed.code_files,

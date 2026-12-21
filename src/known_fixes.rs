@@ -12,6 +12,9 @@ use sqlparser::{
 };
 use std::ops::ControlFlow;
 
+mod keyset;
+pub(crate) use keyset::Preconditions as KeysetPreconditions;
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum Switch {
     On,
@@ -41,14 +44,14 @@ pub struct UniqueKey {
 }
 impl Options {
     pub fn validate(&self) -> Result<(), Error> {
-        if self.disabled_rules.len() > 4
+        if self.disabled_rules.len() > RULES.len()
             || self
                 .disabled_rules
                 .iter()
                 .any(|r| !RULES.contains(&r.as_str()))
         {
             return Err(Error::invalid(
-                "known_fixes.disabled_rules must name known rules (at most four)",
+                "known_fixes.disabled_rules must name known rules (at most five)",
             ));
         }
         if self.unique_keys.len() > 16
@@ -64,20 +67,27 @@ impl Options {
         Ok(())
     }
 }
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct RuleReport {
     pub rule: &'static str,
     pub status: &'static str,
     pub reason: String,
     pub candidate_id: Option<String>,
 }
-const RULES: [&str; 4] = ["await-loop", "batch-mock", "offset-keyset", "in-any"];
+const RULES: [&str; 5] = [
+    "await-loop",
+    "batch-mock",
+    "offset-keyset",
+    "in-any",
+    "keyset-row-compare",
+];
 pub fn generate(parsed: &mut ParsedManifest, switch: Switch) {
     // Idempotent: do not add a second copy if a library caller invokes us twice.
     if !parsed.known_fix_rules.is_empty() {
         return;
     }
     for rule in RULES {
+        let mut keyset = None;
         let proposal = if matches!(switch, Switch::Off)
             || !parsed.manifest.known_fixes.enabled
             || parsed
@@ -103,23 +113,39 @@ pub fn generate(parsed: &mut ParsedManifest, switch: Switch) {
                 "batch-mock" => js_loop(&parsed.manifest, true),
                 "offset-keyset" => offset(&parsed.manifest),
                 "in-any" => in_any(&parsed.manifest),
+                "keyset-row-compare" => {
+                    keyset::propose(&parsed.manifest).map(|(code, preconditions)| {
+                        keyset = Some(preconditions);
+                        (code, false)
+                    })
+                }
                 _ => unreachable!(),
             }
         };
         let (status, reason, candidate_id) = match proposal {
             Ok((code, packed)) => {
                 let id = format!("kf:{rule}");
+                let needs_schema = keyset.is_some();
                 parsed.manifest.candidates.push(Candidate {
                     id: id.clone(),
                     code,
                     source: Source::KnownFix,
                     sql_pack: packed,
+                    sql_keyset: keyset,
                 });
-                (
-                    "applied",
-                    "proposed; must pass ordinary candidate checks".into(),
-                    Some(id),
-                )
+                if needs_schema {
+                    (
+                        "skipped",
+                        "skipped: NOT NULL schema preconditions have not been checked".into(),
+                        None,
+                    )
+                } else {
+                    (
+                        "applied",
+                        "proposed; must pass ordinary candidate checks".into(),
+                        Some(id),
+                    )
+                }
             }
             Err(reason) => ("skipped", format!("skipped: {reason}"), None),
         };
@@ -565,7 +591,7 @@ mod tests {
         );
         generate(&mut p, Switch::Off);
         generate(&mut p, Switch::On);
-        assert_eq!(p.known_fix_rules.len(), 4);
+        assert_eq!(p.known_fix_rules.len(), 5);
         assert!(p.manifest.candidates.is_empty());
     }
 }

@@ -280,40 +280,132 @@ fn sql_rules_win_reject_false_unique_claim_and_show_first_path() {
 
 fn keyset_row_contracts(url: &str, template: &str, workdir: &std::path::Path) {
     let out = Command::new(env!("CARGO_BIN_EXE_snail"))
-        .args(["--workdir", workdir.to_str().unwrap(), "--pg-url", url,
-            "pg-template", "--template", template, "--from",
-            concat!(env!("CARGO_MANIFEST_DIR"), "/examples/known-fixes/keyset-row-compare/fixture.sql")])
-        .output().unwrap();
+        .args([
+            "--workdir",
+            workdir.to_str().unwrap(),
+            "--pg-url",
+            url,
+            "pg-template",
+            "--template",
+            template,
+            "--from",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/examples/known-fixes/keyset-row-compare/fixture.sql"
+            ),
+        ])
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{out:?}");
+    // Observed predicate equality, even with NULL data, is not a substitute
+    // for the declared NOT NULL schema contract.
+    let mut config: postgres::Config = url.parse().unwrap();
+    config.dbname(template);
+    let mut db = config.connect(postgres::NoTls).unwrap();
+    let unequal: i64 = db.query_one(
+        "SELECT count(*) FROM page_entries WHERE (a > 60 OR (a = 60 AND optional_key > 500)) IS DISTINCT FROM ((a, optional_key) > (60, 500))", &[]
+    ).unwrap().get(0);
+    assert_eq!(unequal, 0);
+    let nulls: i64 = db
+        .query_one(
+            "SELECT count(*) FROM page_entries WHERE optional_key IS NULL",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(nulls > 0);
+    drop(db);
     let mut m = example("keyset-row-compare", false);
     m["postgres"]["template"] = json!(template);
     let r = run_mode(&m, Some(url), &[], "precise");
     assert_eq!(rule(&r, "keyset-row-compare")["status"], "applied", "{r:#}");
     assert_eq!(r["decision"]["winner"], "kf:keyset-row-compare", "{r:#}");
     verified_candidate(&r, "kf:keyset-row-compare");
-    for measurements in [&r["original_measurements"], &r["candidates"][0]["measurements"]] {
+    for measurements in [
+        &r["original_measurements"],
+        &r["candidates"][0]["measurements"],
+    ] {
         let samples = measurements["samples_per_size"].as_array().unwrap();
         assert_eq!(samples.len(), 3);
         assert!(samples.iter().all(|n| n.as_u64().unwrap() >= 8));
         assert_eq!(measurements["post_timing_checks_passed"], true);
     }
     for (code, reason) in [
-        ("SELECT a, b FROM page_entries WHERE a > $1 OR (a = $1 AND b < $2) ORDER BY a, b DESC LIMIT 20", "same direction"),
-        ("SELECT a, b FROM page_entries WHERE a > $1 OR (a = $1 AND b > $2) ORDER BY b, a LIMIT 20", "ORDER BY"),
-        ("SELECT a, b FROM page_entries WHERE a > $1 OR (a = $1 AND b > $2) ORDER BY a DESC, b DESC LIMIT 20", "ORDER BY"),
-        ("SELECT a, b FROM page_entries WHERE a >= $1 OR (a = $1 AND b > $2) ORDER BY a, b LIMIT 20", "strict prefix"),
-        ("SELECT a, optional_key FROM page_entries WHERE a > $1 OR (a = $1 AND optional_key > $2) ORDER BY a, optional_key LIMIT 20", "NOT NULL"),
+        (
+            "SELECT a, b FROM page_entries WHERE a > $1 OR (a = $1 AND b < $2) ORDER BY a, b DESC LIMIT 20",
+            "same direction",
+        ),
+        (
+            "SELECT a, b FROM page_entries WHERE a > $1 OR (a = $1 AND b > $2) ORDER BY b, a LIMIT 20",
+            "ORDER BY",
+        ),
+        (
+            "SELECT a, b FROM page_entries WHERE a > $1 OR (a = $1 AND b > $2) ORDER BY a DESC, b DESC LIMIT 20",
+            "ORDER BY",
+        ),
+        (
+            "SELECT a, b FROM page_entries WHERE a >= $1 OR (a = $1 AND b > $2) ORDER BY a, b LIMIT 20",
+            "strict prefix",
+        ),
+        (
+            "SELECT a, optional_key FROM page_entries WHERE a > $1 OR (a = $1 AND optional_key > $2) ORDER BY a, optional_key LIMIT 20",
+            "NOT NULL",
+        ),
     ] {
         m["original"]["code"] = json!(code);
         let r = run(&m, Some(url), &[]);
         let entry = rule(&r, "keyset-row-compare");
         assert_eq!(entry["status"], "skipped", "{r:#}");
-        assert!(entry["reason"].as_str().unwrap().contains(reason), "{entry:#}");
+        assert!(
+            entry["reason"].as_str().unwrap().contains(reason),
+            "{entry:#}"
+        );
         assert!(entry["candidate_id"].is_null());
         assert_ne!(r["decision"]["winner"], "kf:keyset-row-compare");
         for c in r["candidates"].as_array().unwrap() {
+            assert_eq!(c["status"], "skipped");
             assert_eq!(c["measurements"]["timed_calls_checked"], 0);
+            assert_eq!(c["measurements"]["post_timing_checks_passed"], false);
         }
+    }
+    for code in [
+        "SELECT a,b FROM page_entries WHERE $1 < a OR ($1 = a AND $2 <= b) ORDER BY a,b LIMIT 20",
+        "SELECT a,b FROM page_entries WHERE a < $1 OR (a = $1 AND b < $2) ORDER BY a DESC,b DESC LIMIT 20",
+        "SELECT a,b FROM page_entries WHERE $1 > a OR ($1 = a AND $2 >= b) ORDER BY a DESC,b DESC LIMIT 20",
+    ] {
+        m["original"]["code"] = json!(code);
+        let r = run(&m, Some(url), &[]);
+        assert_eq!(rule(&r, "keyset-row-compare")["status"], "applied");
+        verified_candidate(&r, "kf:keyset-row-compare");
+        assert!(
+            r["candidates"][0]["measurements"]["edge_cases_failed"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{r:#}"
+        );
+    }
+    m["postgres"]["parameters"] = json!([{"type":"int"},{"type":"int"},{"type":"int"}]);
+    m["inputs"]["cases"] = json!([{"args":[60,500,3]}]);
+    for scale in m["postgres"]["scales"].as_array_mut().unwrap() {
+        scale["args"].as_array_mut().unwrap().push(json!(3));
+        scale["jitter"].as_array_mut().unwrap().push(json!(1));
+    }
+    for code in [
+        "SELECT a,b,c FROM page_entries WHERE a > $1 OR (a = $1 AND (b > $2 OR (b = $2 AND c >= $3))) ORDER BY a,b,c LIMIT 20",
+        "SELECT a,b,c FROM page_entries WHERE $1 > a OR ($1 = a AND $2 > b) OR ($1 = a AND $2 = b AND $3 >= c) ORDER BY a DESC,b DESC,c DESC LIMIT 20",
+    ] {
+        m["original"]["code"] = json!(code);
+        let r = run(&m, Some(url), &[]);
+        assert_eq!(rule(&r, "keyset-row-compare")["status"], "applied");
+        verified_candidate(&r, "kf:keyset-row-compare");
+        assert!(
+            r["candidates"][0]["measurements"]["edge_cases_failed"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{r:#}"
+        );
     }
     // Even observed equality on data containing NULL cannot authorize a rule
     // whose schema precondition is absent. Nullable cursor inputs alone are OK.
@@ -326,10 +418,17 @@ fn keyset_row_contracts(url: &str, template: &str, workdir: &std::path::Path) {
     m["inputs"]["cases"] = json!([{"args":[null,1]}, {"args":[60,null]}, {"args":[null,null]}]);
     let r = run(&m, Some(url), &[]);
     verified_candidate(&r, "kf:keyset-row-compare");
-    m["original"]["code"] = json!("SELECT a, optional_key FROM page_entries WHERE a > $1 OR (a = $1 AND optional_key > $2) ORDER BY a, optional_key LIMIT 20");
+    m["original"]["code"] = json!(
+        "SELECT a, optional_key FROM page_entries WHERE a > $1 OR (a = $1 AND optional_key > $2) ORDER BY a, optional_key LIMIT 20"
+    );
     let r = run(&m, Some(url), &[]);
     assert_eq!(rule(&r, "keyset-row-compare")["status"], "skipped");
-    assert!(rule(&r, "keyset-row-compare")["reason"].as_str().unwrap().contains("NOT NULL"));
+    assert!(
+        rule(&r, "keyset-row-compare")["reason"]
+            .as_str()
+            .unwrap()
+            .contains("NOT NULL")
+    );
 }
 
 #[test]

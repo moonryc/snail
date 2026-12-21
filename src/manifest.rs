@@ -52,6 +52,8 @@ pub struct Candidate {
     pub source: Source,
     #[serde(skip)]
     pub(crate) sql_pack: bool,
+    #[serde(skip)]
+    pub(crate) sql_keyset: Option<crate::known_fixes::KeysetPreconditions>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

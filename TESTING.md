@@ -98,6 +98,7 @@ and passes afterward. The original correctness failure reason remains intact.
 
 | Date | Type / file | Wall time | Slowest step | Lesson |
 |---|---|---|---|---|
+| 2026-12-21 | Keyset-row matcher and real SQL admission/selection, `src/known_fixes/keyset.rs`, `tests/known_fixes.rs` | 7 rule units 0.01 s; expanded SQL contract 45.15 s | Existing precise SQL comparison 8.43 s; new precise row win 3.82 s | Require strict prefixes, exact ordering and clone-schema NOT NULL before preparing a row proposal. Observed equality with NULL data cannot replace schema admission. Require all three sizes and >=8 samples for a precise win. |
 | 2026-12-20 | Usage-state defaults and overrides, `tests/adoption.rs` | 0.69 s targeted; full-gate adoption group 0.895 s | CLI subprocess startup | Isolate HOME, XDG_STATE_HOME and the journal override per subprocess; verify fallback, off, no-home and tool version without touching the real journal. |
 | 2026-12-20 | Migration-prefix lifecycle, `tests/postgres_review.rs`; name bounds, `src/sql.rs` | 3.48 s targeted (both prefixes, sessions and other owners) | Scratch clone creation/drop | Apply exact age/name bounds to both namespaces and keep open sessions alive; test other-owner preservation even with a superuser connection. |
 
