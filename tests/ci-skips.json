@@ -1,6 +1,6 @@
 {
   "macos-without-postgres": {
-    "reason": "The macOS timing job intentionally has no PostgreSQL fixture. The postgres job executes every listed database contract against two disposable servers and forbids skips.",
+    "reason": "Optional local profile for a macOS machine without PostgreSQL fixtures. CI does not use this profile: its macOS job runs the full strict gate with owned disposable PostgreSQL instances; Linux runs link-free SQL contracts and read-only-link platform refusals.",
     "tests": {
       "adoption::doctor_postgres_catalog_rights_on_explicit_throwaway_server": "SKIP: needs explicit throwaway SNAIL_TEST_PG_URL",
       "cache::sql_cache_invalidates_on_template_data_change": "SKIP cache SQL fixture: set SNAIL_TEST_PG_URL",

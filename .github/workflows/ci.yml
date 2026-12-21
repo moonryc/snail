@@ -11,7 +11,6 @@ jobs:
     timeout-minutes: 20
     env:
       SNAIL_CI: '1'
-      SNAIL_CI_SKIP_PROFILE: macos-without-postgres
       SNAIL_TEST_PRETTIER_PACKAGE: ${{ github.workspace }}/tests/tools/node_modules/prettier
     steps:
       - uses: actions/checkout@v4
@@ -24,6 +23,30 @@ jobs:
         run: npm ci --prefix tests/package-fixture --ignore-scripts --no-audit --no-fund
       - name: Provision pinned query-count fixture (no lifecycle scripts)
         run: npm ci --prefix tests/query-count-fixture --ignore-scripts --no-audit --no-fund
+      - name: Provision owned PostgreSQL fixtures for strict macOS coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew list postgresql@18 >/dev/null 2>&1 || brew install postgresql@18
+          pg_bin="$(brew --prefix postgresql@18)/bin"
+          echo "$pg_bin" >> "$GITHUB_PATH"
+          printf '%s\n' snail_fixture_only > "$RUNNER_TEMP/snail-pg-password"
+          mkdir -p "$RUNNER_TEMP/snail-pg-sockets"
+          for name in primary other; do
+            data="$RUNNER_TEMP/snail-pg-$name"
+            "$pg_bin/initdb" -D "$data" -U postgres --auth-host=scram-sha-256 --auth-local=trust --pwfile="$RUNNER_TEMP/snail-pg-password" > "$RUNNER_TEMP/snail-initdb-$name.log"
+            port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+            extra=""
+            if [[ "$name" == primary ]]; then extra="-c shared_preload_libraries=pg_stat_statements"; fi
+            "$pg_bin/pg_ctl" -D "$data" -l "$RUNNER_TEMP/snail-pg-$name.log" -o "-h 127.0.0.1 -p $port -k '$RUNNER_TEMP/snail-pg-sockets' -c autovacuum=off $extra" -w start
+            url="postgres://postgres:snail_fixture_only@127.0.0.1:$port/postgres"
+            if [[ "$name" == primary ]]; then
+              echo "SNAIL_TEST_PG_URL=$url" >> "$GITHUB_ENV"
+              PGPASSWORD=snail_fixture_only "$pg_bin/psql" -h 127.0.0.1 -p "$port" -U postgres -d postgres -v ON_ERROR_STOP=1 < tests/query-count-fixture/provision.sql
+            else
+              echo "SNAIL_TEST_PG_OTHER_URL=$url" >> "$GITHUB_ENV"
+            fi
+          done
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -32,6 +55,16 @@ jobs:
       - run: cargo build --locked --offline
       - run: cargo clippy --locked --offline --all-targets -- -D warnings
       - run: python3 scripts/test.py
+      - name: Stop owned macOS PostgreSQL fixtures
+        if: always()
+        shell: bash
+        run: |
+          for name in primary other; do
+            data="$RUNNER_TEMP/snail-pg-$name"
+            if [[ -f "$data/postmaster.pid" ]]; then
+              "$(brew --prefix postgresql@18)/bin/pg_ctl" -D "$data" -m fast -w stop
+            fi
+          done
       - name: Retain failed test evidence
         if: failure()
         uses: actions/upload-artifact@v4
