@@ -94,8 +94,15 @@ impl Fragment {
             method: Some(method),
         })
     }
+    pub fn validate_method_candidate(&self, candidate: &str) -> Result<(), Error> {
+        if self.method.is_some() {
+            self.replacement(candidate)?;
+        }
+        Ok(())
+    }
     pub fn replacement(&self, candidate: &str) -> Result<String, Error> {
         if let Some(method) = &self.method {
+            no_receiver(candidate)?;
             let code = if function_shape(candidate) {
                 candidate.to_owned()
             } else {
@@ -137,7 +144,18 @@ impl Fragment {
 fn method_fn(source: &str) -> Result<String, Error> {
     method(source).map(|(_, code)| code)
 }
+fn no_receiver(code: &str) -> Result<(), Error> {
+    let mask = mask_js(code).ok_or_else(invalid)?;
+    if mask
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+        .any(|token| matches!(token, "this" | "super"))
+    {
+        return Err(Error::invalid("method uses this/super: not supported yet"));
+    }
+    Ok(())
+}
 fn method(source: &str) -> Result<(Method, String), Error> {
+    no_receiver(source)?;
     let mask = mask_js(source).ok_or_else(invalid)?;
     let paren = mask.find('(').ok_or_else(invalid)?;
     let tokens = mask[..paren].split_whitespace().collect::<Vec<_>>();
@@ -149,7 +167,16 @@ fn method(source: &str) -> Result<(Method, String), Error> {
         return Err(invalid());
     };
     let modifiers = &tokens[..tokens.len() - 1];
-    let flags = modifiers.strip_prefix(&["static"]).unwrap_or(modifiers);
+    let flags = if modifiers
+        .first()
+        .is_some_and(|m| matches!(*m, "public" | "private" | "protected"))
+    {
+        &modifiers[1..]
+    } else {
+        modifiers
+    };
+    let flags = flags.strip_prefix(&["static"]).unwrap_or(flags);
+    let flags = flags.strip_prefix(&["override"]).unwrap_or(flags);
     if !matches!(flags, [] | ["async"] | ["get"] | ["set"]) {
         return Err(invalid());
     }
@@ -258,6 +285,21 @@ mod tests {
             assert_eq!(fragment.replacement(replacement).unwrap(), expected);
         }
         for (method, candidate, expected) in [
+            (
+                "public static async f(x) { return x; }",
+                "async function f(x) { return x+1; }",
+                "public static async f(x) { return x+1; }",
+            ),
+            (
+                "protected override f(x) { return x; }",
+                "function f(x) { return x+1; }",
+                "protected override f(x) { return x+1; }",
+            ),
+            (
+                "private get f() { return 1; }",
+                "function f() { return 2; }",
+                "private get f() { return 2; }",
+            ),
             (
                 "f(x) { return x; }",
                 "function f(x) { return x+1; }",

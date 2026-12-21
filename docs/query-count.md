@@ -108,7 +108,10 @@ never a test cwd and no replacement is copied back. Workdir/repo overlap is
 refused before creating the workdir. The repo must be a Git working tree:
 tracked and nonignored untracked files are obtained with `git ls-files`;
 `.git` is excluded. Ignored secrets such as `.env` are not copied. Installed `node_modules` directories are an explicit exception to ignores:
-they are **linked, not copied**, without walking or hashing their contents.
+they are **linked, not copied**, without reading or hashing file contents.
+Link metadata is inspected to reject workspace dependency symlinks that resolve
+back into repository source outside `node_modules`; the error names the package.
+Inspection follows no directory symlinks and is bounded at 1,000,000 entries.
 Optional `"link_readonly":["vendor","packages/shared-deps"]` adds other
 repo-relative dependency directories. These directories must exist inside the
 canonical repo, without traversal or `.git`. Linked roots must not overlap.
@@ -129,9 +132,11 @@ cover copied files and linked-root destination paths, not dependency content cha
 **Trust limit:** the test can read these directories and resolve their installed
 packages. They are your trusted repository dependencies, not sanitized snapshots.
 On macOS the existing trusted-test policy permits reads and denies writes to the
-linked targets; writable working data belongs in the copy. Other platforms have
-no OS write isolation: only run tests you trust not to modify source/dependencies.
-Do not treat this mode as a way to run hostile code. The same dependency-link
+linked targets; writable working data belongs in the copy. Read-only dependency
+links are refused on other platforms with exit 6 and
+`read-only dependency links need macOS`, before database setup or test execution.
+Link-free query-count runs on other platforms still have source-change detection
+only, not OS write isolation. Do not treat this mode as a way to run hostile code. The same dependency-link
 rules apply to the temporary repository tooling copy used by TS/JS `code_file`
 runs; the untrusted candidate/package allowlist is unchanged.
 

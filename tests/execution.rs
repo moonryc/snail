@@ -1155,14 +1155,32 @@ fn sample_ordinals_rotate_per_unique_array_element_and_retry() {
 #[test]
 fn originals_that_fail_every_checked_input_never_admit_a_winner() {
     for (original, candidate) in [
-        ("function f(x) { throw new Error('unavailable'); }", "function f(x) { throw new Error('unavailable'); }"),
-        ("async function f(x) { throw new Error('unavailable'); }", "async function f(x) { throw new Error('unavailable'); }"),
-        ("function f(x) { throw new Error('x'.repeat(5000)); }", "function f(x) { throw new Error('x'.repeat(5000)); }"),
+        (
+            "function f(x) { throw new Error('unavailable'); }",
+            "function f(x) { throw new Error('unavailable'); }",
+        ),
+        (
+            "async function f(x) { throw new Error('unavailable'); }",
+            "async function f(x) { throw new Error('unavailable'); }",
+        ),
+        (
+            "function f(x) { throw new Error('x'.repeat(5000)); }",
+            "function f(x) { throw new Error('x'.repeat(5000)); }",
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
-        let (_, report) = run(root.path(), &manifest(original, &[candidate], json!([{"type":"number"}])));
+        let (_, report) = run(
+            root.path(),
+            &manifest(original, &[candidate], json!([{"type":"number"}])),
+        );
         assert_eq!(report["decision"]["winner"], "original");
-        assert_eq!(report["decision"]["reason"], "original fails on all inputs: nothing to compare");
-        assert_eq!(report["candidates"][0]["measurements"]["timed_calls_checked"], 0);
+        assert_eq!(
+            report["decision"]["reason"],
+            "original fails on all inputs: nothing to compare"
+        );
+        assert_eq!(
+            report["candidates"][0]["measurements"]["timed_calls_checked"],
+            0
+        );
     }
 }

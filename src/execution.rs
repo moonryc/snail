@@ -367,7 +367,11 @@ impl Worker {
             "check" => {
                 response["checks"].as_array().is_some_and(|xs| {
                     xs.iter().all(|v| {
-                        v.as_object().is_some_and(|m| m.len() == 4)
+                        v.as_object().is_some_and(|m| m.len() == 5)
+                            && matches!(
+                                v["kind"].as_str(),
+                                Some("return" | "resolve" | "throw" | "reject" | "skipped")
+                            )
                             && v["name"].is_string()
                             && valid_hash(&v["hash"])
                             && v["preview"]
@@ -1081,6 +1085,24 @@ pub fn evaluate_cached<'a>(
     report.original_measurements.check_digest = Some(crate::diagnostics::digest(
         &serde_json::to_string(baseline).unwrap(),
     ));
+    if baseline.is_empty()
+        || baseline
+            .iter()
+            .all(|check| matches!(check["kind"].as_str(), Some("throw" | "reject")))
+    {
+        let reason = "original fails on all inputs: nothing to compare";
+        report.decision = selection::Decision::original(reason);
+        report
+            .original_measurements
+            .edge_cases_failed
+            .push(reason.into());
+        for candidate in &mut report.candidates {
+            candidate.status = "failed";
+            candidate.reason = Some(reason.into());
+            candidate.not_selected_reason = Some(reason.into());
+        }
+        return Ok(report);
+    }
     for index in 1..workers.len() {
         let candidate = &mut report.candidates[index - 1];
         if let Some(results) = &checks[index] {

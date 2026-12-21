@@ -79,10 +79,15 @@ function binding, or exactly one method of a simple named top-level class.
 and `export async function` are accepted. Export context is retained for copied
 replacements; the measured code/candidate is the inner declaration. Anonymous
 default functions get the manifest's `original.entry` name for isolated execution.
-Class methods may be static, async, getters or setters. A method is measured as
+Class methods may be static, async, getters or setters; valid TS
+`public`/`private`/`protected`/`override` modifiers are retained too.
+`readonly` is not a valid modifier on a method (function-valued class fields are
+not method ranges). A method is measured as
 an equivalent standalone function with the same name and parameters, not as an
 instance with class state. It must therefore be self-contained; surrounding
-imports, `this`, `super`, constructors and neighboring members are not supplied.
+imports, constructors and neighboring members are not supplied. A method range
+or any candidate for it that uses `this` or `super` is refused with
+`method uses this/super: not supported yet`; comments and literals do not count.
 Copied replacements restore the original method name and static/get/set context;
 a replacement declaration must keep the method name and async modifier. Simple
 method-form candidate code is also accepted for query-count replacements.
@@ -122,6 +127,10 @@ original/inputs/mocks, never the path. Inline-only manifest hashes are unchanged
   lie within its containing directory tree. A root-level `code_file` therefore
   cannot be combined with dependency links; place measured source under a separate
   source directory. See [dependency trust limits](query-count.md#copies-trusted-test-execution-and-limits).
+  Links require macOS; other platforms refuse with exit 6 and
+  `read-only dependency links need macOS`. Workspace dependency symlinks that
+  resolve into repository source outside `node_modules` are refused by package
+  name, so tests cannot silently import the real original instead of the copy.
   This does not grant dependencies to the isolated candidate sandbox; package
   imports still require the independent package allowlist. Not an SQL option.
 - `inputs.cases`: required array (may be empty). Each has required positional

@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 //! Trusted-test contracts against explicit disposable PostgreSQL servers only.
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

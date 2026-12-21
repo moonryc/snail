@@ -152,6 +152,18 @@ pub fn resolve(value: &mut Value, base: &Path) -> Result<Vec<Record>, Error> {
             )?;
         }
     }
+    if let Some(fragment) = records
+        .iter()
+        .find(|r| r.variant == "original")
+        .and_then(|r| r.fragment.as_ref())
+        && let Some(candidates) = value["candidates"].as_array()
+    {
+        for candidate in candidates {
+            if let Some(code) = candidate["code"].as_str() {
+                fragment.validate_method_candidate(code)?;
+            }
+        }
+    }
     Ok(records)
 }
 fn resolve_variant(

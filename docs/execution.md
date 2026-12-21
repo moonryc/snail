@@ -240,6 +240,8 @@ read-only links, with nearest/hoisted package lookup (including scoped packages)
 `link_readonly` adds explicit repo-relative dependency roots; discovered
 `node_modules` and explicit roots are excluded before copy limits are counted.
 Linked roots cannot contain a `code_file` or lie inside its directory tree.
+Links require macOS (exit 6 elsewhere), and repository workspace backlinks outside
+`node_modules` are refused with the dependency package name.
 Repository tool reads use the existing read-path mechanism; dependency access
 is not added to the untrusted candidate's package capabilities. See
 [the dependency trust boundary](query-count.md#copies-trusted-test-execution-and-limits).
@@ -298,6 +300,12 @@ not a semantic authority: changed behavior still fails ordinary correctness.
 External absolute configs, plugins needing child/native access, or unrepresented
 module contexts may be skipped. These checks are limited diagnostics, not a
 replacement for the target repository's full build/test gate.
+
+If every checked original input throws or rejects, no timing or winner selection
+is meaningful: the original is retained with
+`original fails on all inputs: nothing to compare`. This also covers large error
+messages whose diagnostic detail is omitted. Mixed successful/exceptional input
+sets still compare the full outcome kind, error class and message normally.
 
 ## Limits and deferred scope
 

@@ -524,7 +524,7 @@ function leaves(t,path,out) {
   } else push(out,{path,value:stringSlice(readable(t),0,200),hash:digest(t)});
 }
 function checked(name,run) {
-  if(run===null) return {name,hash:digest(null),preview:"skipped diagnostic",detail:null};
+  if(run===null) return {name,kind:'skipped',hash:digest(null),preview:"skipped diagnostic",detail:null};
   const value=outcome(run);
   const text=stringify(value);
   const detail=diagnosticName===name || text.length<=4096;
@@ -539,7 +539,7 @@ function checked(name,run) {
     }
     push(diagnosticLeaves,{path:'$.calls.length',value:S(value.calls.length)});
   }
-  return {name,hash:digestText(text),preview:stringSlice(readable(value.result[1]),0,160),detail:detail && !diagnosticName ? diagnosticLeaves : null};
+  return {name,kind:run.kind,hash:digestText(text),preview:stringSlice(readable(value.result[1]),0,160),detail:detail && !diagnosticName ? diagnosticLeaves : null};
 }
 let activeRequest=null;
 let currentCase=null;

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Refuse receiver-dependent method ranges/candidates and retain the original
+  without timing when every checked original input throws or rejects.
+- Refuse workspace dependency backlinks that could import uncopied source;
+  require macOS for read-only dependency links. Preserve valid TS method access
+  and override modifiers.
+
 - Link installed dependency directories instead of charging them to repository
   copy limits. Add `link_readonly` for additional directories, source-tree overlap
   refusals, and read-only dependency access for trusted repository tools.
