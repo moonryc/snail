@@ -2673,7 +2673,7 @@ fn evaluate_queries(
             let mut missing = Vec::new();
             for column in &preconditions.columns {
                 let not_null: bool = client.query_one(
-                    "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.' || $1) AND attname=$2 AND attnotnull AND NOT attisdropped)",
+                    "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass($1) AND attname=$2 AND attnotnull AND NOT attisdropped)",
                     &[&preconditions.table, column],
                 ).map_err(|e| runtime(pg_error(e)))?.get(0);
                 if !not_null {

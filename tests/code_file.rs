@@ -499,10 +499,17 @@ fn exported_and_single_method_ranges_resolve_to_inner_declarations() {
         "export async function f(x: number) { return x * 2; }\n",
     ] {
         fs::write(dir.path().join("source.ts"), text).unwrap();
-        let p = snail::manifest::parse_with_base(manifest("source.ts", 1, 1).to_string().as_bytes(), dir.path()).unwrap();
+        let p = snail::manifest::parse_with_base(
+            manifest("source.ts", 1, 1).to_string().as_bytes(),
+            dir.path(),
+        )
+        .unwrap();
         assert!(!p.manifest.original.code.contains("export"));
         assert!(p.manifest.original.code.contains("f"));
-        assert_eq!(p.code_files[0].file_hash, format!("{:x}", Sha256::digest(text.as_bytes())));
+        assert_eq!(
+            p.code_files[0].file_hash,
+            format!("{:x}", Sha256::digest(text.as_bytes()))
+        );
     }
     for method in [
         "f(x: number) { return x * 2; }",
@@ -514,8 +521,16 @@ fn exported_and_single_method_ranges_resolve_to_inner_declarations() {
     ] {
         let text = format!("export class C {{\n  {method}\n  other() {{ return 1; }}\n}}\n");
         fs::write(dir.path().join("source.ts"), &text).unwrap();
-        let p = snail::manifest::parse_with_base(manifest("source.ts", 2, 2).to_string().as_bytes(), dir.path()).unwrap();
-        assert!(p.manifest.original.code.contains("function f("), "{}", p.manifest.original.code);
+        let p = snail::manifest::parse_with_base(
+            manifest("source.ts", 2, 2).to_string().as_bytes(),
+            dir.path(),
+        )
+        .unwrap();
+        assert!(
+            p.manifest.original.code.contains("function f("),
+            "{}",
+            p.manifest.original.code
+        );
         assert!(!p.manifest.original.code.contains("other"));
         assert_eq!(p.code_files[0].start_line, 2);
     }
@@ -526,6 +541,13 @@ fn exported_and_single_method_ranges_resolve_to_inner_declarations() {
         ("function outer() {\n f() {}\n}\n", 2, 2),
     ] {
         fs::write(dir.path().join("source.ts"), text).unwrap();
-        assert!(snail::manifest::parse_with_base(manifest("source.ts", start, end).to_string().as_bytes(), dir.path()).is_err(), "{text}");
+        assert!(
+            snail::manifest::parse_with_base(
+                manifest("source.ts", start, end).to_string().as_bytes(),
+                dir.path()
+            )
+            .is_err(),
+            "{text}"
+        );
     }
 }

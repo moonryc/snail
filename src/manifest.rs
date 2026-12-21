@@ -23,6 +23,8 @@ pub struct Manifest {
     pub thresholds: Thresholds,
     pub repo: Option<std::path::PathBuf>,
     #[serde(default)]
+    pub link_readonly: Vec<std::path::PathBuf>,
+    #[serde(default)]
     pub packages: Vec<String>,
     #[serde(default)]
     pub mocks: Vec<Mock>,
@@ -356,6 +358,7 @@ pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedMan
 
 impl Manifest {
     pub fn validate(&self) -> Result<(), Error> {
+        crate::readonly_links::validate_paths(&self.link_readonly)?;
         crate::packages::validate_names(&self.packages, &self.language)?;
         if self.imports.len() > 32
             || (self.language == "sql" && !self.imports.is_empty())

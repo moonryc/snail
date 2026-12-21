@@ -29,6 +29,8 @@ struct Manifest {
     version: u32,
     kind: String,
     repo: PathBuf,
+    #[serde(default)]
+    link_readonly: Vec<PathBuf>,
     test_command: Vec<String>,
     db_url_env: Option<String>,
     code_file: Range,
@@ -144,11 +146,6 @@ pub fn run(
         if c.code.len() > 256 * 1024 {
             return Err(refuse("candidate exceeds 256 KiB"));
         }
-        if !crate::code_file::function_shape(&c.code) {
-            return Err(Error::invalid(
-                "candidate must contain one complete function declaration or binding",
-            ));
-        }
     }
     if let Some(repo) = repo_override {
         manifest.repo = repo.to_path_buf();
@@ -166,15 +163,16 @@ pub fn run(
             "query_count code_file.path must be repo-relative without traversal",
         ));
     }
-    let (original, _) = crate::code_file::read(&manifest.code_file, &repo, "js")?;
-    if !crate::code_file::function_shape(&original) {
-        return Err(Error::invalid(
-            "code_file range must contain one complete function declaration or binding",
-        ));
+    let (fragment, _) = crate::code_file::selection(&manifest.code_file, &repo, "js", None)?;
+    let original = &fragment.code;
+    for candidate in &manifest.candidates {
+        fragment.replacement(&candidate.code)?;
     }
+    let links =
+        crate::readonly_links::Links::new(&repo, &manifest.link_readonly, &[repo.join(relative)])?;
     let workspace = Workspace::create(workdir)?;
     workspace.validate_report_path(report)?;
-    let files = repository_files(&repo)?;
+    let files = repository_files(&repo, &links)?;
     if !files.contains(relative) {
         return Err(refuse("the repo copy fails"));
     }
@@ -198,10 +196,12 @@ pub fn run(
         for repeat in 0..2 {
             crate::sql::check_interrupted()?;
             let copy = copy_repo(&repo, &files, workspace.root(), index, repeat)?;
-            // Copy rather than link every dependency. A writable test can never
-            // follow a node_modules link back to the target repository.
+            links.install(&copy)?;
             if index != 0 {
-                let replacement = format!("{prefix}{}{suffix}", crate::stdout_code(code));
+                let replacement = format!(
+                    "{prefix}{}{suffix}",
+                    crate::stdout_code(&fragment.replacement(code)?)
+                );
                 fs::write(copy.join(relative), replacement)
                     .map_err(|_| refuse("the repo copy fails"))?;
             }
@@ -216,6 +216,7 @@ pub fn run(
                     &db.url,
                     db.port,
                     manifest.timeout_s,
+                    &links,
                 )?;
                 let counts = db.counts()?;
                 Ok(Run {
@@ -230,7 +231,7 @@ pub fn run(
             let cleanup = db.cleanup();
             cleanup?;
             runs.push(result?);
-            let unchanged = repository_files(&repo).is_ok_and(|after| {
+            let unchanged = repository_files(&repo, &links).is_ok_and(|after| {
                 after == files && fingerprint(&repo, &after).is_ok_and(|hash| hash == source_hash)
             });
             if !unchanged {
@@ -308,7 +309,10 @@ fn has_host_port(arg: &str) -> bool {
         .skip(1)
         .any(|s| s.as_bytes().first().is_some_and(u8::is_ascii_digit))
 }
-fn repository_files(repo: &Path) -> Result<BTreeSet<PathBuf>, Error> {
+fn repository_files(
+    repo: &Path,
+    links: &crate::readonly_links::Links,
+) -> Result<BTreeSet<PathBuf>, Error> {
     let output = Command::new("git")
         .args(["-C"])
         .arg(repo)
@@ -341,48 +345,14 @@ fn repository_files(repo: &Path) -> Result<BTreeSet<PathBuf>, Error> {
         if path.components().any(|p| p.as_os_str() == ".git") {
             continue;
         }
-        files.insert(path);
+        if !links.contains(&path) {
+            files.insert(path);
+        }
     }
-    add_dependencies(repo, Path::new("node_modules"), &mut files)?;
     if files.len() > 100_000 {
         return Err(refuse("the repo copy fails"));
     }
     Ok(files)
-}
-fn add_dependencies(
-    repo: &Path,
-    relative: &Path,
-    files: &mut BTreeSet<PathBuf>,
-) -> Result<(), Error> {
-    let path = repo.join(relative);
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(refuse("the repo copy fails")),
-    };
-    if metadata.file_type().is_symlink() {
-        if internal_bin_link(repo, relative) {
-            files.insert(relative.into());
-            return Ok(());
-        }
-        return Err(refuse("the repo copy fails"));
-    }
-    if metadata.is_file() {
-        files.insert(relative.into());
-    } else if metadata.is_dir() {
-        for entry in fs::read_dir(path).map_err(|_| refuse("the repo copy fails"))? {
-            let entry = entry.map_err(|_| refuse("the repo copy fails"))?;
-            if entry.file_name() != ".git" {
-                add_dependencies(repo, &relative.join(entry.file_name()), files)?;
-            }
-            if files.len() > 100_000 {
-                return Err(refuse("the repo copy fails"));
-            }
-        }
-    } else {
-        return Err(refuse("the repo copy fails"));
-    }
-    Ok(())
 }
 // Preserve npm executable links only when the relative target is a regular file
 // inside the copied dependency tree. Directory/absolute/outside links refuse.
@@ -508,6 +478,7 @@ fn execute(
     url: &str,
     port: u16,
     timeout: u64,
+    links: &crate::readonly_links::Links,
 ) -> Result<TestExecution, Error> {
     let home = copy.join(".snail-home");
     let tmp = copy.join(".snail-tmp");
@@ -524,6 +495,7 @@ fn execute(
             "(version 1)(deny default)(allow process* sysctl-read mach-lookup file-read* signal)(allow file-write* (subpath {}))(allow file-write-data (literal \"/dev/null\"))(allow network-outbound (remote tcp \"localhost:{port}\"))",
             literal(copy)
         );
+        let rules = format!("{rules}{}", links.write_denials());
         fs::write(&profile, rules).map_err(|_| refuse("the repo copy fails"))?;
         // Validate the profile without running test code or any containment probe.
         if !Command::new("/usr/bin/sandbox-exec")
