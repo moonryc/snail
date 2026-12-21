@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Link installed dependency directories instead of charging them to repository
+  copy limits. Add `link_readonly` for additional directories, source-tree overlap
+  refusals, and read-only dependency access for trusted repository tools.
+- Accept exported function/binding ranges and exactly one class method, including
+  static/async/get/set forms; retain export/class context in copied replacements.
+- Clarify the conservative NOT NULL policy and resolve keyset tables through the
+  same search path as the measured query.
+
 - Add `kf:keyset-row-compare` for two- and three-column SQL cursor OR chains,
   including mirrored and inclusive-final comparisons. Require matching ORDER BY
   columns/directions and clone-schema NOT NULL constraints; explain every skip.

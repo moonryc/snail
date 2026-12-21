@@ -237,13 +237,19 @@ inside/overlapping it, including symlinks, **exit 2 before creating that workdir
 Copy regular files **once**, skipping `.git`, `node_modules`, `target`, `dist`,
 `.next`, symlinks; 10000 entries / 32 MiB and shared deadline. Dependencies are
 read-only links, with nearest/hoisted package lookup (including scoped packages).
+`link_readonly` adds explicit repo-relative dependency roots; discovered
+`node_modules` and explicit roots are excluded before copy limits are counted.
+Linked roots cannot contain a `code_file` or lie inside its directory tree.
+Repository tool reads use the existing read-path mechanism; dependency access
+is not added to the untrusted candidate's package capabilities. See
+[the dependency trust boundary](query-count.md#copies-trusted-test-execution-and-limits).
 Copy limits, missing/broken tools, unusable config, ignored files and timeouts
 are explicit **skipped infrastructure** for diagnostic checks. Pre-formatting
 with a detected Prettier is mandatory: failure to copy/run/format refuses the
 candidate (never silently evaluates the unformatted code). No installs,
 downloads, npm scripts or writes to the original.
 
-Locate the original snippet within a copied JS/TS source file and replace only
+Locate the original selected snippet within a copied JS/TS source file and replace only
 that snippet, preserving path/globs/module context. If not locatable, use a
 `src/snail-candidate` fallback (`.ts` for TS repos, otherwise `.js`); this is not
 a reconstruction of an unknown integration context. Compare each candidate to

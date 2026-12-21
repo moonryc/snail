@@ -144,7 +144,8 @@ the final column may be inclusive: `a > $1 OR (a = $1 AND b >= $2)` becomes
 `(a, b) >= ($1, $2)`, not a chain beginning with `a >= $1`.
 
 Every column must have an actual **NOT NULL** constraint in the template schema,
-verified on the scratch clone before preparing the proposal. No manifest
+verified on the scratch clone before preparing the proposal. The unqualified
+table name resolves through the connection's `search_path`, just like the query. No manifest
 assertion, index alone, current lack of NULLs, or observed output equality can
 substitute for that constraint. This is a conservative policy choice: the recognized row comparison and OR
 chain are also equivalent with nullable columns under SQL three-valued logic.

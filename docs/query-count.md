@@ -60,7 +60,7 @@ objects must use a fixture/test layout compatible with the restricted role.
   "repo": "./fixture-repo",
   "test_command": ["node", "test.cjs"],
   "db_url_env": "DATABASE_URL",
-  "code_file": {"path": "load.cjs", "start_line": 1, "end_line": 8},
+  "code_file": {"path": "src/load.cjs", "start_line": 1, "end_line": 8},
   "candidates": [{
     "id": "batch",
     "code": "async function load(client) { const parents = (await client.query('SELECT id FROM parents ORDER BY id')).rows; return (await client.query('SELECT id, parent_id FROM children WHERE parent_id = ANY($1) ORDER BY id', [parents.map(p => p.id)])).rows; }"
@@ -77,8 +77,8 @@ snail --workdir ./count-run --pg-url "$PG_URL" --manifest count.json
 
 This is a separate strict manifest shape ([schema](query-count.schema.json));
 `language`, `original`, generated `inputs`, packages, known fixes and timing
-thresholds are not accepted. Every listed field except `timeout_s` and
-`min_relative_gain` is required. Unknown fields are rejected throughout.
+thresholds are not accepted. Every listed field except `timeout_s`,
+`min_relative_gain` and `link_readonly` is required. Unknown fields are rejected throughout.
 `db_url_env` is the *name* read by the test, not a secret or existing URL: the
 parent's variable need not exist. It must be an environment identifier, not
 PATH, HOME, TMPDIR, TZ or LANG. A missing/invalid name is exit 4 with
@@ -87,9 +87,13 @@ PATH, HOME, TMPDIR, TZ or LANG. A missing/invalid name is exit 4 with
 `repo` resolves relative to the manifest directory (cwd for stdin); `--repo`
 overrides it. `code_file.path` is always repo-relative, without traversal. The
 existing 1-based inclusive range rules and **whole-file lexer** apply: a single
-complete function declaration/binding, not a class method, partial function,
-comment/string/template or adjacent statements. Candidates must also be single
-complete function declarations/bindings. Tests load the replaced file normally,
+complete function declaration/binding (including exports), or exactly one class
+method including static/async/get/set forms. Partial functions, decorators,
+comment/string/template ranges and adjacent declarations/methods are refused.
+Candidates are inner declarations, without an export or class wrapper. Copied
+replacements keep the original export or class-member context. Method
+replacements keep the method name and async modifier; method-form candidate code
+is also accepted. See [source-range shapes](manifest.md#read-only-source-ranges). Tests load the replaced file normally,
 so their normal Node/TypeScript loader/compiler decides executable syntax.
 There are at most 16 candidates, each at most 256 KiB. IDs are unique/nonblank;
 `original` is reserved. The original code comes from the selected range.
@@ -103,18 +107,34 @@ Each variant is run **twice**, each time with an independent
 never a test cwd and no replacement is copied back. Workdir/repo overlap is
 refused before creating the workdir. The repo must be a Git working tree:
 tracked and nonignored untracked files are obtained with `git ls-files`;
-`.git` is excluded. Ignored secrets such as `.env` are not copied. Root
-`node_modules` is an explicit exception to ignores: **fully copied, never
-symlinked**, including transitive dependencies. Provision it yourself first;
-snail never installs dependencies or runs install/lifecycle scripts. This uses
-more disk but prevents test writes from following dependency links into the
-original. Directory/absolute/outside symlinks (including symlink-based dependency layouts), special files,
-missing tracked files, non-UTF-8 paths, >100,000 files or >512 MiB are refused.
-Nested ignored/hoisted dependency trees outside root `node_modules` are not
-materialized automatically; arrange a self-contained installation first. Npm
-`.bin` links to regular files inside the copied dependency root are preserved
-only as relative links confined to that copy; source dependency links are never
-used by the test.
+`.git` is excluded. Ignored secrets such as `.env` are not copied. Installed `node_modules` directories are an explicit exception to ignores:
+they are **linked, not copied**, without walking or hashing their contents.
+Optional `"link_readonly":["vendor","packages/shared-deps"]` adds other
+repo-relative dependency directories. These directories must exist inside the
+canonical repo, without traversal or `.git`. Linked roots must not overlap.
+A linked directory is refused if it contains the `code_file` or lies anywhere
+within the code file's containing directory tree. In particular, a root-level
+measured file cannot coexist with dependency links; put source in a separate
+`src/` directory. These checks include canonical targets, not only path spelling.
+
+Provision dependencies yourself first; snail never installs them or runs install
+scripts. The 100,000-file / 512 MiB copy and source-fingerprint limits apply to
+**copied source files**, not linked dependencies. Directory discovery is bounded
+at 100,000 entries and 256 dependency roots; explicit directories are not walked.
+Nondependency symlinks, special files, missing tracked files and non-UTF-8 paths
+are still refused. In-tree dependency layouts may contain their own package
+links; those remain part of the caller-trusted installation. Source fingerprints
+cover copied files and linked-root identity, not dependency content changes.
+
+**Trust limit:** the test can read these directories and resolve their installed
+packages. They are your trusted repository dependencies, not sanitized snapshots.
+On macOS the existing trusted-test policy permits reads and denies writes to the
+linked targets; writable working data belongs in the copy. Other platforms have
+no OS write isolation: only run tests you trust not to modify source/dependencies.
+Do not treat this mode as a way to run hostile code. The same dependency-link
+rules apply to the temporary repository tooling copy used by TS/JS `code_file`
+runs; the untrusted candidate/package allowlist is unchanged.
+
 The copies, bounded stdout/stderr files and profiles remain in the workdir for
 inspection. Treat the entire workdir as sensitive and remove it yourself.
 

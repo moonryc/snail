@@ -479,6 +479,15 @@
         }
       },
       "description": "Virtual named enum exports, not filesystem imports; total serialized size <=64 KiB."
+    },
+    "link_readonly": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Additional repo-relative dependency directories to link for trusted repository tools. Source-directory overlap is refused."
     }
   },
   "required": [
