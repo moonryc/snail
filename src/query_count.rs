@@ -495,10 +495,26 @@ fn execute(
         // sandbox: npm/test subprocesses are explicitly permitted.
         let literal = |p: &Path| serde_json::to_string(&p.to_string_lossy()).unwrap();
         let rules = format!(
-            "(version 1)(deny default)(allow process* sysctl-read mach-lookup file-read* signal)(allow file-write* (subpath {}))(allow file-write-data (literal \"/dev/null\"))(allow network-outbound (remote ip \"127.0.0.1:{port}\") (remote ip \"[::1]:{port}\"))",
+            "(version 1)(deny default)(allow process* sysctl-read mach-lookup file-read* signal)(allow file-write* (subpath {}))(allow file-write-data (literal \"/dev/null\"))(allow network-outbound (remote tcp \"localhost:{port}\"))",
             literal(copy)
         );
         fs::write(&profile, rules).map_err(|_| refuse("the repo copy fails"))?;
+        // Validate the profile without running test code or any containment probe.
+        if !Command::new("/usr/bin/sandbox-exec")
+            .arg("-f")
+            .arg(&profile)
+            .arg("/usr/bin/true")
+            .env_clear()
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Err(Error::new(
+                ExitCode::RuntimeUnavailable,
+                "trusted-test Seatbelt profile unavailable",
+            ));
+        }
         let mut c = Command::new("/usr/bin/sandbox-exec");
         c.arg("-f").arg(profile).arg(&argv[0]);
         c

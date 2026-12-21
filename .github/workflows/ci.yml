@@ -20,6 +20,8 @@ jobs:
         run: npm ci --prefix tests/tools --ignore-scripts --no-audit --no-fund
       - name: Provision pinned package fixture (test setup only, no lifecycle scripts)
         run: npm ci --prefix tests/package-fixture --ignore-scripts --no-audit --no-fund
+      - name: Provision pinned query-count fixture (no lifecycle scripts)
+        run: npm ci --prefix tests/query-count-fixture --ignore-scripts --no-audit --no-fund
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -40,17 +42,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
-      postgres:
-        image: postgres:18-bookworm
-        env:
-          POSTGRES_PASSWORD: snail_ci_fixture_only
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 20
       postgres_other:
         image: postgres:18-bookworm
         env:
@@ -68,6 +59,16 @@ jobs:
       SNAIL_TEST_PG_OTHER_URL: postgres://postgres:snail_ci_fixture_only@localhost:5433/postgres
     steps:
       - uses: actions/checkout@v4
+      - name: Start disposable PostgreSQL with query statistics preloaded
+        run: >-
+          docker run --rm -d --name snail-query-count-pg
+          -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=snail_ci_fixture_only
+          postgres:18-bookworm -c shared_preload_libraries=pg_stat_statements
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Provision pinned query-count fixture (no lifecycle scripts)
+        run: npm ci --prefix tests/query-count-fixture --ignore-scripts --no-audit --no-fund
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -76,5 +77,8 @@ jobs:
       - run: cargo clippy --locked --offline --all-targets -- -D warnings
       # Seatbelt unit tests belong to the macOS job; Linux exercises SQL here.
       - run: cargo test --locked --offline --lib sql::tests
-      - run: cargo test --locked --offline --test postgres --test postgres_review --test pg_adopt --test known_fixes --test cache -- --nocapture
+      - run: cargo test --locked --offline --test postgres --test postgres_review --test pg_adopt --test known_fixes --test cache --test query_count -- --nocapture
       - run: cargo build --locked --offline
+      - name: Stop disposable query-count server
+        if: always()
+        run: docker stop snail-query-count-pg

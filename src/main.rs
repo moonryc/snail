@@ -210,8 +210,18 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
         return Err(Error::invalid("stdin exceeds 8 MiB manifest limit"));
     }
     usage.protect_sources(&input, &base);
-    if serde_json::from_slice::<serde_json::Value>(&input).is_ok_and(|v| v["kind"] == "query_count")
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&input)
+        && value["kind"] == "query_count"
     {
+        if let Some(path) = value["code_file"]["path"].as_str() {
+            let repo = cli
+                .repo
+                .clone()
+                .or_else(|| value["repo"].as_str().map(PathBuf::from));
+            if let Some(repo) = repo {
+                usage.protect_path(&base.join(repo).join(path));
+            }
+        }
         return snail::query_count::run(
             &input,
             &base,

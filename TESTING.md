@@ -106,6 +106,7 @@ Provision pinned fixtures before the full gate (test setup only):
 ```sh
 npm ci --prefix tests/tools --ignore-scripts --no-audit --no-fund
 npm ci --prefix tests/package-fixture --ignore-scripts --no-audit --no-fund
+npm ci --prefix tests/query-count-fixture --ignore-scripts --no-audit --no-fund
 export SNAIL_TEST_PRETTIER_PACKAGE="$PWD/tests/tools/node_modules/prettier"
 # Suppress default journal writes from tests that do not explicitly test logging:
 export SNAIL_USAGE_LOG=off
@@ -221,3 +222,17 @@ the two-server self-skip: 13 discovered,12 passed,1 skipped (17.624 s including 
 `TOTAL` includes the Python contracts, and every count tuple now has
 passed/failed/ignored/skipped columns. The full gate supplies both independent
 throwaway servers, so none of those contracts is skipped.
+
+## Query-count trusted-test contracts
+
+Provision `tests/query-count-fixture` with `npm ci --ignore-scripts` (test setup
+only). The primary disposable server must use
+`-c shared_preload_libraries=pg_stat_statements`; leave the second disposable
+server unpreloaded for the exact missing-preload refusal. Query-count tests are
+serial in the full gate and exercise real `pg@8.16.3` queries, never sandbox
+probes. Use `cargo test --locked --offline --test query_count -- --test-threads=1`
+for the targeted group. No runtime package installation is permitted.
+
+| Date | Type / file | Wall time | Slowest step | Lesson |
+|---|---|---|---|---|
+| 2026-12-20 | Trusted repository-test query counts, `tests/query_count.rs`, `tests/query-count-fixture` | 4 contracts, 8.56 s | N+1 matrix: 12 fresh clone/copy executions | Disable tracking only in the monitor session; scoped reset after setup means exactly 6 versus 2 calls with 10 rows each. Copy dependencies rather than link them; assert env scrubbing and source bytes/mtime/mode independently. |

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Add strict `kind: "query_count"` manifests for trusted repository tests and ORM
+  N+1 checks: fully copied repositories/dependencies, source-range replacements,
+  fresh template clones, scoped `pg_stat_statements` resets, scrubbed test env,
+  process-group timeouts and macOS clone-port/write containment.
+- Require two passing runs with identical call counts; select by configurable
+  query reduction (20% default, 10% minimum) and a per-repeat row-growth guard,
+  never timing. Keep normalized statement reports only in the workdir.
+- Doctor checks the statistics preload; missing preload returns exit 6 with the
+  exact PostgreSQL startup flag. Add pinned real-driver fixtures and preloaded
+  disposable PostgreSQL CI coverage.
+
 ## 1.3.0
 
 - **Important — selection:** earlier versions could select a winner on noisy,

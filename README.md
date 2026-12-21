@@ -16,6 +16,14 @@ deterministic known-fix proposals,
 exploratory quick mode and adaptive precise timing. Candidates must pass every
 correctness check, every timed output check and post-timing checks before selection.
 
+## Query counts for ORM tests
+
+Use [`kind: "query_count"`](docs/query-count.md) to run a trusted repository test
+against independent code copies and template database clones. Passing rewrites
+need repeatable query-call counts, a 20% reduction (configurable, minimum 10%) and
+no more than 10% extra rows. No timing verdict is used. Requires a disposable
+local PostgreSQL server with `-c shared_preload_libraries=pg_stat_statements`.
+
 ## Adoption
 
 `snail init --lang ts` (or `sql`) prints a strict manifest scaffold. Add

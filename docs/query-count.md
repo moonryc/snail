@@ -1,0 +1,203 @@
+# Query-count selection for repository tests
+
+`kind: "query_count"` runs **your own trusted test** against the original and
+supplied function replacements. It finds N+1 / too-many-query opportunities in
+ORM code (including code using TypeORM) without mocking the ORM. Test success is
+the correctness oracle. It does not prove equivalence beyond that test, measure
+SQL latency, infer replacements, or run hostile code safely.
+
+## Setup and manifest
+
+Use an explicitly provisioned **disposable local PostgreSQL 14+ server**, not an
+application/development server. Start it with the exact PostgreSQL option:
+
+```sh
+docker run --rm -d --name snail-count-test -p 55432:5432 \
+  -e POSTGRES_PASSWORD=snail_fixture_only postgres:18-bookworm \
+  -c shared_preload_libraries=pg_stat_statements
+```
+
+Import a trusted fixture using `pg-template`, or explicitly adopt a fixture with
+`pg-template --adopt` ([template lifecycle](sql.md)). `snail doctor --pg-url URL`
+checks the preload read-only. A reachable server without it returns **exit 6**,
+as does query-count evaluation, with
+`-c shared_preload_libraries=pg_stat_statements` in the diagnostic. Ordinary SQL
+selection does not require the extension. No extension is installed by doctor.
+
+```json
+{
+  "version": 1,
+  "kind": "query_count",
+  "repo": "./fixture-repo",
+  "test_command": ["node", "test.cjs"],
+  "db_url_env": "DATABASE_URL",
+  "code_file": {"path": "load.cjs", "start_line": 1, "end_line": 8},
+  "candidates": [{
+    "id": "batch",
+    "code": "async function load(client) { const parents = (await client.query('SELECT id FROM parents ORDER BY id')).rows; return (await client.query('SELECT id, parent_id FROM children WHERE parent_id = ANY($1) ORDER BY id', [parents.map(p => p.id)])).rows; }"
+  }],
+  "postgres": {"template": "snail_tpl_example"},
+  "timeout_s": 120,
+  "min_relative_gain": 0.20
+}
+```
+
+```sh
+snail --workdir ./count-run --pg-url "$PG_URL" --manifest count.json
+```
+
+This is a separate strict manifest shape ([schema](query-count.schema.json));
+`language`, `original`, generated `inputs`, packages, known fixes and timing
+thresholds are not accepted. Every listed field except `timeout_s` and
+`min_relative_gain` is required. Unknown fields are rejected throughout.
+`db_url_env` is the *name* read by the test, not a secret or existing URL: the
+parent's variable need not exist. It must be an environment identifier, not
+PATH, HOME, TMPDIR, TZ or LANG. A missing/invalid name is exit 4 with
+`db_url_env missing`.
+
+`repo` resolves relative to the manifest directory (cwd for stdin); `--repo`
+overrides it. `code_file.path` is always repo-relative, without traversal. The
+existing 1-based inclusive range rules and **whole-file lexer** apply: a single
+complete function declaration/binding, not a class method, partial function,
+comment/string/template or adjacent statements. Candidates must also be single
+complete function declarations/bindings. Tests load the replaced file normally,
+so their normal Node/TypeScript loader/compiler decides executable syntax.
+There are at most 16 candidates, each at most 256 KiB. IDs are unique/nonblank;
+`original` is reserved. The original code comes from the selected range.
+`timeout_s` defaults to 120, must be 1..600. `min_relative_gain` defaults to 0.20,
+may be configured in 0.10..1.0. Invalid values are exit 3.
+
+## Copies, trusted test execution and limits
+
+Each variant is run **twice**, each time with an independent
+`<workdir>/repo-copy-<id>` and a fresh template clone. The target repository is
+never a test cwd and no replacement is copied back. Workdir/repo overlap is
+refused before creating the workdir. The repo must be a Git working tree:
+tracked and nonignored untracked files are obtained with `git ls-files`;
+`.git` is excluded. Ignored secrets such as `.env` are not copied. Root
+`node_modules` is an explicit exception to ignores: **fully copied, never
+symlinked**, including transitive dependencies. Provision it yourself first;
+snail never installs dependencies or runs install/lifecycle scripts. This uses
+more disk but prevents test writes from following dependency links into the
+original. Symlinks (including symlink-based dependency layouts), special files,
+missing tracked files, non-UTF-8 paths, >100,000 files or >512 MiB are refused.
+Nested ignored/hoisted dependency trees outside root `node_modules` are not
+materialized automatically; arrange a self-contained installation first.
+The copies, bounded stdout/stderr files and profiles remain in the workdir for
+inspection. Treat the entire workdir as sensitive and remove it yourself.
+
+The test runs **outside the untrusted-candidate sandbox**. `test_command` is an
+argv array, not a shell string. Use `node`, a test-runner executable, or `npm test`
+as separate arguments; no shell interpolation is done. The inherited environment
+is cleared completely. The only inherited value is **PATH**; LANG=`C.UTF-8`,
+TZ=`UTC`, and fresh HOME/TMPDIR directories inside the copy are set explicitly,
+plus `db_url_env` containing a freshly constructed clone URL. In particular these
+are removed (unless the name is exactly the selected `db_url_env`):
+
+- PGHOST, PGDATABASE, PGUSER, PGPASSWORD, PGPORT, PGSERVICE;
+- DATABASE_URL and other DATABASE_URL-like / DB URL variables;
+- all other credentials, NODE_OPTIONS, loader options and environment settings.
+
+Tests must explicitly use the selected URL and close their connections. Snail
+refuses **any URL** (`a URL in the command`) or numeric `host:port`-like command
+argument (`a host:port in the command is not the clone`), exit 4. This conservative
+check may reject a harmless colon-number argument. The clone does not exist when
+arguments are validated; no hardcoded endpoint is accepted. This is not static
+analysis of test source or a general connection interceptor.
+
+On macOS, Seatbelt allows subprocesses/system-tool reads but **writes only inside
+the copy** (plus `/dev/null`) and outbound TCP only to **localhost at the clone's
+port**. A profile startup check must pass or execution is refused (exit 6).
+This is a trusted-test profile, not the candidate VM/Node permission profile.
+Seatbelt restricts a TCP endpoint, **not a PostgreSQL database name**: a trusted
+test could ignore the fresh URL and choose another database on the same server.
+Use a disposable server and a role unable to access unrelated databases.
+On Linux there is **no OS filesystem/network isolation** for this trusted-test
+path. Source bytes, modes, mtimes and file inventory are checked after each run;
+a detected change refuses with exit 4:
+`the test touches anything outside the workdir copy if detectable`.
+This is detection, not rollback, and cannot detect reads, ignored-file changes,
+restored changes or unrelated outside writes. Never submit untrusted tests,
+loaders, runtime tools, or candidates to this path. Do not modify the repo,
+dependencies, Git configuration or workdir concurrently.
+
+The wall timeout kills and waits for the **whole owned process group**, not only
+the direct child. The group is also killed after normal exit to stop lingering
+children. Signal interruption uses the same cleanup path. Detached processes,
+OS scheduling stalls, resource exhaustion and malicious trusted tests are not
+contained by a userspace timeout. Combined stdout/stderr over 2 MiB stops the
+test; output is never emitted on snail's stdout. Test failure/timeout disqualifies
+a variant, rather than becoming a fast result.
+
+## Database statistics and selection
+
+The existing marked-template/idleness checks, unique scratch allocation, scoped
+stale cleanup, ordinary non-FORCE DROP, and signal cleanup are reused. Only one
+explicit local TCP host (`localhost`, `127.0.0.1`, `::1`) is supported. Multi-host,
+Unix-socket, hostaddr and connection-options configurations are refused. The URL
+must specify a user; credentials are encoded into the fresh URL, never reported.
+
+On each clone snail creates `pg_stat_statements` if needed. Its monitoring
+session alone sets `pg_stat_statements.track=none` so **none of snail's setup,
+reset or observation statements enter the result**. Test sessions retain normal
+server tracking; `track=none` as the server default is refused. The role must be
+able to install the extension (or inherit it from a provisioned template), set
+this monitoring parameter, read statistics, and execute scoped reset. On a
+non-superuser setup, provision the extension and grants explicitly with trusted
+administration. Do not grant these capabilities on a production server. The
+throwaway fixture account is not a deployment-role recommendation.
+
+After all setup, snail resolves the clone's database OID, and calls
+`pg_stat_statements_reset(0::oid, clone_dbid, 0::bigint)`. The database-scoped
+signature is mandatory: old/denied signatures refuse with exit 4, **never a
+global reset**, whether serial or parallel. Distinct clone dbids allow concurrent
+independent invocations; variants within an invocation run serially. A missing
+clone OID refuses with exit 4: `the clone's dbid can't be determined`.
+Statistics eviction is detected and refused rather than reporting partial
+counts. Keep the dedicated server and its statistics configuration stable.
+
+After the test exits, calls/rows are summed from `pg_stat_statements WHERE dbid =
+clone_dbid`. Counts include everything the test sends: setup, transactions,
+queries and cleanup. PostgreSQL reports successful completed statements, not
+failed/never-completed statements or wire round trips. With server tracking `all`,
+nested routine statements also count. This is a `pg_stat_statements` workload
+metric, not a protocol-level counter.
+
+A variant qualifies only when both tests exit **0** and both **call counts are
+identical**; otherwise its reason is `test failed` or
+`nondeterministic query count`. Nondeterminism disqualifies that variant (exit 0
+with original retained if none qualify), not a randomly chosen measurement.
+Baseline failure/nondeterminism/zero calls cannot select a rewrite.
+
+A passing candidate must reduce calls by **at least 20%** (or the configured
+threshold, minimum 10%) and return **no more than 110%** of the original's total
+rows in **each** corresponding repeat. Fewer rows are allowed: the test must
+still certify its expected behavior. There is no lower row floor. Ties use fewer
+calls, then manifest order. Wall time is informational only; timing selection,
+quick/precise mode, cache and known-fix generation are not used.
+
+## Report and fixture
+
+The atomic workdir-only JSON report has `kind`, `decision.winner`, threshold,
+isolation description, `scratch_cleaned`, and `variants` in original/manifest
+order. Each variant has `id`, `passed`, `reason`, and exactly two `runs`. Each run
+has `passed`, exit code, wall milliseconds and `counts`:
+
+- `calls`, total `rows`, `distinct_statements` (statistics entries);
+- `top_statements`: up to five normalized statements ordered by calls, with
+  their call/row totals. Statement text may expose table names or other sensitive
+  SQL. It is written **only in the workdir**, never the usage journal/stdout.
+
+No DB URL, inherited environment or test output is copied into the JSON report.
+Stdout is selected replacement code only (or the exact original range, with the
+usual final-LF policy), after successful report/clone cleanup. Retaining the
+original is success, **not** a certificate that it passed.
+
+`tests/query-count-fixture` is a self-written Node/`pg@8.16.3` project. CI installs
+its pinned lockfile with `npm ci --ignore-scripts`, never during snail execution.
+Five parents expose six N+1 calls versus two batched calls, both returning ten
+total rows; a broken rewrite fails the real test. Contracts also exercise
+manifest-order ties, excess rows, repeat-dependent counts, env scrubbing,
+.gitignore, original hashes/metadata, timeout cleanup and missing preload.
+The PostgreSQL CI job starts its own container with the preload flag and retains
+a second non-preloaded disposable server for missing-extension/adoption checks.

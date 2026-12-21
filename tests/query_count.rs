@@ -1,0 +1,339 @@
+//! Trusted-test contracts against explicit disposable PostgreSQL servers only.
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const BATCH: &str = "async function load(client) { const parents = (await client.query('SELECT id FROM parents ORDER BY id')).rows; return (await client.query('SELECT id, parent_id FROM children WHERE parent_id = ANY($1) ORDER BY id', [parents.map(p => p.id)])).rows; }";
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &to.join(entry.file_name()));
+        } else {
+            fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+}
+fn fixture(root: &Path) -> PathBuf {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/query-count-fixture");
+    assert!(
+        fixture.join("node_modules/pg/package.json").is_file(),
+        "provision pinned query-count-fixture with npm ci --ignore-scripts before DB tests"
+    );
+    let repo = root.join("repo");
+    copy_tree(&fixture, &repo);
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    repo
+}
+fn manifest(repo: &Path, template: &str) -> Value {
+    json!({"version":1,"kind":"query_count","repo":repo,"test_command":["node","test.cjs"],
+        "db_url_env":"DATABASE_URL","code_file":{"path":"load.cjs","start_line":1,"end_line":8},
+        "candidates":[{"id":"batch","code":BATCH}],"postgres":{"template":template}})
+}
+fn run(root: &Path, url: Option<&str>, manifest: &Value) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_snail"));
+    command
+        .arg("--no-usage-log")
+        .arg("--workdir")
+        .arg(root)
+        .env("SNAIL_USAGE_LOG", "off")
+        .env("PGHOST", "user-host-sentinel")
+        .env("PGDATABASE", "user-db-sentinel")
+        .env("PGUSER", "user-sentinel")
+        .env("PGPASSWORD", "password-sentinel")
+        .env("PGPORT", "1")
+        .env("PGSERVICE", "service-sentinel")
+        .env("OTHER_DATABASE_URL", "user-url-sentinel")
+        .env("DATABASE_URL", "user-url-sentinel")
+        .env("NODE_OPTIONS", "--invalid-fixture-option");
+    if let Some(url) = url {
+        command.args(["--pg-url", url]);
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(manifest).unwrap())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+fn import(root: &Path, url: &str, template: &str) {
+    let out = Command::new(env!("CARGO_BIN_EXE_snail"))
+        .env("SNAIL_USAGE_LOG", "off")
+        .arg("--workdir")
+        .arg(root)
+        .args([
+            "--pg-url",
+            url,
+            "pg-template",
+            "--template",
+            template,
+            "--from",
+        ])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/query-count-fixture/fixture.sql"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+fn drop_template(url: &str, template: &str) {
+    let mut client = url
+        .parse::<postgres::Config>()
+        .unwrap()
+        .connect(postgres::NoTls)
+        .unwrap();
+    client
+        .batch_execute(&format!("DROP DATABASE {template}"))
+        .unwrap();
+}
+fn digest(root: &Path) -> Vec<u8> {
+    fn visit(root: &Path, hash: &mut Sha256) {
+        let mut entries: Vec<_> = fs::read_dir(root).unwrap().map(Result::unwrap).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            hash.update(entry.file_name().to_string_lossy().as_bytes());
+            if entry.file_type().unwrap().is_dir() {
+                visit(&entry.path(), hash);
+            } else {
+                hash.update(fs::read(entry.path()).unwrap());
+                hash.update(
+                    format!(
+                        "{:?}{:?}",
+                        entry.metadata().unwrap().modified().unwrap(),
+                        entry.metadata().unwrap().permissions()
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+    }
+    let mut hash = Sha256::new();
+    visit(root, &mut hash);
+    hash.finalize().to_vec()
+}
+
+#[test]
+fn query_count_n_plus_one_contract_and_environment_scrub() {
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!("SKIP: needs explicit throwaway SNAIL_TEST_PG_URL");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let repo = fixture(root.path());
+    fs::write(repo.join("ignored.txt"), "not copied").unwrap();
+    fs::write(repo.join(".gitignore"), "node_modules/\nignored.txt\n").unwrap();
+    let before = digest(&repo);
+    let template = format!("snail_tpl_query_count_{}", std::process::id());
+    import(&root.path().join("setup"), &url, &template);
+    let mut m = manifest(&repo, &template);
+    let rows = BATCH.replace(
+        "const parents =",
+        "await client.query('SELECT generate_series(1,100)'); const parents =",
+    );
+    let unstable = BATCH.replace(
+        "const parents =",
+        "if(process.cwd().endsWith('-1')) await client.query('SELECT 1'); const parents =",
+    );
+    m["candidates"] = json!([
+        {"id":"batch","code":BATCH}, {"id":"tie","code":BATCH},
+        {"id":"broken","code":"async function load(client) { return []; }"},
+        {"id":"rows","code":rows}, {"id":"unstable","code":unstable}
+    ]);
+    let work = root.path().join("run");
+    let out = run(&work, Some(&url), &m);
+    drop_template(&url, &template);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{BATCH}\n"));
+    assert_eq!(
+        digest(&repo),
+        before,
+        "real repository bytes/mtime/mode changed"
+    );
+    let report: Value =
+        serde_json::from_slice(&fs::read(work.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["decision"]["winner"], "batch");
+    assert_eq!(report["scratch_cleaned"], true);
+    let variants = report["variants"].as_array().unwrap();
+    for v in &variants[..3] {
+        assert_eq!(v["passed"], true);
+    }
+    for r in variants[0]["runs"].as_array().unwrap() {
+        assert_eq!(r["counts"]["calls"], 6);
+        assert_eq!(r["counts"]["rows"], 10);
+        assert_eq!(r["counts"]["distinct_statements"], 2);
+        assert_eq!(r["counts"]["top_statements"][0]["calls"], 5);
+        assert!(
+            r["counts"]["top_statements"][0]["statement"]
+                .as_str()
+                .unwrap()
+                .contains("$1")
+        );
+    }
+    for r in variants[1]["runs"].as_array().unwrap() {
+        assert_eq!(r["counts"]["calls"], 2);
+        assert_eq!(r["counts"]["rows"], 10);
+    }
+    assert_eq!(variants[3]["passed"], false);
+    assert_eq!(variants[4]["passed"], true);
+    assert_eq!(variants[4]["runs"][0]["counts"]["rows"], 110);
+    assert_eq!(variants[5]["passed"], false);
+    assert_eq!(variants[5]["reason"], "nondeterministic query count");
+    assert_eq!(variants[5]["runs"][0]["counts"]["calls"], 2);
+    assert_eq!(variants[5]["runs"][1]["counts"]["calls"], 3);
+    for entry in fs::read_dir(work).unwrap() {
+        let entry = entry.unwrap();
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("repo-copy-")
+        {
+            assert!(!entry.path().join("ignored.txt").exists());
+            assert!(!entry.path().join(".git").exists());
+            assert!(
+                !fs::symlink_metadata(entry.path().join("node_modules"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+    }
+}
+
+#[test]
+fn query_count_manifest_safety_refusals_before_connecting() {
+    let root = tempfile::tempdir().unwrap();
+    let mut m = manifest(Path::new("unavailable"), "snail_tpl_example");
+    m.as_object_mut().unwrap().remove("db_url_env");
+    let out = run(&root.path().join("missing-env"), None, &m);
+    assert_eq!(out.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("db_url_env missing"));
+    m["db_url_env"] = json!("DATABASE_URL");
+    m["test_command"] = json!(["node", "postgres://example:5432/db"]);
+    let out = run(&root.path().join("url"), None, &m);
+    assert_eq!(out.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("a URL in the command"));
+    m["test_command"] = json!(["node", "--host=localhost:5432"]);
+    assert_eq!(
+        run(&root.path().join("host"), None, &m).status.code(),
+        Some(4)
+    );
+    m["test_command"] = json!(["node", "test.cjs"]);
+    let out = run(&root.path().join("copy"), None, &m);
+    assert_eq!(out.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("the repo copy fails"));
+    m["timeout_s"] = json!(601);
+    assert_eq!(
+        run(&root.path().join("timeout"), None, &m).status.code(),
+        Some(3)
+    );
+    m["timeout_s"] = json!(120);
+    m["min_relative_gain"] = json!(0.09);
+    assert_eq!(
+        run(&root.path().join("gain"), None, &m).status.code(),
+        Some(3)
+    );
+}
+
+#[test]
+fn query_count_missing_preload_is_runtime_unavailable() {
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_OTHER_URL") else {
+        eprintln!(
+            "SKIP: needs explicit throwaway SNAIL_TEST_PG_OTHER_URL without pg_stat_statements"
+        );
+        return;
+    };
+    // The second server is deliberately not preloaded, also serving adoption tests.
+    if snail::sql::statements_loaded(&url, false).unwrap() {
+        eprintln!("SKIP: missing-preload contract needs a non-preloaded second server");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let repo = fixture(root.path());
+    let m = manifest(&repo, "snail_tpl_not_needed");
+    let out = run(&root.path().join("run"), Some(&url), &m);
+    assert_eq!(out.status.code(), Some(6));
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("-c shared_preload_libraries=pg_stat_statements")
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_snail"))
+        .env("SNAIL_USAGE_LOG", "off")
+        .args(["--pg-url", &url, "doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(6));
+    let checks: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["check"] == "pg_stat_statements" && c["status"] == "failed")
+    );
+}
+
+#[test]
+fn query_count_wall_timeout_retains_original_and_cleans_clones() {
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!("SKIP: needs explicit throwaway SNAIL_TEST_PG_URL");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let repo = fixture(root.path());
+    let test = fs::read_to_string(repo.join("test.cjs")).unwrap();
+    fs::write(
+        repo.join("test.cjs"),
+        format!("{test}\nsetInterval(()=>{{}},1000);\n"),
+    )
+    .unwrap();
+    let template = format!("snail_tpl_query_timeout_{}", std::process::id());
+    import(&root.path().join("setup"), &url, &template);
+    let mut m = manifest(&repo, &template);
+    m["candidates"] = json!([]);
+    m["timeout_s"] = json!(1);
+    let work = root.path().join("run");
+    let out = run(&work, Some(&url), &m);
+    drop_template(&url, &template);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value =
+        serde_json::from_slice(&fs::read(work.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["decision"]["winner"], "original");
+    assert_eq!(report["variants"][0]["passed"], false);
+    assert_eq!(
+        report["variants"][0]["runs"][0]["reason"],
+        "test wall timeout; process group killed"
+    );
+    assert_eq!(report["scratch_cleaned"], true);
+}

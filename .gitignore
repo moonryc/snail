@@ -9,3 +9,5 @@
 /tests/package-fixture/node_modules/
 
 __pycache__/
+
+/tests/query-count-fixture/node_modules/
