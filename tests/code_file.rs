@@ -516,6 +516,12 @@ fn exported_and_single_method_ranges_resolve_to_inner_declarations() {
         "static f(x: number) { return x * 2; }",
         "async f(x: number) { return x * 2; }",
         "static async f(x: number) { return x * 2; }",
+        "public f(x: number) { return x * 2; }",
+        "protected async f(x: number) { return x * 2; }",
+        "private static f(x: number) { return x * 2; }",
+        "public override f(x: number) { return x * 2; }",
+        "public get f() { return 2; }",
+        "protected set f(x: number) { void x; }",
         "get f() { return 2; }",
         "set f(x: number) { void x; }",
     ] {
@@ -692,4 +698,30 @@ assert(fs.readFileSync('src/f.ts','utf8').startsWith('export function f'));
         fs::read_to_string(repo.join("src/f.ts")).unwrap(),
         "export function f(x: number) { return x * 2; }\n"
     );
+}
+
+#[test]
+fn method_receivers_are_refused_in_sources_and_candidates() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/method-context");
+    let input = fs::read(fixture.join("this.json")).unwrap();
+    let parsed = snail::manifest::parse_with_base(&input, &fixture);
+    assert!(parsed.is_err(), "receiver-dependent methods cannot be measured without an instance");
+    assert!(parsed.err().unwrap().to_string().contains("method uses this/super: not supported yet"));
+    let root = tempfile::tempdir().unwrap();
+    for source in ["total(x) { return this.rate * x; }", "total(x) { return super.total(x); }"] {
+        fs::write(root.path().join("svc.js"), format!("class Pricing extends Base {{\n {source}\n}}\n")).unwrap();
+        let mut m = manifest("svc.js", 2, 2);
+        m["original"]["entry"] = json!("total");
+        let error = snail::manifest::parse_with_base(m.to_string().as_bytes(), root.path()).err().unwrap();
+        assert!(error.to_string().contains("method uses this/super: not supported yet"));
+    }
+    fs::write(root.path().join("svc.js"), "class C {\n f(x) { /* this; super */ return x + 'this super'.length; }\n}\n").unwrap();
+    let mut m = manifest("svc.js", 2, 2);
+    assert!(snail::manifest::parse_with_base(m.to_string().as_bytes(), root.path()).is_ok());
+    for candidate in ["function f(x) { return this.rate * x; }", "function f(x) { return super.f(x); }"] {
+        m["candidates"] = json!([{"id":"receiver","source":"agent","code":candidate}]);
+        let parsed = snail::manifest::parse_with_base(m.to_string().as_bytes(), root.path());
+        assert!(parsed.is_err());
+        assert!(parsed.err().unwrap().to_string().contains("method uses this/super: not supported yet"));
+    }
 }
