@@ -120,11 +120,11 @@ measured file cannot coexist with dependency links; put source in a separate
 Provision dependencies yourself first; snail never installs them or runs install
 scripts. The 100,000-file / 512 MiB copy and source-fingerprint limits apply to
 **copied source files**, not linked dependencies. Directory discovery is bounded
-at 100,000 entries and 256 dependency roots; explicit directories are not walked.
+at 100,000 entries with a bounded number of roots; explicit directories are not walked.
 Nondependency symlinks, special files, missing tracked files and non-UTF-8 paths
 are still refused. In-tree dependency layouts may contain their own package
 links; those remain part of the caller-trusted installation. Source fingerprints
-cover copied files and linked-root identity, not dependency content changes.
+cover copied files and linked-root destination paths, not dependency content changes.
 
 **Trust limit:** the test can read these directories and resolve their installed
 packages. They are your trusted repository dependencies, not sanitized snapshots.
