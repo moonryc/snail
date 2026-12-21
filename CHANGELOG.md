@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Refuse query-count execution unless all non-system databases are tool-owned
+  marked templates/exact-name clones. Use fresh restricted clone-only LOGIN
+  credentials; refuse cross-database CONNECT or statistics-parameter SET rights,
+  clean roles on errors/signals, and sweep marked inactive stale roles.
+- Cross-check statement counts against independent database transaction/tuple
+  deltas and refuse untrustworthy counts. Query-count now requires PostgreSQL 15+
+  and explicit disposable-server CONNECT provisioning, never a shared/dev server.
+
 - Add strict `kind: "query_count"` manifests for trusted repository tests and ORM
   N+1 checks: fully copied repositories/dependencies, source-range replacements,
   fresh template clones, scoped `pg_stat_statements` resets, scrubbed test env,

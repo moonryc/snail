@@ -285,3 +285,13 @@ to its **new disposable server** and revokes PUBLIC CONNECT on each imported
 fixture template. The evaluator never changes CONNECT on system/template/other
 databases. The ordinary-role doctor fixture explicitly grants/revokes its own
 CONNECT permission, rather than relying on PUBLIC.
+
+The independent-counter regression first selected the low-count candidate
+incorrectly, then passes after recording per-clone transaction/tuple deltas
+(2.94 s). Its explicit fixture parameter permission permits utility bookkeeping
+without statement tracking; independent counters still see 20 transactions.
+The prior 10-contract group passes in 17.02 s (one missing-secondary-server skip
+in this targeted invocation), plus four pure units in 0.01 s. Signal contracts
+assert the LOGIN exists before INT/TERM and that both clone/role disappear;
+stale-role contracts retain an unmarked control role and drop marked old roles
+only after stale clone dependencies are removed.

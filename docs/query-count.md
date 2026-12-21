@@ -8,7 +8,7 @@ SQL latency, infer replacements, or run hostile code safely.
 
 ## Setup and manifest
 
-Use an explicitly provisioned **disposable local PostgreSQL 14+ server**.
+Use an explicitly provisioned **disposable local PostgreSQL 15+ server**.
 **Never use a shared, development or application server**, even with a fixture
 template: tracked ORM configuration can ignore an environment URL. Start it with the exact PostgreSQL option:
 
@@ -198,6 +198,20 @@ failed/never-completed statements or wire round trips. With server tracking `all
 nested routine statements also count. This is a `pg_stat_statements` workload
 metric, not a protocol-level counter.
 
+Independent `pg_stat_database` deltas are recorded for each clone:
+`xact_commit + xact_rollback`, `tup_returned` and `tup_fetched`. The monitor flushes
+its own setup statistics before the baseline; snapshots are read through the
+maintenance connection, so observing the counters does not add clone workload.
+PostgreSQL 15+ is required for the synchronous flush. Counter decreases/resets
+are untrustworthy. More than `2 * calls + 2` completed transactions rejects the
+run (the two-transaction allowance covers startup/observation noise). A candidate
+also refuses when its call reduction is over twice the reduction of **both**
+transaction and combined tuple counters, with the same small additive allowance.
+The variant reason is **`query count not trustworthy`**, never a winning score.
+This conservative cross-check can reject unusual pool/utility workloads; it is
+not a proof against adversarial trusted code or a replacement for restricted
+parameter permissions and a dedicated disposable server.
+
 A variant qualifies only when both tests exit **0** and both **call counts are
 identical**; otherwise its reason is `test failed` or
 `nondeterministic query count`. Nondeterminism disqualifies that variant (exit 0
@@ -219,6 +233,7 @@ order. Each variant has `id`, `passed`, `reason`, and exactly two `runs`. Each r
 has `passed`, exit code, wall milliseconds and `counts`:
 
 - `calls`, total `rows`, `distinct_statements` (statistics entries);
+- `database_counters` transaction/returned/fetched deltas and `trustworthy`;
 - `top_statements`: up to five normalized statements ordered by calls, with
   their call/row totals. Statement text may expose table names or other sensitive
   SQL. It is written **only in the workdir**, never the usage journal/stdout.

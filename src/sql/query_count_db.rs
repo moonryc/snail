@@ -1,6 +1,6 @@
 //! Database-scoped statistics, using the same owned scratch lifecycle as SQL.
 use super::*;
-use crate::query_count::{Counts, StatementCount};
+use crate::query_count::{Counts, DatabaseCounters, StatementCount};
 
 pub const PRELOAD_REQUIRED: &str = "pg_stat_statements must be loaded; start PostgreSQL with -c shared_preload_libraries=pg_stat_statements";
 
@@ -40,6 +40,7 @@ pub(crate) struct CountDatabase {
     role: Option<RunRole>,
     dbid: u32,
     statistics_epoch: (i64, String),
+    counter_baseline: (DatabaseCounters, Option<String>),
     pub url: String,
     pub port: u16,
 }
@@ -100,6 +101,7 @@ impl CountDatabase {
             role: None,
             dbid: 0,
             statistics_epoch: (0, String::new()),
+            counter_baseline: (DatabaseCounters::default(), None),
             url: String::new(),
             port,
         };
@@ -107,6 +109,9 @@ impl CountDatabase {
             // Cleanup failure has precedence over the setup failure, as in SQL.
             result.cleanup()?;
             return Err(error);
+        }
+        if options.progress {
+            eprintln!("snail: query-count clone ready: {}", result.scratch.name);
         }
         Ok(result)
     }
@@ -118,6 +123,15 @@ impl CountDatabase {
                 .map_err(|_| runtime("cannot connect to query-count clone"))?,
         );
         let monitor = self.monitor.as_mut().unwrap();
+        let version: i32 = monitor
+            .query_one("SELECT current_setting('server_version_num')::integer", &[])
+            .map_err(|_| runtime("cannot inspect PostgreSQL version"))?
+            .get(0);
+        if version < 150000 {
+            return Err(runtime(
+                "query_count needs PostgreSQL 15+ for synchronous statistics snapshots",
+            ));
+        }
         // Only the monitor disables its own statistics. Test sessions inherit the
         // server's normal tracking. No query-text subtraction or global reset.
         let track: String = monitor
@@ -185,14 +199,37 @@ impl CountDatabase {
         monitor.query_one("SELECT pg_stat_statements_reset(0::oid,$1::oid,0::bigint)", &[&self.dbid])
             .map_err(|_| Error::new(ExitCode::Unsupported, "database-scoped pg_stat_statements_reset unavailable or denied; global reset and parallel fallback refused"))?;
         self.statistics_epoch = epoch(monitor)?;
+        monitor
+            .query_one("SELECT pg_stat_force_next_flush()", &[])
+            .map_err(|_| runtime("cannot flush monitoring statistics before test"))?;
+        self.counter_baseline = database_counters(&mut self.scratch.admin, self.dbid)?;
         Ok(())
     }
     pub fn counts(&mut self) -> Result<Counts, Error> {
-        let monitor = self.monitor.as_mut().unwrap();
-        let sessions: i64 = monitor
+        let (after, reset) = database_counters(&mut self.scratch.admin, self.dbid)?;
+        let base = &self.counter_baseline.0;
+        let counters = DatabaseCounters {
+            transactions: after.transactions.saturating_sub(base.transactions),
+            tuples_returned: after.tuples_returned.saturating_sub(base.tuples_returned),
+            tuples_fetched: after.tuples_fetched.saturating_sub(base.tuples_fetched),
+        };
+        let stable = reset == self.counter_baseline.1
+            && after.transactions >= base.transactions
+            && after.tuples_returned >= base.tuples_returned
+            && after.tuples_fetched >= base.tuples_fetched;
+        let monitor_pid: i32 = self
+            .monitor
+            .as_mut()
+            .unwrap()
+            .query_one("SELECT pg_backend_pid()", &[])
+            .map_err(|_| runtime("cannot identify monitoring session"))?
+            .get(0);
+        let sessions: i64 = self
+            .scratch
+            .admin
             .query_one(
-                "SELECT count(*) FROM pg_stat_activity WHERE datid=$1 AND pid<>pg_backend_pid()",
-                &[&self.dbid],
+                "SELECT count(*) FROM pg_stat_activity WHERE datid=$1 AND pid<>$2",
+                &[&self.dbid, &monitor_pid],
             )
             .map_err(|_| runtime("cannot inspect test database sessions"))?
             .get(0);
@@ -202,6 +239,7 @@ impl CountDatabase {
                 "test left database sessions open; query count incomplete",
             ));
         }
+        let monitor = self.monitor.as_mut().unwrap();
         if epoch(monitor)? != self.statistics_epoch {
             return Err(Error::new(
                 ExitCode::Unsupported,
@@ -217,6 +255,8 @@ impl CountDatabase {
             ));
         }
         let mut counts = Counts {
+            database_counters: counters,
+            trustworthy: stable,
             calls: 0,
             rows: 0,
             distinct_statements: rows.len(),
@@ -238,6 +278,8 @@ impl CountDatabase {
                 });
             }
         }
+        counts.trustworthy &= counts.database_counters.transactions
+            <= counts.calls.saturating_mul(2).saturating_add(2);
         Ok(counts)
     }
     pub fn cleanup(mut self) -> Result<(), Error> {
@@ -248,6 +290,24 @@ impl CountDatabase {
         }
         Ok(())
     }
+}
+fn database_counters(
+    admin: &mut Client,
+    dbid: u32,
+) -> Result<(DatabaseCounters, Option<String>), Error> {
+    admin
+        .query_one("SELECT pg_stat_clear_snapshot()", &[])
+        .map_err(|_| runtime("cannot clear database statistics snapshot"))?;
+    let row=admin.query_one("SELECT xact_commit+xact_rollback,tup_returned,tup_fetched,stats_reset::text FROM pg_stat_database WHERE datid=$1",&[&dbid])
+        .map_err(|_|runtime("cannot read independent database counters"))?;
+    Ok((
+        DatabaseCounters {
+            transactions: row.get::<_, i64>(0) as u64,
+            tuples_returned: row.get::<_, i64>(1) as u64,
+            tuples_fetched: row.get::<_, i64>(2) as u64,
+        },
+        row.get(3),
+    ))
 }
 const ROLE_MARKER: &str = "snail query-count role v1";
 struct RunRole {

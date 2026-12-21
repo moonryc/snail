@@ -504,3 +504,217 @@ fn query_count_refuses_login_with_connect_to_another_database() {
         String::from_utf8_lossy(&out.stderr).contains("run role has CONNECT on another database")
     );
 }
+
+#[test]
+fn query_count_rejects_inconsistent_independent_database_counters() {
+    let _lock = server_lock();
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!("SKIP: explicit disposable SNAIL_TEST_PG_URL required");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let repo = fixture(root.path());
+    let template = format!("snail_tpl_query_counters_{}", std::process::id());
+    import(&root.path().join("setup"), &url, &template);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    // Explicit fixture configuration: utility commands still change transaction
+    // counters even when the optional utility-statement tracker is disabled.
+    admin
+        .batch_execute("GRANT SET ON PARAMETER pg_stat_statements.track_utility TO PUBLIC")
+        .unwrap();
+    let work = root.path().join("run");
+    let mut m = manifest(&repo, &template);
+    let code=BATCH.replace("const parents =","await client.query('SET pg_stat_statements.track_utility=off'); for(let i=0;i<20;i++){await client.query('BEGIN');await client.query('COMMIT');} const parents =");
+    m["candidates"] = json!([{"id":"untracked-utilities","code":code}]);
+    let out = run(&work, Some(&url), &m);
+    admin
+        .batch_execute("REVOKE SET ON PARAMETER pg_stat_statements.track_utility FROM PUBLIC")
+        .unwrap();
+    drop(admin);
+    drop_template(&url, &template);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value =
+        serde_json::from_slice(&fs::read(work.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["decision"]["winner"], "original");
+    assert_eq!(report["variants"][1]["passed"], false);
+    assert_eq!(
+        report["variants"][1]["reason"],
+        "query count not trustworthy"
+    );
+    assert!(
+        report["variants"][1]["runs"][0]["counts"]["database_counters"]["transactions"]
+            .as_u64()
+            .unwrap()
+            >= 20
+    );
+}
+
+#[test]
+fn query_count_sweeps_only_old_marked_inactive_roles_after_clones() {
+    let _lock = server_lock();
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!("SKIP: explicit disposable SNAIL_TEST_PG_URL required");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let repo = fixture(root.path());
+    let template = format!("snail_tpl_query_sweep_{}", std::process::id());
+    import(&root.path().join("setup"), &url, &template);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let owner: u32 = admin
+        .query_one("SELECT current_user::regrole::oid", &[])
+        .unwrap()
+        .get(0);
+    let old = format!("snail_qc_{}_1_0123456789abcdef", std::process::id());
+    let unrelated = format!("snail_qc_{}_2_fedcba9876543210", std::process::id());
+    let clone = format!("snail_run_{}_1", std::process::id());
+    admin.batch_execute(&format!("CREATE ROLE {old} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS; COMMENT ON ROLE {old} IS 'snail query-count role v1 owner {owner}'; CREATE ROLE {unrelated} NOLOGIN; COMMENT ON ROLE {unrelated} IS 'fixture-owned role'")).unwrap();
+    admin
+        .batch_execute(&format!("CREATE DATABASE {clone}"))
+        .unwrap();
+    admin
+        .batch_execute(&format!("GRANT CONNECT ON DATABASE {clone} TO {old}"))
+        .unwrap();
+    let mut m = manifest(&repo, &template);
+    m["candidates"] = json!([]);
+    let out = run(&root.path().join("run"), Some(&url), &m);
+    let old_exists: bool = admin
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1)",
+            &[&old],
+        )
+        .unwrap()
+        .get(0);
+    let unrelated_exists: bool = admin
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1)",
+            &[&unrelated],
+        )
+        .unwrap()
+        .get(0);
+    admin
+        .batch_execute(&format!("DROP DATABASE IF EXISTS {clone}"))
+        .unwrap();
+    admin
+        .batch_execute(&format!("DROP ROLE IF EXISTS {old}; DROP ROLE {unrelated}"))
+        .unwrap();
+    drop(admin);
+    drop_template(&url, &template);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!old_exists);
+    assert!(unrelated_exists);
+}
+#[test]
+fn query_count_signals_remove_the_live_role_and_clone() {
+    use std::io::{BufRead, BufReader};
+    let _lock = server_lock();
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!("SKIP: explicit disposable SNAIL_TEST_PG_URL required");
+        return;
+    };
+    for (signal, code) in [("INT", 130), ("TERM", 143)] {
+        let root = tempfile::tempdir().unwrap();
+        let repo = fixture(root.path());
+        fs::write(repo.join("hold.cjs"), "setInterval(()=>{},1000);\n").unwrap();
+        let template = format!(
+            "snail_tpl_query_signal_{}_{}",
+            signal.to_lowercase(),
+            std::process::id()
+        );
+        import(&root.path().join("setup"), &url, &template);
+        let mut m = manifest(&repo, &template);
+        m["test_command"] = json!(["node", "hold.cjs"]);
+        m["candidates"] = json!([]);
+        let work = root.path().join("run");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_snail"))
+            .args([
+                "--no-usage-log",
+                "--pg-progress",
+                "--pg-url",
+                &url,
+                "--workdir",
+            ])
+            .arg(&work)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(serde_json::to_string(&m).unwrap().as_bytes())
+            .unwrap();
+        let mut reader = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let clone = line
+            .trim()
+            .strip_prefix("snail: query-count clone ready: ")
+            .expect("live-role readiness event")
+            .to_owned();
+        let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        let prefix = format!("snail_qc_{}_", child.id());
+        let roles = admin
+            .query(
+                "SELECT rolname FROM pg_roles WHERE left(rolname,length($1))=$1",
+                &[&prefix],
+            )
+            .unwrap();
+        assert_eq!(roles.len(), 1);
+        let role: String = roles[0].get(0);
+        assert!(
+            Command::new("kill")
+                .args(["-s", signal, &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let out = child.wait_with_output().unwrap();
+        let remains:bool=admin.query_one("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1) OR EXISTS(SELECT 1 FROM pg_database WHERE datname=$2)",&[&role,&clone]).unwrap().get(0);
+        drop(admin);
+        drop_template(&url, &template);
+        assert_eq!(out.status.code(), Some(code));
+        assert!(!remains, "signal left its clone/login role");
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn query_count_refuses_public_statistics_parameter_permissions() {
+    let _lock = server_lock();
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!("SKIP: explicit disposable SNAIL_TEST_PG_URL required");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let repo = fixture(root.path());
+    let template = format!("snail_tpl_query_parameter_{}", std::process::id());
+    import(&root.path().join("setup"), &url, &template);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .batch_execute("GRANT SET ON PARAMETER pg_stat_statements.track TO PUBLIC")
+        .unwrap();
+    let mut m = manifest(&repo, &template);
+    m["candidates"] = json!([]);
+    let out = run(&root.path().join("run"), Some(&url), &m);
+    admin
+        .batch_execute("REVOKE SET ON PARAMETER pg_stat_statements.track FROM PUBLIC")
+        .unwrap();
+    drop(admin);
+    drop_template(&url, &template);
+    assert_eq!(out.status.code(), Some(6));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("run role can change pg_stat_statements.track")
+    );
+}
