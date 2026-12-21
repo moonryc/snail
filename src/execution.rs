@@ -472,7 +472,8 @@ fn put(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), Error> {
 
 /// Distribution-free order-statistic median interval (binomial sign interval).
 /// At n=3 the range is only 75% coverage; at n>=8 it is >=95% under IID samples.
-/// Runtime noise need not be IID, so this is descriptive, never a selection gate.
+/// Runtime noise need not be IID; bounds/counts are a conservative qualification
+/// heuristic, not a formal significance or adaptive-coverage guarantee.
 pub(crate) fn summarize(size: u64, samples: &[f64]) -> Option<Timing> {
     if samples.len() < 3 || samples.iter().any(|v| !v.is_finite() || *v <= 0.0) {
         return None;
@@ -485,19 +486,9 @@ pub(crate) fn summarize(size: u64, samples: &[f64]) -> Option<Timing> {
     } else {
         sorted[n / 2]
     };
-    let mut tail = 2_f64.powi(-(n as i32));
-    let mut mass = tail;
-    let mut k = 0;
-    while k + 1 < n / 2 {
-        let next = mass * (n - k) as f64 / (k + 1) as f64;
-        if 2.0 * (tail + next) > 0.05 {
-            break;
-        }
-        tail += next;
-        mass = next;
-        k += 1;
-    }
+    let (k, _) = selection::median_interval_parameters(n)?;
     Some(Timing {
+        samples: n,
         size,
         median_us: median,
         confidence_us: ConfidenceRange {
@@ -876,11 +867,7 @@ pub fn evaluate_cached<'a>(
         seed: parsed.generation_seed,
         iterations_per_sample: 8,
         calibrated_iterations_per_size: vec![8; 3],
-        target_sample_us: if matches!(mode, Mode::Quick) {
-            2_000
-        } else {
-            20_000
-        },
+        target_sample_us: target_work_us(mode) as u64,
         input_types: json!(parsed.manifest.inputs.types),
         scaling: json!({"status":"unknown","path":null}),
     });
@@ -1162,8 +1149,10 @@ pub fn evaluate_cached<'a>(
     let mut samples = vec![vec![Vec::<f64>::new(); size_count]; count];
     let max_rounds = match mode {
         Mode::Quick => 3,
-        Mode::Precise => 28,
+        Mode::Precise => selection::MAX_PRECISE_ROUNDS,
     };
+    let calibration_rounds = if matches!(mode, Mode::Quick) { 3 } else { 28 };
+    let mut stopped_by_bounds = false;
     let mut iterations: Vec<usize> = sizes
         .iter()
         .map(|size| 8_usize.min((100_000 / size).max(1) as usize))
@@ -1185,7 +1174,8 @@ pub fn evaluate_cached<'a>(
         .enumerate()
         .all(|(i, w)| w.is_none() || cache.hit(i));
     let mut sampling_location = String::new();
-    // A shared iteration count per size is calibrated on the original only.
+    // A shared count starts at the baseline target; the fastest body's work
+    // floor can raise it within the slowest wall and input-memory caps.
     // Warm and measured calls all have fresh arguments and checked outcomes.
     'sampling: for round in 0..if all_cached { 0 } else { max_rounds + 2 } {
         sampling_location = format!(
@@ -1206,6 +1196,8 @@ pub fn evaluate_cached<'a>(
             break;
         }
         for size_index in 0..size_count {
+            let mut fastest_us = f64::INFINITY;
+            let mut slowest_wall = 0.0_f64;
             sampling_location = format!(
                 "{}, variant original, size index {size_index}, case batch:{round} oracle",
                 if round < 2 { "calibration" } else { "timing" }
@@ -1243,12 +1235,18 @@ pub fn evaluate_cached<'a>(
                         .map_err(|reason| format!("{sampling_location}: {reason}"))
                     {
                         Ok((us, wall_per_call)) => {
+                            if round < 2 {
+                                fastest_us = fastest_us.min(us);
+                                slowest_wall = slowest_wall.max(wall_per_call);
+                            }
                             if index == 0 && round < 2 {
                                 let wall_cap = sampling_deadline
                                     .saturating_duration_since(Instant::now())
                                     .as_secs_f64()
                                     * 1e6
-                                    / ((max_rounds + 2 - round) * size_count * (active.len() + 1))
+                                    / ((calibration_rounds + 2 - round)
+                                        * size_count
+                                        * (active.len() + 1))
                                         as f64
                                     * 0.6;
                                 iterations[size_index] = calibrate_iterations(
@@ -1319,9 +1317,35 @@ pub fn evaluate_cached<'a>(
                         });
                 }
             }
+            if round < 2 && fastest_us.is_finite() {
+                let wall_cap = sampling_deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64()
+                    * 1e6
+                    / ((calibration_rounds + 2 - round) * size_count * (active.len() + 1)) as f64
+                    * 0.6;
+                // All variants retain identical inputs/counts. The fastest
+                // measured body needs useful work too; the slowest wall cost
+                // and existing input-memory budget bound any increase.
+                iterations[size_index] = amortize_iterations(
+                    iterations[size_index],
+                    MIN_FAST_SAMPLE_WORK_US,
+                    fastest_us,
+                    slowest_wall,
+                    sizes[size_index],
+                    wall_cap,
+                );
+            }
         }
         previous_round = round_start.elapsed();
-        if round >= 9 && stable {
+        let decided = cache.sampling_decided(
+            &workers.iter().map(Option::is_some).collect::<Vec<_>>(),
+            &samples,
+            &sizes,
+            manifest.thresholds,
+        );
+        if round > selection::minimum_samples(mode) && (stable || decided) {
+            stopped_by_bounds = decided && !stable;
             break;
         }
     }
@@ -1350,8 +1374,25 @@ pub fn evaluate_cached<'a>(
         let result = (|| -> Result<crate::report::CacheConfirmation, (usize, String)> {
             let size_index = size_count - 1;
             let mut fresh = [Vec::new(), Vec::new()];
-            for round in 0..3 {
-                let batch = 100_000 + index * 3 + round;
+            let rounds = 2 + if matches!(mode, Mode::Quick) {
+                3
+            } else {
+                selection::MAX_PRECISE_ROUNDS
+            };
+            let planned_rounds = 2 + if matches!(mode, Mode::Quick) { 3 } else { 28 };
+            let mut previous_pair = Duration::ZERO;
+            let mut confirmation_budget = false;
+            for round in 0..rounds {
+                if sampling_deadline.saturating_duration_since(Instant::now())
+                    < previous_pair.mul_f64(1.4)
+                {
+                    confirmation_budget = true;
+                    break;
+                }
+                let pair_start = Instant::now();
+                let batch = 100_000 + index * (selection::MAX_PRECISE_ROUNDS + 2) + round;
+                let mut pair_times = [0.0_f64; 2];
+                let mut slowest_wall = 0.0_f64;
                 let expected=workers[0].as_mut().unwrap().request(json!({"op":"oracle","index":size_index,"batch":batch,"count":iterations[size_index]}),sampling_deadline).map_err(|e|(0,e))?["hashes"].as_array().unwrap().clone();
                 let order = if round % 2 == 0 {
                     [0, index]
@@ -1359,7 +1400,7 @@ pub fn evaluate_cached<'a>(
                     [index, 0]
                 };
                 for i in order {
-                    let (time, _) = sample_batch(
+                    let (time, wall) = sample_batch(
                         workers[i].as_mut().unwrap(),
                         size_index,
                         batch,
@@ -1367,7 +1408,11 @@ pub fn evaluate_cached<'a>(
                         sampling_deadline,
                     )
                     .map_err(|e| (i, e))?;
-                    fresh[usize::from(i != 0)].push(time);
+                    pair_times[usize::from(i != 0)] = time;
+                    slowest_wall = slowest_wall.max(wall);
+                    if round >= 2 {
+                        fresh[usize::from(i != 0)].push(time);
+                    }
                     if i == 0 {
                         report.original_measurements.timed_calls_checked += expected.len() as u64;
                     } else {
@@ -1375,13 +1420,53 @@ pub fn evaluate_cached<'a>(
                             expected.len() as u64;
                     }
                 }
+                if round < 2 {
+                    let wall_cap = sampling_deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_secs_f64()
+                        * 1e6
+                        / ((planned_rounds - round) * 3) as f64
+                        * 0.6;
+                    let calibrated = calibrate_iterations(
+                        pair_times[0],
+                        slowest_wall,
+                        sizes[size_index],
+                        wall_cap,
+                    );
+                    iterations[size_index] = amortize_iterations(
+                        calibrated,
+                        MIN_FAST_SAMPLE_WORK_US,
+                        pair_times[0].min(pair_times[1]),
+                        slowest_wall,
+                        sizes[size_index],
+                        wall_cap,
+                    );
+                }
+                previous_pair = pair_start.elapsed();
+                if fresh[0].len() >= selection::minimum_samples(mode)
+                    && summarize(sizes[size_index], &fresh[0])
+                        .zip(summarize(sizes[size_index], &fresh[1]))
+                        .is_some_and(|(b, c)| {
+                            selection::bounds_decided(&b, &c, manifest.thresholds, mode)
+                        })
+                {
+                    break;
+                }
             }
-            Ok(crate::report::CacheConfirmation::measured(
+            let mut confirmation = crate::report::CacheConfirmation::measured(
                 sizes[size_index],
                 &fresh[0],
                 &fresh[1],
                 manifest.thresholds,
-            ))
+                mode,
+            );
+            if confirmation_budget
+                && !confirmation.confirmed
+                && confirmation.samples >= selection::minimum_samples(mode)
+            {
+                confirmation.reason = Some("budget reached".into());
+            }
+            Ok(confirmation)
         })();
         match result {
             Ok(confirmation) => {
@@ -1409,6 +1494,11 @@ pub fn evaluate_cached<'a>(
             }
         }
     }
+    report
+        .execution
+        .as_mut()
+        .unwrap()
+        .calibrated_iterations_per_size = iterations.to_vec();
     // Repeat checks on the SAME contexts, not new ones: state introduced by
     // checks/timing cannot silently turn into a later wrong result.
     for index in 0..workers.len() {
@@ -1483,33 +1573,38 @@ pub fn evaluate_cached<'a>(
             }
         }
     }
-    fn measurements(target: &mut Measurements, samples: &[Vec<f64>], sizes: &[u64], mode: Mode) {
+    fn measurements(
+        target: &mut Measurements,
+        samples: &[Vec<f64>],
+        sizes: &[u64],
+        mode: Mode,
+        stopped_by_bounds: bool,
+    ) {
         target.timings_per_size = samples
             .iter()
             .zip(sizes)
             .filter_map(|(s, size)| summarize(*size, s))
             .collect();
         target.samples_per_size = samples.iter().map(Vec::len).collect();
-        let minimum = samples.iter().map(Vec::len).min().unwrap_or(0);
-        target.confidence_level = if minimum >= 3 {
-            Some(0.95_f64.min(1.0 - 2_f64.powi(1 - minimum as i32)))
-        } else {
-            None
-        };
+        target.confidence_level = selection::confidence_level(&target.timings_per_size);
         if target.sampling_status.is_none() {
             target.sampling_status = Some(
                 if target.timings_per_size.len() != sizes.len() {
                     "insufficient samples"
                 } else if matches!(mode, Mode::Quick) {
                     "quick: 3 samples; exploratory 75% median range"
-                } else if target.timings_per_size.iter().all(|t| {
-                    (t.confidence_us.upper - t.median_us).max(t.median_us - t.confidence_us.lower)
-                        / t.median_us
-                        <= 0.05
-                }) {
+                } else if target
+                    .timings_per_size
+                    .last()
+                    .is_some_and(selection::interval_resolved)
+                {
                     "stable: median interval half-width <=5%"
                 } else {
-                    "cap reached: interval unresolved"
+                    if stopped_by_bounds {
+                        "bound decision resolved; median interval wider than 5%"
+                    } else {
+                        "round cap reached: median interval wider than 5%"
+                    }
                 }
                 .to_owned(),
             );
@@ -1517,14 +1612,26 @@ pub fn evaluate_cached<'a>(
     }
     let baseline_eligible = report.original_measurements.post_timing_checks_passed
         && report.original_measurements.sampling_status.is_none();
-    measurements(&mut report.original_measurements, &samples[0], &sizes, mode);
+    measurements(
+        &mut report.original_measurements,
+        &samples[0],
+        &sizes,
+        mode,
+        stopped_by_bounds,
+    );
     if baseline_eligible {
         cache.apply(0, &mut report.original_measurements);
     }
     let mut evaluations = Vec::new();
     for index in 1..count {
         let candidate = &mut report.candidates[index - 1];
-        measurements(&mut candidate.measurements, &samples[index], &sizes, mode);
+        measurements(
+            &mut candidate.measurements,
+            &samples[index],
+            &sizes,
+            mode,
+            stopped_by_bounds,
+        );
         if candidate.status == "passed" && candidate.measurements.post_timing_checks_passed {
             cache.apply(index, &mut candidate.measurements);
         }
@@ -1568,11 +1675,18 @@ pub fn evaluate_cached<'a>(
             candidate.reason = Some(report.decision.reason.clone());
         } else {
             candidate.not_selected_reason = candidate.reason.clone().or_else(|| {
+                if budget_capped
+                    && (evaluation.timings.len() != size_count
+                        || report.original_measurements.timings_per_size.len() != size_count)
+                {
+                    return Some("budget reached".into());
+                }
                 if !cache.permits_selection(offset + 1, &candidate.measurements)
                     && selection::select(
                         &report.original_measurements.timings_per_size,
                         std::slice::from_ref(evaluation),
                         parsed.manifest.thresholds,
+                        mode,
                     )
                     .winner
                         == evaluation.id
@@ -1591,6 +1705,7 @@ pub fn evaluate_cached<'a>(
                     evaluation,
                     parsed.manifest.thresholds,
                     &report.decision,
+                    mode,
                 )
             });
             candidate.reason = candidate.not_selected_reason.clone(); // Keep existing report consumers working.
@@ -1700,6 +1815,27 @@ fn calibrate_iterations(us: f64, wall_per_call: f64, size: u64, wall_cap: f64) -
     let memory = (100_000 / size.max(1)).clamp(1, 65_536) as usize;
     let budget = (wall_cap / wall_per_call.max(0.001)).floor().max(1.0) as usize;
     desired.min(memory).min(budget).max(1)
+}
+const MIN_FAST_SAMPLE_WORK_US: f64 = 1_000.0;
+fn target_work_us(mode: Mode) -> f64 {
+    if matches!(mode, Mode::Quick) {
+        2_000.0
+    } else {
+        20_000.0
+    }
+}
+fn amortize_iterations(
+    calibrated: usize,
+    floor_work_us: f64,
+    fastest_us: f64,
+    slowest_wall: f64,
+    size: u64,
+    wall_cap: f64,
+) -> usize {
+    let minimum = (floor_work_us / fastest_us.max(0.001)).ceil().max(1.0) as usize;
+    let memory = (100_000 / size.max(1)).clamp(1, 65_536) as usize;
+    let budget = (wall_cap / slowest_wall.max(0.001)).floor().max(1.0) as usize;
+    calibrated.max(minimum).min(memory).min(budget).max(1)
 }
 fn retain_complete_rounds(samples: &mut [Vec<Vec<f64>>], active: &[bool]) {
     let complete = samples
@@ -2733,6 +2869,37 @@ mod tests {
         assert_eq!(calibrate_iterations(1.0, 1000.0, 10, 5_000.0), 5);
         assert_eq!(calibrate_iterations(100_000.0, 100_000.0, 10, 1.0), 1);
     }
+    #[test]
+    fn calibration_amortizes_fast_candidates_without_relaxing_caps() {
+        let baseline = calibrate_iterations(500.0, 550.0, 1, 1_000_000.0);
+        assert_eq!(baseline, 40);
+        let count = amortize_iterations(
+            baseline,
+            MIN_FAST_SAMPLE_WORK_US,
+            1.0,
+            550.0,
+            1,
+            1_000_000.0,
+        );
+        assert_eq!(count, 1000);
+        assert!(count as f64 >= MIN_FAST_SAMPLE_WORK_US);
+        assert_eq!(
+            amortize_iterations(
+                baseline,
+                MIN_FAST_SAMPLE_WORK_US,
+                1.0,
+                550.0,
+                100_000,
+                1_000_000.0
+            ),
+            1
+        );
+        assert_eq!(
+            amortize_iterations(baseline, MIN_FAST_SAMPLE_WORK_US, 1.0, 550.0, 1, 550.0),
+            1
+        );
+    }
+
     #[test]
     fn partial_round_budget_cap_preserves_all_previous_samples() {
         let mut samples = vec![

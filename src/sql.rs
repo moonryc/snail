@@ -1,6 +1,6 @@
 //! PostgreSQL evaluation. SQL is parsed before connection and an intentionally
 //! narrow AST allowlist fails closed. The caller's server/template are trusted.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,7 +19,7 @@ use crate::Mode;
 use crate::error::{Error, ExitCode};
 use crate::manifest::{Inputs, ParsedManifest};
 use crate::report::{Measurements, Report};
-use crate::selection::{self, ConfidenceRange, Evaluation, Timing};
+use crate::selection::{self, Evaluation, Timing};
 
 type SqlResult<T> = Result<T, String>;
 const MARKER: &str = "snail tool-only template v1";
@@ -33,9 +33,14 @@ pub struct PostgresOptions {
     #[serde(default)]
     pub writing: bool,
     pub parameters: Vec<ParameterType>,
+    #[serde(default = "default_max_parameters")]
+    pub max_parameters: usize,
     pub scales: Vec<Scale>,
     #[serde(default = "default_timeout")]
     pub statement_timeout_ms: u64,
+}
+fn default_max_parameters() -> usize {
+    16
 }
 fn default_timeout() -> u64 {
     500
@@ -70,7 +75,8 @@ impl PostgresOptions {
     pub fn validate(&self, inputs: &Inputs) -> Result<(), Error> {
         template_name(&self.template)?;
         if !(1..=2000).contains(&self.statement_timeout_ms)
-            || self.parameters.len() > 16
+            || !(1..=64).contains(&self.max_parameters)
+            || self.parameters.len() > self.max_parameters
             || self.scales.len() != 3
             || self.scales.iter().any(|s| s.size == 0)
             || self.scales.windows(2).any(|w| w[0].size >= w[1].size)
@@ -79,7 +85,7 @@ impl PostgresOptions {
             || inputs.generated_sizes.is_some()
         {
             return Err(Error::invalid(
-                "SQL requires three increasing postgres.scales, <=16 parameters, <=256 cases, timeout 1..2000ms; inputs.types/generated_sizes are TS/JS-only",
+                "SQL requires three increasing postgres.scales, parameters within max_parameters (default 16, hard max 64), <=256 cases, timeout 1..2000ms; inputs.types/generated_sizes are TS/JS-only",
             ));
         }
         for t in &self.parameters {
@@ -353,6 +359,10 @@ pub struct RunOptions {
     pub allow_remote_plaintext: bool,
     pub progress: bool,
 }
+fn sql_timing(size: u64, data: &[f64]) -> Option<Timing> {
+    crate::execution::summarize(size, data)
+}
+
 #[cfg(test)]
 fn config(url: &str) -> Result<Config, Error> {
     config_with_options(url, RunOptions::default())
@@ -634,40 +644,24 @@ fn validate_import(dump: &str) -> Result<(), Error> {
             }
         }
         fn pre_visit_relation(&mut self, n: &ObjectName) -> ControlFlow<String> {
-            Policy {
-                tables: BTreeSet::new(),
-                writing: false,
-            }
-            .pre_visit_relation(n)
+            Policy::new(false).pre_visit_relation(n)
         }
         fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<String> {
-            Policy {
-                tables: BTreeSet::new(),
-                writing: false,
-            }
-            .pre_visit_query(q)
+            Policy::new(false).pre_visit_query(q)
         }
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<String> {
             if matches!(e,Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("generate_series"))
             {
                 return ControlFlow::Continue(());
             }
-            Policy {
-                tables: BTreeSet::new(),
-                writing: false,
-            }
-            .pre_visit_expr(e)
+            Policy::new(false).pre_visit_expr(e)
         }
         fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<String> {
             if matches!(t,TableFactor::Table{name,args:Some(_),..} if name.to_string().eq_ignore_ascii_case("generate_series"))
             {
                 return ControlFlow::Continue(());
             }
-            Policy {
-                tables: BTreeSet::new(),
-                writing: false,
-            }
-            .pre_visit_table_factor(t)
+            Policy::new(false).pre_visit_table_factor(t)
         }
     }
     let statements = Parser::parse_sql(&PostgreSqlDialect {}, dump)
@@ -851,56 +845,342 @@ impl Drop for Scratch {
     }
 }
 
+// Query identity maps preserve nonrecursive CTE visibility: each definition sees
+// only preceding siblings, while the main body sees all local definitions.
 struct Policy {
     writing: bool,
     tables: BTreeSet<String>,
+    write_tables: BTreeSet<String>,
+    scopes: Vec<BTreeSet<String>>,
+    cte_scopes: BTreeMap<usize, BTreeSet<String>>,
+    function_relations: BTreeSet<usize>,
+    temporal_parameters: BTreeSet<usize>,
+    explicit_text_literals: BTreeSet<usize>,
 }
+impl Policy {
+    fn new(writing: bool) -> Self {
+        Self {
+            writing,
+            tables: BTreeSet::new(),
+            write_tables: BTreeSet::new(),
+            scopes: vec![],
+            cte_scopes: BTreeMap::new(),
+            function_relations: BTreeSet::new(),
+            temporal_parameters: BTreeSet::new(),
+            explicit_text_literals: BTreeSet::new(),
+        }
+    }
+    fn exempt_literal(&mut self, e: &Expr) {
+        match e {
+            Expr::Nested(e) => self.exempt_literal(e),
+            Expr::Value(_) => {
+                self.explicit_text_literals
+                    .insert(e as *const Expr as usize);
+            }
+            _ => {}
+        }
+    }
+    fn known_temporal(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Nested(e) => self.known_temporal(e),
+            Expr::Cast { data_type, .. } => temporal_type(&data_type.to_string()),
+            Expr::TypedString(s) => temporal_type(&s.data_type.to_string()),
+            Expr::Value(v) => match &v.value {
+                ast::Value::Placeholder(p) => p
+                    .strip_prefix('$')
+                    .and_then(|p| p.parse::<usize>().ok())
+                    .is_some_and(|n| self.temporal_parameters.contains(&n)),
+                ast::Value::Null => true,
+                _ => false,
+            },
+            Expr::Function(f) => ["to_date", "to_timestamp", "date_trunc"]
+                .contains(&f.name.to_string().to_ascii_lowercase().as_str()),
+            Expr::AtTimeZone { timestamp, .. } => self.known_temporal(timestamp),
+            _ => false,
+        }
+    }
+    fn temporal_cast_source(&self, e: &Expr, target: &str) -> bool {
+        match e {
+            Expr::Nested(e) => self.temporal_cast_source(e, target),
+            Expr::Value(v) if literal_text(&v.value).is_some() => {
+                fixed_temporal_for_type(literal_text(&v.value).unwrap(), target)
+            }
+            _ => self.known_temporal(e),
+        }
+    }
+    fn relation(&mut self, n: &ObjectName, physical: bool) -> ControlFlow<String> {
+        let name = n.to_string();
+        let table = name.strip_prefix("public.").unwrap_or(&name);
+        if !identifier(table) {
+            return ControlFlow::Break("only unquoted public table identifiers are allowed; cross-database/schema access forbidden".into());
+        }
+        if physical {
+            self.write_tables.insert(table.into());
+        }
+        if physical
+            || name.starts_with("public.")
+            || !self.scopes.last().is_some_and(|s| s.contains(table))
+        {
+            self.tables.insert(table.into());
+        }
+        ControlFlow::Continue(())
+    }
+}
+fn json_table_function(n: &str) -> bool {
+    [
+        "json_array_elements",
+        "json_array_elements_text",
+        "json_each",
+        "json_each_text",
+        "json_object_keys",
+        "jsonb_array_elements",
+        "jsonb_array_elements_text",
+        "jsonb_each",
+        "jsonb_each_text",
+        "jsonb_object_keys",
+        "jsonb_path_query",
+    ]
+    .contains(&n)
+}
+fn function_args(f: &ast::Function) -> Option<Vec<&Expr>> {
+    let ast::FunctionArguments::List(args) = &f.args else {
+        return None;
+    };
+    args.args
+        .iter()
+        .map(|a| match a {
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
+            | ast::FunctionArg::Named {
+                arg: ast::FunctionArgExpr::Expr(e),
+                ..
+            } => Some(e),
+            _ => None,
+        })
+        .collect()
+}
+fn explicit_format(f: &ast::Function) -> bool {
+    function_args(f).is_some_and(|a| {
+        a.len() == 2
+            && matches!(a[1],Expr::Value(v) if literal_text(&v.value).is_some_and(|s|!s.is_empty()))
+    })
+}
+fn temporal_type(t: &str) -> bool {
+    let t = t.to_ascii_uppercase();
+    t == "DATE"
+        || t.starts_with("TIMESTAMP")
+        || t == "TIMESTAMPTZ"
+        || t == "TIME"
+        || t == "TIMETZ"
+        || t.starts_with("TIME WITH")
+}
+fn literal_text(v: &ast::Value) -> Option<&str> {
+    // The parser decodes PostgreSQL E and default U& escapes before visiting.
+    match v {
+        ast::Value::SingleQuotedString(s)
+        | ast::Value::EscapedStringLiteral(s)
+        | ast::Value::UnicodeStringLiteral(s) => Some(s),
+        ast::Value::DollarQuotedString(s) => Some(&s.value),
+        _ => None,
+    }
+}
+fn relative_keyword(v: &ast::Value) -> bool {
+    literal_text(v).is_some_and(|s| {
+        ["now", "today", "tomorrow", "yesterday"]
+            .iter()
+            .any(|k| s.trim().eq_ignore_ascii_case(k))
+    })
+}
+fn fixed_temporal_literal(s: &str) -> bool {
+    if s.eq_ignore_ascii_case("infinity") || s.eq_ignore_ascii_case("-infinity") {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && [0, 1, 2, 3, 5, 6, 8, 9]
+            .iter()
+            .all(|i| bytes[*i].is_ascii_digit())
+        && (bytes.len() == 10 || b"Tt ".contains(&bytes[10]))
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_digit() || b"-+:/ .TZtz".contains(b))
+}
+fn fixed_temporal_for_type(s: &str, t: &str) -> bool {
+    let t = t.to_ascii_uppercase();
+    if t.starts_with("TIME") && !t.starts_with("TIMESTAMP") {
+        let b = s.as_bytes();
+        return b.len() >= 5
+            && b[0].is_ascii_digit()
+            && b[1].is_ascii_digit()
+            && b[2] == b':'
+            && b[3].is_ascii_digit()
+            && b[4].is_ascii_digit()
+            && b.iter()
+                .all(|b| b.is_ascii_digit() || b"-+:. TZtz".contains(b));
+    }
+    fixed_temporal_literal(s)
+}
+fn no_relative_temporal_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(e) => no_relative_temporal_literal(e),
+        Expr::Value(v) => {
+            !matches!(&v.value,ast::Value::SingleQuotedString(s) if !fixed_temporal_literal(s))
+        }
+        _ => true,
+    }
+}
+fn temporal_parameter(p: &ParameterType) -> bool {
+    match p {
+        ParameterType::Timestamptz {} | ParameterType::Date {} => true,
+        ParameterType::Nullable { items } => temporal_parameter(items),
+        _ => false,
+    }
+}
+
 impl Visitor for Policy {
     type Break = String;
     fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<String> {
         if !matches!(s, Statement::Query(_))
-            && !(self.writing && matches!(s, Statement::Update { .. } | Statement::Delete(_)))
+            && !(self.writing
+                && matches!(
+                    s,
+                    Statement::Update { .. } | Statement::Delete(_) | Statement::Insert(_)
+                ))
         {
-            return ControlFlow::Break("only SELECT (or explicit writing UPDATE/DELETE) is permitted; DDL/COPY/multiple statements forbidden".into());
+            return ControlFlow::Break("only SELECT (or explicit writing INSERT/UPDATE/DELETE) is permitted; DDL/COPY/multiple statements forbidden".into());
+        }
+        match s {
+            Statement::Insert(i) => {
+                if i.or.is_some()
+                    || i.ignore
+                    || i.overwrite
+                    || i.source.is_none()
+                    || !i.assignments.is_empty()
+                    || i.partitioned.is_some()
+                    || !i.after_columns.is_empty()
+                    || i.on.is_some()
+                    || i.replace_into
+                    || i.priority.is_some()
+                    || i.insert_alias.is_some()
+                    || i.settings.is_some()
+                    || i.format_clause.is_some()
+                {
+                    return ControlFlow::Break(
+                        "only PostgreSQL INSERT VALUES/SELECT with optional RETURNING is supported"
+                            .into(),
+                    );
+                }
+                let ast::TableObject::TableName(n) = &i.table else {
+                    return ControlFlow::Break("INSERT requires a public table".into());
+                };
+                self.relation(n, true)?;
+            }
+            Statement::Update { table, .. } => {
+                if let TableFactor::Table { name, .. } = &table.relation {
+                    self.relation(name, true)?;
+                }
+            }
+            Statement::Delete(d) => {
+                let (ast::FromTable::WithFromKeyword(tables)
+                | ast::FromTable::WithoutKeyword(tables)) = &d.from;
+                for t in tables {
+                    if let TableFactor::Table { name, .. } = &t.relation {
+                        self.relation(name, true)?;
+                    }
+                }
+            }
+            _ => {}
         }
         ControlFlow::Continue(())
     }
     fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<String> {
-        if q.with.is_some()
-            || !q.locks.is_empty()
+        if q.with.as_ref().is_some_and(|w| w.recursive) {
+            return ControlFlow::Break(
+                "WITH RECURSIVE is unsupported: no proven recursion bound".into(),
+            );
+        }
+        let mut visible = self
+            .cte_scopes
+            .remove(&(q as *const ast::Query as usize))
+            .unwrap_or_else(|| self.scopes.last().cloned().unwrap_or_default());
+        if let Some(w) = &q.with {
+            let mut local = BTreeSet::new();
+            for c in &w.cte_tables {
+                let name = &c.alias.name;
+                if name.quote_style.is_some()
+                    || !identifier(&name.value)
+                    || !local.insert(name.value.clone())
+                    || c.from.is_some()
+                {
+                    return ControlFlow::Break(
+                        "CTEs require distinct unquoted public-style names and PostgreSQL syntax"
+                            .into(),
+                    );
+                }
+                self.cte_scopes
+                    .insert(&*c.query as *const ast::Query as usize, visible.clone());
+                visible.insert(name.value.clone());
+            }
+        }
+        self.scopes.push(visible);
+        if !q.locks.is_empty()
             || q.for_clause.is_some()
             || q.settings.is_some()
             || q.format_clause.is_some()
             || !q.pipe_operators.is_empty()
         {
             return ControlFlow::Break(
-                "WITH, locking clauses and non-PostgreSQL query extensions are unsupported".into(),
+                "locking clauses and non-PostgreSQL query extensions are unsupported".into(),
             );
         }
-        fn safe_set(s: &SetExpr) -> bool {
+        fn safe_set(s: &SetExpr, writing: bool) -> bool {
             match s {
                 SetExpr::Select(s) => s.into.is_none(),
                 SetExpr::Query(_) => true,
-                SetExpr::SetOperation { left, right, .. } => safe_set(left) && safe_set(right),
+                SetExpr::SetOperation { left, right, .. } => {
+                    safe_set(left, writing) && safe_set(right, writing)
+                }
                 SetExpr::Values(_) => true,
+                SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) => writing,
                 _ => false,
             }
         }
-        if !safe_set(&q.body) {
-            return ControlFlow::Break("query must be SELECT/VALUES without INTO".into());
+        if !safe_set(&q.body, self.writing) {
+            return ControlFlow::Break(
+                "query must be SELECT/VALUES without INTO (data-modifying CTEs require writing)"
+                    .into(),
+            );
         }
+        ControlFlow::Continue(())
+    }
+    fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<String> {
+        self.scopes.pop();
         ControlFlow::Continue(())
     }
     fn pre_visit_relation(&mut self, n: &ObjectName) -> ControlFlow<String> {
-        let name = n.to_string();
-        let table = name.strip_prefix("public.").unwrap_or(&name);
-        if !identifier(table) {
-            return ControlFlow::Break("only unquoted public table identifiers are allowed; cross-database/schema access forbidden".into());
+        if self
+            .function_relations
+            .contains(&(n as *const ObjectName as usize))
+        {
+            return ControlFlow::Continue(());
         }
-        self.tables.insert(table.into());
-        ControlFlow::Continue(())
+        self.relation(n, false)
     }
     fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<String> {
+        if let TableFactor::Table {
+            name,
+            args: Some(_),
+            version: None,
+            sample: None,
+            ..
+        } = t
+            && json_table_function(&name.to_string().to_ascii_lowercase())
+        {
+            self.function_relations
+                .insert(name as *const ObjectName as usize);
+            return ControlFlow::Continue(());
+        }
         if !matches!(
             t,
             TableFactor::Table {
@@ -921,31 +1201,113 @@ impl Visitor for Policy {
         let safe = match e {
             Expr::Function(f) => {
                 let n = f.name.to_string().to_ascii_lowercase();
-                [
-                    "count",
-                    "sum",
-                    "avg",
-                    "min",
-                    "max",
-                    "coalesce",
-                    "nullif",
-                    "lower",
-                    "upper",
-                    "length",
-                    "abs",
-                    "round",
-                    "array_agg",
-                    "cardinality",
-                    "unnest",
-                    "greatest",
-                    "least",
-                ]
-                .contains(&n.as_str())
+                if ["to_char", "to_date", "to_timestamp"].contains(&n.as_str()) {
+                    if explicit_format(f) {
+                        for (i, arg) in function_args(f).unwrap().into_iter().enumerate() {
+                            if n != "to_char" || i == 1 {
+                                self.exempt_literal(arg);
+                            }
+                        }
+                    }
+                    return if explicit_format(f) {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break("date/time formatting requires an explicit nonempty literal format and two arguments".into())
+                    };
+                }
+                if ["date_trunc", "date_part", "age"].contains(&n.as_str())
+                    && !function_args(f).is_some_and(|a| {
+                        a.iter()
+                            .skip(usize::from(n != "age"))
+                            .all(|e| no_relative_temporal_literal(e))
+                    })
+                {
+                    return ControlFlow::Break(
+                        "relative or incomplete temporal literals are refused".into(),
+                    );
+                }
+                if n == "age" && !function_args(f).is_some_and(|a| a.len() == 2) {
+                    return ControlFlow::Break("age requires two explicit dates; clock-dependent one-argument age is refused".into());
+                }
+                json_table_function(&n)
+                    || [
+                        "date_trunc",
+                        "date_part",
+                        "age",
+                        "make_interval",
+                        "json_build_object",
+                        "jsonb_build_object",
+                        "json_build_array",
+                        "jsonb_build_array",
+                        "json_agg",
+                        "jsonb_agg",
+                        "json_object_agg",
+                        "jsonb_object_agg",
+                        "to_json",
+                        "to_jsonb",
+                        "array_to_json",
+                        "row_to_json",
+                        "json_array_length",
+                        "jsonb_array_length",
+                        "json_typeof",
+                        "jsonb_typeof",
+                        "json_extract_path",
+                        "json_extract_path_text",
+                        "jsonb_extract_path",
+                        "jsonb_extract_path_text",
+                        "json_strip_nulls",
+                        "jsonb_strip_nulls",
+                        "jsonb_set",
+                        "jsonb_insert",
+                        "jsonb_path_exists",
+                        "jsonb_path_match",
+                        "jsonb_path_query_array",
+                        "jsonb_path_query_first",
+                        "count",
+                        "sum",
+                        "avg",
+                        "min",
+                        "max",
+                        "coalesce",
+                        "nullif",
+                        "lower",
+                        "upper",
+                        "length",
+                        "abs",
+                        "round",
+                        "array_agg",
+                        "cardinality",
+                        "unnest",
+                        "greatest",
+                        "least",
+                    ]
+                    .contains(&n.as_str())
             }
-            Expr::Cast { data_type, .. } => safe_cast(&data_type.to_string()),
-            Expr::TypedString(s) => safe_cast(&s.data_type.to_string()),
+            Expr::Cast {
+                data_type, expr, ..
+            } => {
+                if data_type.to_string().eq_ignore_ascii_case("TEXT") {
+                    self.exempt_literal(expr);
+                }
+                safe_cast(&data_type.to_string())
+                    && (!temporal_type(&data_type.to_string())
+                        || self.temporal_cast_source(expr, &data_type.to_string()))
+            }
+            Expr::TypedString(s) => {
+                if relative_keyword(&s.value.value)
+                    && !s.data_type.to_string().eq_ignore_ascii_case("TEXT")
+                {
+                    return ControlFlow::Break(
+                        "relative date keywords are refused because they read the clock".into(),
+                    );
+                }
+                safe_cast(&s.data_type.to_string())
+                    && (!temporal_type(&s.data_type.to_string())
+                        || matches!(&s.value.value,ast::Value::SingleQuotedString(v) if fixed_temporal_for_type(v,&s.data_type.to_string())))
+            }
             Expr::BinaryOp { op, .. } => [
                 "+", "-", "*", "/", "%", "=", "<>", "!=", "<", ">", "<=", ">=", "AND", "OR", "||",
+                "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|", "?&", "@?", "@@", "#-",
             ]
             .contains(&op.to_string().as_str()),
             Expr::UnaryOp { op, .. } => ["+", "-", "NOT"].contains(&op.to_string().as_str()),
@@ -956,9 +1318,21 @@ impl Visitor for Policy {
             Expr::AnyOp { compare_op, .. } | Expr::AllOp { compare_op, .. } => {
                 ["=", "<>", "!=", "<", ">", "<=", ">="].contains(&compare_op.to_string().as_str())
             }
-            Expr::Identifier(_)
+            Expr::Value(v) => {
+                if relative_keyword(&v.value)
+                    && !self
+                        .explicit_text_literals
+                        .contains(&(e as *const Expr as usize))
+                {
+                    return ControlFlow::Break("relative date keywords are refused because they read the clock; use explicitly typed text for text-only values".into());
+                }
+                true
+            }
+            Expr::Extract { expr, .. } => no_relative_temporal_literal(expr),
+            Expr::AtTimeZone { timestamp, .. } => no_relative_temporal_literal(timestamp),
+            Expr::Interval(_)
+            | Expr::Identifier(_)
             | Expr::CompoundIdentifier(_)
-            | Expr::Value(_)
             | Expr::Nested(_)
             | Expr::Case { .. }
             | Expr::Exists { .. }
@@ -1011,6 +1385,17 @@ fn safe_cast(t: &str) -> bool {
         "BOOL",
         "DOUBLE PRECISION",
         "FLOAT8",
+        "DATE",
+        "TIMESTAMP",
+        "TIMESTAMP WITHOUT TIME ZONE",
+        "TIME",
+        "TIME WITH TIME ZONE",
+        "TIME WITHOUT TIME ZONE",
+        "TIMETZ",
+        "INTERVAL",
+        "JSON",
+        "JSONB",
+        "JSONPATH",
         "TIMESTAMPTZ",
         "TIMESTAMP WITH TIME ZONE",
         "INT[]",
@@ -1020,11 +1405,21 @@ fn safe_cast(t: &str) -> bool {
     ]
     .contains(&t.to_ascii_uppercase().as_str())
 }
+#[derive(Debug)]
 struct Checked {
     tables: BTreeSet<String>,
+    write_tables: BTreeSet<String>,
     ordered: bool,
 }
+#[cfg(test)]
 fn check_sql(code: &str, writing: bool) -> SqlResult<Checked> {
+    check_sql_with_parameters(code, writing, &[])
+}
+fn check_sql_with_parameters(
+    code: &str,
+    writing: bool,
+    parameters: &[ParameterType],
+) -> SqlResult<Checked> {
     if code.len() > 256 * 1024 {
         return Err("SQL exceeds 256 KiB".into());
     }
@@ -1033,10 +1428,12 @@ fn check_sql(code: &str, writing: bool) -> SqlResult<Checked> {
     if statements.len() != 1 {
         return Err("exactly one SQL statement is required".into());
     }
-    let mut p = Policy {
-        writing,
-        tables: BTreeSet::new(),
-    };
+    let mut p = Policy::new(writing);
+    p.temporal_parameters = parameters
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| temporal_parameter(t).then_some(i + 1))
+        .collect();
     if let ControlFlow::Break(e) = statements.visit(&mut p) {
         return Err(e);
     }
@@ -1046,6 +1443,7 @@ fn check_sql(code: &str, writing: bool) -> SqlResult<Checked> {
     let ordered = matches!(&statements[0],Statement::Query(q) if ordered_query(q));
     Ok(Checked {
         tables: p.tables,
+        write_tables: p.write_tables,
         ordered,
     })
 }
@@ -1666,7 +2064,12 @@ pub struct SqlDetails {
     pub explain_winner: Vec<String>,
 }
 
-fn verify_tables(client: &mut Client, tables: &BTreeSet<String>, writing: bool) -> SqlResult<()> {
+fn verify_tables(
+    client: &mut Client,
+    tables: &BTreeSet<String>,
+    writing: bool,
+    write_tables: &BTreeSet<String>,
+) -> SqlResult<()> {
     for table in tables {
         let row=client.query_opt("SELECT c.relkind::text,c.relrowsecurity,c.relhasrules, EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=c.oid AND NOT tgisinternal), EXISTS(SELECT 1 FROM pg_inherits WHERE inhparent=c.oid OR inhrelid=c.oid) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1", &[table]).map_err(pg_error)?.ok_or_else(||format!("table public.{table} does not exist"))?;
         if row.get::<_, String>(0) != "r"
@@ -1679,10 +2082,10 @@ fn verify_tables(client: &mut Client, tables: &BTreeSet<String>, writing: bool) 
                 "public.{table}: only ordinary tables without inheritance/RLS/rules/user triggers are supported"
             ));
         }
-        let unsafe_columns:i64=client.query_one("SELECT count(*) FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid JOIN pg_namespace n ON n.oid=t.typnamespace WHERE a.attrelid=('public.' || $1)::regclass AND a.attnum>0 AND NOT a.attisdropped AND (n.nspname<>'pg_catalog' OR a.attgenerated<>'')",&[table]).map_err(pg_error)?.get(0);
+        let unsafe_columns:i64=client.query_one("SELECT count(*) FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid JOIN pg_namespace n ON n.oid=t.typnamespace WHERE a.attrelid=('public.' || $1)::regclass AND a.attnum>0 AND NOT a.attisdropped AND (n.nspname<>'pg_catalog' OR a.attgenerated<>'' OR ($2 AND (a.atthasdef OR a.attidentity<>'')))",&[table,&writing]).map_err(pg_error)?.get(0);
         if unsafe_columns > 0 {
             return Err(format!(
-                "public.{table}: custom/generated column types unsupported"
+                "public.{table}: custom/generated columns or writing defaults/identity unsupported"
             ));
         }
         if writing {
@@ -1700,7 +2103,7 @@ fn verify_tables(client: &mut Client, tables: &BTreeSet<String>, writing: bool) 
             )
             .map_err(pg_error)?
             .get::<_, bool>(0);
-        if !nonempty {
+        if !nonempty && !write_tables.contains(table) {
             return Err(format!(
                 "public.{table} is empty; timing empty tables is meaningless"
             ));
@@ -1871,7 +2274,10 @@ pub fn evaluate_cached<'a>(
     let codes: Vec<_> = std::iter::once(parsed.manifest.original.code.as_str())
         .chain(parsed.manifest.candidates.iter().map(|c| c.code.as_str()))
         .collect();
-    let checked: SqlResult<Vec<_>> = codes.iter().map(|c| check_sql(c, pg.writing)).collect();
+    let checked: SqlResult<Vec<_>> = codes
+        .iter()
+        .map(|c| check_sql_with_parameters(c, pg.writing, &pg.parameters))
+        .collect();
     let checked = checked.map_err(|s| Error::new(ExitCode::Unsupported, s))?;
     install_interrupts()?;
     check_interrupted()?;
@@ -1900,7 +2306,7 @@ pub fn evaluate_cached<'a>(
         let _cancel = CancelTarget::set(&client);
         let budget_cancel = BudgetCancel::new(&client, Some(deadline));
         check_interrupted()?;
-        client.batch_execute(&format!("SET statement_timeout='{}ms'; SET lock_timeout='100ms'; SET idle_in_transaction_session_timeout='2000ms'; SET search_path=pg_catalog,public; SET timezone='UTC'; SET standard_conforming_strings=on",pg.statement_timeout_ms)).map_err(|e|runtime(pg_error(e)))?;
+        client.batch_execute(&format!("SET statement_timeout='{}ms'; SET lock_timeout='100ms'; SET idle_in_transaction_session_timeout='2000ms'; SET search_path=pg_catalog,public; SET timezone='UTC'; SET standard_conforming_strings=on; SET datestyle='ISO, YMD'; SET lc_time='C'",pg.statement_timeout_ms)).map_err(|e|runtime(pg_error(e)))?;
         let tables: BTreeSet<_> = checked
             .iter()
             .flat_map(|c| c.tables.iter().cloned())
@@ -1921,7 +2327,11 @@ pub fn evaluate_cached<'a>(
                 "template contains user/extension routines; only built-in data templates are supported",
             ));
         }
-        verify_tables(&mut client, &tables, pg.writing)
+        let write_tables = checked
+            .iter()
+            .flat_map(|c| c.write_tables.iter().cloned())
+            .collect();
+        verify_tables(&mut client, &tables, pg.writing, &write_tables)
             .map_err(|s| Error::new(ExitCode::Unsupported, s))?;
         client
             .batch_execute("SET statement_timeout='2000ms'; ANALYZE")
@@ -2369,7 +2779,12 @@ fn evaluate_queries(
         .as_mut()
         .unwrap()
         .calibrated_iterations_per_size = iterations.clone();
-    let rounds = if matches!(mode, Mode::Quick) { 3 } else { 28 };
+    let rounds = if matches!(mode, Mode::Quick) {
+        3
+    } else {
+        selection::MAX_PRECISE_ROUNDS
+    };
+    let mut stopped_by_bounds = false;
     let mut capped = false;
     let mut previous_round = Duration::from_millis(50);
     for round in 0..if all_cached { 0 } else { rounds } {
@@ -2472,9 +2887,8 @@ fn evaluate_queries(
                 }
             }
         }
-        if matches!(mode, Mode::Precise)
-            && round >= 7
-            && samples.iter().enumerate().all(|(i, sizes)| {
+        if matches!(mode, Mode::Precise) && round >= 7 {
+            let stable = samples.iter().enumerate().all(|(i, sizes)| {
                 !active[i]
                     || cache.hit(i)
                     || sizes.iter().all(|v| {
@@ -2482,9 +2896,17 @@ fn evaluate_queries(
                             (t.confidence_us.upper - t.confidence_us.lower) / t.median_us <= 0.05
                         })
                     })
-            })
-        {
-            break;
+            });
+            let decided = cache.sampling_decided(
+                &active,
+                &samples,
+                &pg.scales.iter().map(|s| s.size).collect::<Vec<_>>(),
+                parsed.manifest.thresholds,
+            );
+            if stable || decided {
+                stopped_by_bounds = decided && !stable;
+                break;
+            }
         }
     }
     // Confirm imported comparisons before repeating all checks on the same DB.
@@ -2497,7 +2919,20 @@ fn evaluate_queries(
         let result = (|| -> Result<crate::report::CacheConfirmation, (usize, String)> {
             let count = iterations[2];
             let mut fresh = [Vec::new(), Vec::new()];
-            for round in 0..3 {
+            let mut previous_pair = Duration::ZERO;
+            let mut confirmation_budget = false;
+            for round in 0..if matches!(mode, Mode::Quick) {
+                3
+            } else {
+                selection::MAX_PRECISE_ROUNDS
+            } {
+                if sampling_deadline.saturating_duration_since(Instant::now())
+                    < previous_pair.mul_f64(1.4)
+                {
+                    confirmation_budget = true;
+                    break;
+                }
+                let pair_start = Instant::now();
                 let mut args = Vec::new();
                 let mut oracle = Vec::new();
                 for call in 0..count {
@@ -2542,13 +2977,31 @@ fn evaluate_queries(
                     }
                     fresh[usize::from(i != 0)].push(total / count as f64);
                 }
+                previous_pair = pair_start.elapsed();
+                if fresh[0].len() >= selection::minimum_samples(mode)
+                    && sql_timing(sizes[2], &fresh[0])
+                        .zip(sql_timing(sizes[2], &fresh[1]))
+                        .is_some_and(|(b, c)| {
+                            selection::bounds_decided(&b, &c, parsed.manifest.thresholds, mode)
+                        })
+                {
+                    break;
+                }
             }
-            Ok(crate::report::CacheConfirmation::measured(
+            let mut confirmation = crate::report::CacheConfirmation::measured(
                 sizes[2],
                 &fresh[0],
                 &fresh[1],
                 parsed.manifest.thresholds,
-            ))
+                mode,
+            );
+            if confirmation_budget
+                && !confirmation.confirmed
+                && confirmation.samples >= selection::minimum_samples(mode)
+            {
+                confirmation.reason = Some("budget reached".into());
+            }
+            Ok(confirmation)
         })();
         match result {
             Ok(confirmation) => {
@@ -2579,39 +3032,38 @@ fn evaluate_queries(
         let m = measurements(report, i);
         m.samples_per_size = samples[i].iter().map(Vec::len).collect();
         m.post_timing_checks_passed = active[i];
-        m.confidence_level = if m.samples_per_size.iter().any(|n| *n < 3) {
-            None
-        } else {
-            Some(1.0 - 2.0_f64.powi(1 - *m.samples_per_size.iter().min().unwrap() as i32))
-        };
         m.sampling_status = Some(
             if capped {
                 "quick budget reached / wall-budget cap; complete earlier rounds retained"
             } else if matches!(mode, Mode::Quick) {
                 "quick exploratory range"
             } else {
-                "adaptive 8–28 rounds; descriptive range (stable or cap)"
+                "adaptive 8–128 rounds; descriptive range (decision, precision, or cap)"
             }
             .into(),
         );
-        for (scale, data) in samples[i].iter_mut().enumerate() {
-            if data.len() >= 3 {
-                data.sort_by(f64::total_cmp);
-                let n = data.len();
-                let median = if n % 2 == 0 {
-                    (data[n / 2 - 1] + data[n / 2]) / 2.
-                } else {
-                    data[n / 2]
-                };
-                m.timings_per_size.push(Timing {
-                    size: pg.scales[scale].size,
-                    median_us: median,
-                    confidence_us: ConfidenceRange {
-                        lower: data[0],
-                        upper: data[n - 1],
-                    },
-                });
+        for (scale, data) in samples[i].iter().enumerate() {
+            if let Some(t) = sql_timing(pg.scales[scale].size, data) {
+                m.timings_per_size.push(t);
             }
+        }
+        m.confidence_level = selection::confidence_level(&m.timings_per_size);
+        if !capped && matches!(mode, Mode::Precise) {
+            m.sampling_status = Some(
+                if m.timings_per_size
+                    .last()
+                    .is_some_and(selection::interval_resolved)
+                {
+                    "stable: median interval half-width <=5%"
+                } else {
+                    if stopped_by_bounds {
+                        "bound decision resolved; median interval wider than 5%"
+                    } else {
+                        "round cap reached: median interval wider than 5%"
+                    }
+                }
+                .into(),
+            );
         }
     }
     for (i, enabled) in active.iter().enumerate() {
@@ -2652,11 +3104,18 @@ fn evaluate_queries(
     }
     for (offset, (c, e)) in report.candidates.iter_mut().zip(&evaluations).enumerate() {
         c.not_selected_reason = c.reason.clone().or_else(|| {
+            if capped
+                && (e.timings.len() != 3
+                    || report.original_measurements.timings_per_size.len() != 3)
+            {
+                return Some("budget reached".into());
+            }
             if !cache.permits_selection(offset + 1, &c.measurements)
                 && selection::select(
                     &report.original_measurements.timings_per_size,
                     std::slice::from_ref(e),
                     parsed.manifest.thresholds,
+                    mode,
                 )
                 .winner
                     == e.id
@@ -2668,6 +3127,7 @@ fn evaluate_queries(
                 e,
                 parsed.manifest.thresholds,
                 &report.decision,
+                mode,
             )
         });
         if c.id == report.decision.winner {
@@ -2701,6 +3161,42 @@ fn evaluate_queries(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn final_sql_interval_matches_the_sampling_interval() {
+        let mut data: Vec<f64> = (0..28).map(|i| 1000.0 + f64::from(i)).collect();
+        data[27] = 2000.0;
+        let stopping = crate::execution::summarize(10, &data).unwrap();
+        let final_timing = super::sql_timing(10, &data).unwrap();
+        assert_eq!(
+            final_timing.confidence_us.upper,
+            stopping.confidence_us.upper
+        );
+        assert_eq!(
+            final_timing.confidence_us.lower,
+            stopping.confidence_us.lower
+        );
+        assert!(super::selection::interval_resolved(&final_timing));
+    }
+
+    #[test]
+    fn sql_outlier_pair_does_not_veto_a_resolved_fivefold_gain() {
+        let mut base = vec![100.0; 28];
+        base[0] = 80.0;
+        base[27] = 120.0;
+        let baseline = super::sql_timing(10, &base).unwrap();
+        let fast = super::sql_timing(10, &[20.0; 28]).unwrap();
+        let decision = super::selection::select(
+            &[baseline],
+            &[super::Evaluation {
+                id: "rewrite".into(),
+                passed: true,
+                timings: vec![fast],
+            }],
+            crate::manifest::Thresholds::default(),
+            crate::Mode::Precise,
+        );
+        assert_eq!(decision.winner, "rewrite");
+    }
     use super::*;
     #[test]
     fn scratch_names_are_unique_under_concurrent_equal_clock_ticks() {
@@ -2775,12 +3271,10 @@ mod tests {
             "SELECT * FROM otherdb.public.orders",
             "SELECT * FROM pg_catalog.pg_database",
             "SELECT * FROM generate_series(1,10)",
-            "WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a",
             "SELECT 'x'::regclass",
             "SELECT 1 OPERATOR(public.===) 1",
             "SELECT * FROM t FOR UPDATE",
             "UPDATE t SET n=DEFAULT",
-            "INSERT INTO t VALUES (1)",
         ] {
             assert!(check_sql(code, true).is_err(), "{code}");
         }
@@ -2825,6 +3319,168 @@ mod tests {
         );
         for table in ["\"Customers\"", "private.orders", "db.public.orders"] {
             assert!(check_sql(&format!("SELECT * FROM {table}"), false).is_err());
+        }
+    }
+    #[test]
+    fn ctes_resolve_nested_and_forward_relation_scopes() {
+        for code in [
+            "WITH x AS (SELECT id FROM orders), y AS (SELECT id FROM x) SELECT * FROM y",
+            "WITH x AS (WITH y AS (SELECT id FROM orders) SELECT * FROM y) SELECT * FROM x",
+            "WITH x AS (SELECT id FROM x) SELECT * FROM x",
+            "WITH x AS (SELECT id FROM y), y AS (SELECT id FROM orders) SELECT * FROM x",
+            "WITH x AS (SELECT id FROM public.x) SELECT * FROM x",
+        ] {
+            let c = check_sql(code, false).unwrap_or_else(|e| panic!("{code}: {e}"));
+            let expected = if code.contains("FROM public.x")
+                || code == "WITH x AS (SELECT id FROM x) SELECT * FROM x"
+            {
+                vec!["x"]
+            } else if code.contains("FROM y),") {
+                vec!["orders", "y"]
+            } else {
+                vec!["orders"]
+            };
+            assert_eq!(
+                c.tables,
+                expected.into_iter().map(String::from).collect(),
+                "{code}"
+            );
+        }
+        assert!(
+            check_sql("WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x", false)
+                .unwrap_err()
+                .contains("RECURSIVE")
+        );
+        let write = "WITH x AS (DELETE FROM orders WHERE id=$1 RETURNING id) SELECT * FROM x";
+        assert!(check_sql(write, false).is_err());
+        assert_eq!(
+            check_sql(write, true).unwrap().tables,
+            BTreeSet::from(["orders".into()])
+        );
+    }
+    #[test]
+    fn inserts_values_select_and_returning_require_writing() {
+        for code in [
+            "INSERT INTO orders (id, customer_id, amount) VALUES ($1, 2, 3) RETURNING id",
+            "INSERT INTO orders (id, customer_id, amount) SELECT $1, 2, 3",
+            "WITH x AS (SELECT id FROM customers) INSERT INTO orders (id) SELECT id FROM x RETURNING id",
+            "WITH x AS (INSERT INTO orders (id) VALUES ($1) RETURNING id) SELECT * FROM x",
+        ] {
+            assert!(check_sql(code, false).is_err());
+            assert!(check_sql(code, true).is_ok(), "{code}");
+        }
+    }
+    #[test]
+    fn deterministic_temporal_and_json_shapes_are_admitted() {
+        for code in [
+            "SELECT date_trunc('day', TIMESTAMP '2024-03-10 01:59:59'), EXTRACT(year FROM DATE '2024-01-01')",
+            "SELECT age(DATE '2024-03-01', DATE '2024-02-01'), make_interval(days => 2)",
+            "SELECT to_char(DATE '2024-01-01', 'YYYY-MM-DD'), to_date('2024-01-01', 'YYYY-MM-DD')",
+            "SELECT TIMESTAMP '2024-01-01 00:00:00' AT TIME ZONE 'UTC'",
+            "SELECT jsonb_build_object('a',1)->>'a', jsonb_agg(id), json_agg(id) FROM orders",
+            "SELECT '{\"a\":1}'::jsonb @> '{\"a\":1}'::jsonb",
+            "SELECT * FROM jsonb_path_query('[1,2]'::jsonb, '$[*]')",
+        ] {
+            assert!(check_sql(code, false).is_ok(), "{code}");
+        }
+        for code in [
+            "SELECT now()",
+            "SELECT age(DATE '2024-01-01')",
+            "SELECT to_char($1, $2)",
+        ] {
+            assert!(check_sql(code, false).is_err(), "{code}");
+        }
+    }
+    #[test]
+    fn raw_relative_literals_cannot_be_implicitly_date_coerced() {
+        for code in [
+            "SELECT * FROM date_rows WHERE stamp='today'",
+            "SELECT CASE WHEN true THEN stamp ELSE 'tomorrow' END FROM date_rows",
+            "SELECT coalesce(stamp,'yesterday') FROM date_rows",
+            "SELECT ' NoW '",
+            "SELECT E' TODAY '",
+            "SELECT $$ yesterday $$",
+            r"SELECT U&'\0074oday'",
+            r"SELECT E'\x74oday'",
+        ] {
+            assert!(check_sql(code, false).is_err(), "{code}");
+        }
+        for code in [
+            "SELECT 'today'::text, TEXT 'tomorrow'",
+            "SELECT ('now')::text='now'::text",
+            "SELECT E'now'::text, $$yesterday$$::text",
+            r"SELECT U&'\0074oday'::text",
+            "SELECT to_date('today','YYYY'), to_timestamp('now','YYYY')",
+            "SELECT 'allballs'",
+        ] {
+            assert!(check_sql(code, false).is_ok(), "{code}");
+        }
+    }
+    #[test]
+    fn temporal_casts_require_fixed_literals_or_known_temporal_values() {
+        assert!(
+            check_sql_with_parameters("SELECT $1::date", false, &[ParameterType::Timestamptz {}])
+                .is_ok()
+        );
+        assert!(
+            check_sql_with_parameters("SELECT $1::date", false, &[ParameterType::Text {}]).is_err()
+        );
+        for code in [
+            "SELECT ('now')::timestamptz",
+            "SELECT 'now'::text::timestamptz",
+            "SELECT ('to'||'day')::date",
+            "SELECT (SELECT v::date FROM (VALUES ('today'::text)) AS t(v))",
+            "SELECT (SELECT 'today'::text)::date",
+            "SELECT value::date FROM fixture_rows",
+            "SELECT $1::date",
+            "SELECT age('today','yesterday')",
+            "SELECT EXTRACT(YEAR FROM 'now')",
+            "SELECT 'now' AT TIME ZONE 'UTC'",
+            "SELECT '12:00'::timestamp",
+        ] {
+            assert!(check_sql(code, false).is_err(), "{code}");
+        }
+        for code in [
+            "SELECT ('2024-01-01')::date",
+            "SELECT (DATE '2024-01-01')::timestamp",
+            "SELECT '2024-01-01'::date::timestamp",
+            "SELECT to_date('2024-01-01','YYYY-MM-DD')::timestamp",
+            "SELECT to_timestamp('2024-01-01','YYYY-MM-DD')::date",
+            "SELECT TIME '12:00:00', '12:00:00'::time",
+            "SELECT 'infinity'::date, '-infinity'::timestamp",
+        ] {
+            assert!(check_sql(code, false).is_ok(), "{code}");
+        }
+    }
+    #[test]
+    fn configurable_parameter_cap_has_default_and_hard_bounds() {
+        let inputs = Inputs {
+            cases: vec![],
+            generated_sizes: None,
+            types: None,
+            seed: None,
+        };
+        for (n, cap, accepted) in [
+            (16, None, true),
+            (17, None, false),
+            (17, Some(32), true),
+            (64, Some(64), true),
+            (65, Some(64), false),
+            (1, Some(65), false),
+            (0, Some(0), false),
+        ] {
+            let mut v = serde_json::to_value(options()).unwrap();
+            v["parameters"] = json!(vec![json!({"type":"int"}); n]);
+            for scale in v["scales"].as_array_mut().unwrap() {
+                scale["args"] = json!(vec![1; n]);
+                scale["jitter"] = json!(vec![1; n]);
+            }
+            if let Some(cap) = cap {
+                v["max_parameters"] = json!(cap);
+            }
+            let valid = serde_json::from_value::<PostgresOptions>(v)
+                .is_ok_and(|p| p.validate(&inputs).is_ok());
+            assert_eq!(valid, accepted, "n={n} cap={cap:?}");
         }
     }
     #[test]

@@ -109,9 +109,16 @@ fn async_rules_win_and_dependency_loop_skips() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     eprintln!("known-fix TS tests: Node 24, sandbox, TZ=UTC+America/New_York");
     for name in ["await-loop", "batch-mock"] {
-        let r = run_mode(&example(name, false), None, &[], "precise");
+        let mut positive = example(name, false);
+        if name == "await-loop" {
+            positive["mocks"][0]["delay_ms"] = json!(2);
+        }
+        let r = run_mode(&positive, None, &[], "precise");
         assert_eq!(r["quick_budget_reached"], false);
         verified_candidate(&r, &format!("kf:{name}"));
+        if name == "await-loop" {
+            assert_eq!(r["decision"]["winner"], "kf:await-loop", "{r:#}");
+        }
         let r = run(&example(name, true), None, &[]);
         assert_eq!(rule(&r, name)["status"], "skipped");
     }

@@ -49,7 +49,10 @@ fn invoke(root: &Path, input: &Value, mode: &str) -> Output {
     output
 }
 fn run(root: &Path, input: &Value) -> (Output, Value) {
-    let output = invoke(root, input, "quick");
+    run_mode(root, input, "quick")
+}
+fn run_mode(root: &Path, input: &Value, mode: &str) -> (Output, Value) {
+    let output = invoke(root, input, mode);
     assert!(output.status.success(), "{output:?}");
     let summary = String::from_utf8_lossy(&output.stderr);
     assert_eq!(summary.lines().count(), 1, "{summary}");
@@ -206,28 +209,34 @@ fn mocks_compare_call_order_arguments_and_async_returns() {
 }
 
 #[test]
-fn quadratic_dedupe_loses_to_set_and_quick_stdout_is_repeatable() {
+fn quadratic_dedupe_loses_to_set_in_precise_mode_and_stdout_is_measured() {
     let dir = tempfile::tempdir().unwrap();
     let original = "function f(xs) { const out=[]; for (const x of xs) { let seen=false; for (const y of out) if (Object.is(x,y)) { seen=true; break; } if (!seen) out.push(x); } return out; }";
-    let winner = "function f(xs) { return [...new Set(xs)]; }";
+    let winner = "function f(xs) { let result; for(let repeat=0;repeat<3;repeat++) result=[...new Set(xs)]; return result; }";
     let mut input = manifest(
         original,
         &[winner],
         json!([{"type":"array","items":{"type":"string"}}]),
     );
     input["inputs"]["generated_sizes"] = json!([40, 120, 400]);
-    let (first, report) = run(dir.path(), &input);
+    let (first, report) = run_mode(dir.path(), &input, "precise");
     assert_eq!(report["decision"]["winner"], "c0", "{report:#}");
     assert_eq!(first.stdout, format!("{winner}\n").as_bytes());
-    let (second, _) = run(dir.path(), &input);
+    let (second, _) = run_mode(dir.path(), &input, "precise");
     assert_eq!(first.stdout, second.stdout);
     for field in [
         &report["original_measurements"],
         &report["candidates"][0]["measurements"],
     ] {
-        assert_eq!(field["samples_per_size"], json!([3, 3, 3]));
+        assert!(
+            field["samples_per_size"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|n| n.as_u64().unwrap() >= 8)
+        );
         assert_eq!(field["timings_per_size"].as_array().unwrap().len(), 3);
-        assert_eq!(field["confidence_level"], 0.75);
+        assert!(field["confidence_level"].as_f64().unwrap() >= 0.95);
     }
 }
 
@@ -235,14 +244,14 @@ fn quadratic_dedupe_loses_to_set_and_quick_stdout_is_repeatable() {
 fn integer_domain_set_dedupe_wins_at_ten_thousand_but_any_keeps_negative_zero() {
     let dir = tempfile::tempdir().unwrap();
     let original = "function f(xs) { const out=[]; for (const x of xs) if (!out.includes(x)) out.push(x); return out; }";
-    let winner = "function f(xs) { return [...new Set(xs)]; }";
+    let winner = "function f(xs) { let result; for(let repeat=0;repeat<3;repeat++) result=[...new Set(xs)]; return result; }";
     let mut input = manifest(
         original,
         &[winner],
         json!([{"type":"array","items":{"type":"number","domain":"integer"}}]),
     );
-    input["inputs"]["generated_sizes"] = json!([500, 1000, 10000]);
-    let (output, report) = run(dir.path(), &input);
+    input["inputs"]["generated_sizes"] = json!([2000, 4000, 10000]);
+    let (output, report) = run_mode(dir.path(), &input, "precise");
     assert_eq!(report["decision"]["winner"], "c0", "{report:#}");
     assert_eq!(output.stdout, format!("{winner}\n").as_bytes());
     assert!(report["candidates"][0]["not_selected_reason"].is_null());
@@ -549,7 +558,12 @@ fn precise_sampling_records_intervals_and_caps() {
     {
         assert!((8..=28).contains(&n.as_u64().unwrap()));
     }
-    assert_eq!(report["original_measurements"]["confidence_level"], 0.95);
+    assert!(
+        report["original_measurements"]["confidence_level"]
+            .as_f64()
+            .unwrap()
+            >= 0.95
+    );
 }
 
 #[test]

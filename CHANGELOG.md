@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Require at least 8 fresh deciding samples for precise winners and precise
+  cached confirmation (quick stays exploratory at 3); report failed timing
+  predicates distinctly and count observations in each timing summary.
+
+- Require deciding-size gain floors between conservative confidence bounds;
+  interval narrowness alone cannot authorize a winner. Use up to 128 precise
+  rounds inside unchanged budgets, stopping on clear bounds or the precision
+  target; report actual fixed-n interval coverage.
+- Amortize fast candidates and cached confirmation with shared calibrated input
+  counts, without increasing memory/wall caps; align SQL final median intervals
+  with the intervals already used by adaptive stopping.
+
+- Reject indirect clock-reading temporal casts through nested/computed text,
+  columns, text parameters and subqueries; retain fixed/typed temporal values
+  and explicit-format date parsers.
+
+- Support nonrecursive multiple/nested SQL CTEs and explicitly writing INSERT
+  VALUES/SELECT/RETURNING with rollback and final-state equality.
+- Expand deterministic SQL date/time and JSON expressions while refusing implicit
+  clocks and hidden default/identity execution in writing templates.
+- Add `postgres.max_parameters`: default 16, configurable up to a hard max of 64.
+
 - Preserve default string edges with samples, fully sweep finite enum/pattern
   domains, rotate finite ordinals per element/retry, report observed unique
   cardinalities, validate patterns with linear interval-NFA reachability, and

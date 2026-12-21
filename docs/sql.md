@@ -133,7 +133,7 @@ course cannot receive fresh parameters. Small domains may repeat generated
 values; generation is not a proof of uniqueness or exhaustive coverage.
 
 The shared scalar/array description grammar is extended for SQL, under
-`postgres.parameters` (strict objects; depth at most five, at most 16 parameters):
+`postgres.parameters` (strict objects; depth at most five; `max_parameters` defaults to 16, hard maximum 64):
 
 ```text
 {"type":"int"} | {"type":"bigint"} | {"type":"numeric"}
@@ -165,9 +165,12 @@ assumption that an error is a valid expected result.
 
 Every invocation (including original, warmup, oracle and EXPLAIN) runs inside a
 transaction, always explicitly ROLLED BACK. A dropped connection is a backstop.
-Default is `SET TRANSACTION READ ONLY`. `postgres.writing: true` admits UPDATE
-and DELETE, still rolled back; INSERT/MERGE/default expressions are deferred
-because sequences/defaults can have nontransactional effects. Writing equality
+Default is `SET TRANSACTION READ ONLY`. `postgres.writing: true` explicitly
+marks every variant in the comparison as writing and admits INSERT/UPDATE/DELETE,
+still rolled back. INSERT accepts VALUES or SELECT, optionally RETURNING; MERGE,
+ON CONFLICT and DEFAULT expressions remain refused. Referenced writing-mode
+tables must have no column defaults or identity columns: omitted values must not
+invoke nontransactional sequences or hidden expressions. Writing equality
 also snapshots and compares the final contents of every referenced table after
 each invocation, outside its timer; matching RETURNING rows alone is not enough.
 
@@ -187,8 +190,11 @@ array_agg/cardinality/unnest/greatest/least. No arbitrary routines or operators.
 Only unquoted lowercase public ordinary tables are supported. Refuse DDL,
 SELECT INTO, COPY (including PROGRAM), ALTER SYSTEM, session/transaction control,
 multiple statements, file/server/network functions, dblink, catalog/other-schema/
-other-database relations, table functions, locking SELECT, WITH/CTEs and unknown
-AST expression forms. Rejection is **exit 4 before any database is cloned**.
+other-database relations, arbitrary table functions, locking SELECT, recursive
+CTEs and unknown AST expression forms. Ordinary WITH supports multiple/nested
+CTEs with PostgreSQL visibility (only preceding siblings inside a definition).
+CTE aliases are not mistaken for physical tables; qualified public names still
+refer to physical tables. Data-modifying CTEs require `writing: true`. Rejection is **exit 4 before any database is cloned**.
 
 The template is trusted data, not an executable application schema. User or
 extension routines, custom types/operators, views, foreign/partitioned tables,
@@ -202,7 +208,8 @@ objects in pg_catalog or modify the template concurrently. This is not a SQL
 sandbox against a malicious PostgreSQL administrator, nor CPU/RSS/storage
 containment; use a disposable server for adversarial workloads.
 
-Every referenced physical table must be nonempty; otherwise exit 4 explains
+Every referenced physical table must be nonempty, except explicit mutation
+targets (so an INSERT can populate an empty table); otherwise exit 4 explains
 which table is empty. A parameter producing zero matching result rows is fine.
 At most 16 distinct tables may be referenced across all variants.
 Each query/state result is capped at 200,000 rows and 32 MiB (not a server memory
@@ -254,17 +261,20 @@ network transfer, row decoding/collection; excludes BEGIN/SET/ROLLBACK, input
 generation, state snapshots, sorting/digest and comparison. Round order rotates
 A/B/C, B/C/A, C/A/B. Quick uses three exploratory rounds and an eight-second
 evaluation budget plus two seconds reserved for report/cleanup; precise uses adaptive
-8–28 rounds (until stable or a cap) and 60 seconds. Reserve budget
+8–128 rounds (until a bound decision, precision target, or cap) and 60 seconds. Reserve budget
 for postchecks/EXPLAIN; retain only complete rounds on sampling exhaustion.
 Fewer than three samples at any scale cannot win. A slow/unreachable server,
 connection/cleanup and OS scheduling mean these are not hard real-time process
 limits (TCP connect timeout is one second per address).
 
-Median + `[min,max]` sample range are reported. Fixed-n IID median coverage is
-`1 - 2^(1-n)` (75% at n=3); these are descriptive, **not significance or adaptive
-coverage guarantees**. The shared selector requires >=10% AND >=1 µs gain at the
-largest size; a smaller size fails only if BOTH >5% AND >the absolute floor
-slower. Every loser has `not_selected_reason`. An original failure/incomplete
+Median and the same order-statistic median interval used by adaptive stopping
+are reported: quick three-sample min/max has 75% fixed-n IID coverage; precise
+requires at least 8 fresh deciding samples and reports their actual fixed-n
+order-statistic coverage (at least 95%, e.g. 99.21875% at 8 samples).
+These are **not significance or adaptive coverage guarantees**. The shared
+selector requires >=10% AND >=1 µs gain
+from candidate upper bound to baseline lower bound, plus median floors.
+A smaller size fails only if BOTH >5% AND >the absolute floor slower. Every loser has `not_selected_reason`. An original failure/incomplete
 sampling retains the original, explicitly unverified, with exit 0.
 
 `report.postgres` records timeouts, seed, ordering/writing policy, calibrated
@@ -319,3 +329,53 @@ also recognizes `codeopt_run_`. Both scratch namespaces require the exact
 ownership by the connected role and no open connections. DROP never uses FORCE
 and never terminates sessions. Other names, fresh clones and other owners are
 untouched. Rename any environment overrides to `SNAIL_*`; old names are not read.
+
+## Deterministic date/time and JSON expressions
+
+The allowlist additionally admits `date_trunc`, `date_part`, `EXTRACT`, two-date
+`age`, `make_interval`, `AT TIME ZONE`, and `to_char`/`to_date`/`to_timestamp`
+with exactly two arguments and an explicit nonempty **literal** format string.
+Temporal/interval, JSON/JSONB and JSONPath built-in casts are supported. Literal
+temporal values must use numeric ISO-style dates/times, not clock-relative words.
+Setup pins UTC, `DateStyle=ISO,YMD`, and `lc_time=C`; equality remains wire-exact.
+
+`now()`, `current_timestamp`, one-argument `age`, random/sequence/side-effect
+functions and timezone-dependent JSONPath `_tz` routines are not admitted.
+To pin a clock, pass one fixed RFC3339 value as a `timestamptz` parameter with
+jitter 0, and use `$N` instead of `now()` in **all** variants. If parameterized,
+keep another workload parameter's jitter positive. This is a caller-pinned value,
+not permission to execute `now()` or to access the server clock.
+
+JSON support includes constructors (`json[b]_build_object/array`), aggregates
+(`json[b]_agg`, `json[b]_object_agg`), conversion (`to_json[b]`, `array_to_json`,
+`row_to_json`), length/type/extract/strip functions, `jsonb_set`/`jsonb_insert`,
+`jsonb_path_exists/match/query/query_array/query_first`, and operators `->`, `->>`,
+`#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `@?`, `@@`, `#-`. JSON array elements,
+each/object keys, and `jsonb_path_query` can also be used as table functions.
+No arbitrary or schema-qualified routines are enabled. JSON aggregate order is
+not normalized: specify ORDER BY inside an aggregate when output order matters.
+
+`postgres.max_parameters` sets a per-manifest positional-parameter ceiling:
+default **16**, minimum 1, hard maximum **64**. The parameter list may be empty;
+otherwise its length must not exceed that configured ceiling. All explicit args,
+scale args and jitter arrays must still match the actual parameter count.
+Increasing the ceiling does not change row/byte/time or candidate-count bounds.
+
+Temporal casts unwrap parentheses and accept only complete fixed ISO-style
+literals (or infinity), or syntactically known temporal values: temporal typed
+literals/casts, supported temporal functions and manifest-typed date/timestamptz
+parameters. Text-to-temporal conversions of columns, computed text, text-bound
+parameters or subqueries are refused: they can hide clock-relative input.
+An actual temporal column can be used directly without casting; the parser does
+not guess its catalog type to authorize a cast. Explicit-format `to_date` and
+`to_timestamp` remain allowed. Relative/incomplete implicit temporal literals in
+age, date truncation/extraction and time-zone operations are refused as well.
+
+Raw relative date keywords (`now`, `today`, `tomorrow`, `yesterday`) are refused
+because they read the clock, including implicit coercion by comparisons, CASE
+and COALESCE. Matching is case-insensitive and ignores surrounding whitespace.
+This includes single-quoted, E-escaped, dollar-quoted and U&-Unicode literals;
+the parser decodes escapes before the policy check. For text-only values write
+`'today'::text` or `TEXT 'today'` (also with those literal forms), or use a typed
+text parameter. Explicit-format `to_date`/`to_timestamp` parse text under their
+literal format and remain allowed. `allballs` is not a relative keyword.

@@ -74,7 +74,7 @@ For JS/TS, `--mode quick` has a ten-second total wall budget (eight seconds for 
 two reserved for cleanup/report/output) and three exploratory samples targeting
 2 ms each. It stops at round boundaries and reports **quick budget reached** with
 complete measurements retained. Incomplete correctness checks always retain the
-original; checks are never reduced to fit. Default `precise` uses adaptive 8–28
+original; checks are never reduced to fit. Default `precise` uses adaptive 8–128
 samples targeting 20 ms and a sixty-second cap. See [cache policy](docs/cache.md).
 `--report <FILE>` is relative to workdir, not cwd: use `--workdir ./run
 --report report.json` for `./run/report.json` (not `--report ./run/report.json`,
@@ -142,6 +142,13 @@ Cached timing may order/prune work, but never alone selects a winner: any reused
 comparison needs a short fresh alternating confirmation at the largest size,
 inside the same budget and with unchanged gain floors. Reports distinguish
 `timings: measured`, `cached (confirmed)` and `cached (unconfirmed, not selected)`.
+
+Precise winners need **at least eight fresh samples per deciding variant**,
+including cached confirmation. Quick uses three and remains exploratory.
+The 10% floor is applied to conservative interval bounds, not just medians:
+with equal 2–5% relative interval half-widths, the median gain in practice needs
+about **14–19%**, plus the 1 µs absolute floor (or stricter manifest floors).
+
 
 Generated input contracts include unique object-key tuples, string samples/simple
 patterns and enum values with virtual named enum imports; see

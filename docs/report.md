@@ -69,12 +69,14 @@ in a successful report with original retention if needed.
 - `runtime_versions`: `requested` original advisory object/null; actual
   `detected_node`; `detected_postgres` for SQL (null for TS/JS); explanatory status.
 - `original_measurements` and each candidate's `measurements`:
-  - `timings_per_size`: actual `{size, median_us, confidence_us:{lower,upper}}`.
+  - `timings_per_size`: actual `{size, samples, median_us, confidence_us:{lower,upper}}`.
     Empty/partial means no complete eligible timing set, never fabricated data.
-  - `confidence_level`: quick three-sample exploratory **0.75**, precise nominal
-    **0.95** when enough samples; partial sets lower the conservative level or
-    use null. Fixed-n IID interpretation only, **not adaptive-stop coverage**.
-    Intervals are descriptive, not a selection gate. See the sampling caveats.
+  - `confidence_level`: actual fixed-n IID order-statistic coverage (minimum
+    across reported sizes), e.g. **0.75** at 3 samples and **0.9921875** at 8.
+    Precise deciding intervals require at least 8 fresh samples and at least 95%
+    fixed-n coverage. This is **not adaptive-stop coverage**. Conservative
+    bound-to-bound gains qualify winners; a wide but separated pair can win.
+    The 5% precision label is a stopping heuristic, not a selection gate.
   - `edge_cases_passed`: count of matching explicit/generated/benchmark checks,
     including both timezone sets; baseline count is its completed checks.
     Null means not completed/run. This is not a mathematical correctness proof.
@@ -82,7 +84,8 @@ in a successful report with original retention if needed.
     characters each) on initial/post-timing check mismatches, or run failure
     details. Timed-call mismatches identify batch/size/call, without value previews; empty does not imply checks were run (inspect passed/null).
   - `samples_per_size`: measured sample counts (warmups excluded).
-  - `sampling_status`: quick/exploratory, stable, unresolved at cap, insufficient,
+  - `sampling_status`: quick/exploratory, stable, bound decision resolved with a wide
+    interval, unresolved at a real round cap, insufficient,
     wall-budget cap retaining complete rounds, or failure detail. An interval's
     sample unit is the per-round per-call average, not each individual call.
     Timeout/incomplete details include phase, variant, zero-based size index
@@ -154,7 +157,9 @@ See [diagnostic limits and rules](known-fixes.md).
 Each candidate has `timings: measured`, `cached (confirmed)` or
 `cached (unconfirmed, not selected)`. For imported comparisons,
 `measurements.cache_confirmation` exposes the fresh alternating largest-size
-comparison (or incomplete reason). Imported timing summaries alone can never
+comparison (at least 8 measured pairs in precise, 3 in quick, or an incomplete
+reason). Each timing point carries its actual sample count; imported counts
+remain historical and do not substitute for fresh confirmation. Imported timing summaries alone can never
 select a winner, including when only the baseline was cached. A failed or
 budget-limited confirmation is labelled `not selected: unconfirmed cached timing`.
 See [cache policy](cache.md).

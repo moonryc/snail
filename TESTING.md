@@ -82,7 +82,8 @@ then passed with fresh alternating confirmation (5.95 s). It also covers a forge
 baseline paired with an uncached candidate. The real SQL cache contract now edits
 a distinct candidate entry too (10.74 s total; precise warmup 6.25 s is slowest).
 `cached_winner_report_distinguishes_fresh_confirmation` proves a genuinely faster
-cached candidate still wins with three fresh confirmation samples; its provenance
+cached candidate still wins with three exploratory quick samples and at least
+eight precise fresh confirmation samples; its provenance
 assertion failed before the report-field fix (2.39 s), then passed (1.89 s).
 A cache verifier unit test covers missing/expired/incomplete evidence, unchanged
 relative/absolute floors, fallback to the next confirmed candidate, and fresh
@@ -134,6 +135,19 @@ regressions from an unnecessary new built-in long edge. Built-in edges stay
 unchanged; explicit samples provide empty/Unicode/long content without changing
 the default bounded-string contract.
 
+## SQL shape contracts
+
+`src/sql.rs` adds four unit contract groups: scoped multiple/nested CTEs,
+VALUES/SELECT INSERT and writing gates, deterministic temporal/JSON expressions,
+and parameter ceilings (default 16, 17 opt-in, hard maximum 64). All four failed
+before implementation; 23 SQL unit functions pass after support (0.02 s without
+server-dependent checks). Real-server checks belong to the complete gate.
+`tests/postgres_review.rs::phase_two_cte_insert_temporal_json_and_parameter_contracts`
+passes in 6.69 s on its disposable PostgreSQL fixture: nested CTE equivalence,
+JSON set functions/aggregates and temporal values, INSERT final-state differences
+with identical RETURNING rows, data-modifying CTEs, 64 real typed parameters, and
+unchanged template contents. SQL setup, scratch cloning and rollback dominate.
+
 Review regressions: 10 string samples must not hide the empty edge; finite
 31/37/62-member enum, pattern and sample domains reject member-zero bugs both
 before and during timing; unique sample-key arrays must not collapse to one
@@ -143,3 +157,32 @@ samples failed the one-second contract before (18.16 s), then passed (0.26 s
 including the grammar test). An exhaustive small-input reference cross-checks
 interval-NFA matching. Reserved virtual export/member names fail schema
 validation. No containment probes were added.
+
+Temporal-cast provenance regression: parentheses, chained text casts,
+concatenation, text columns/subqueries and text parameters cannot produce a
+clock-relative date. Fixed/typed temporal sources, complete fixed ISO literals,
+infinity, typed temporal parameters and explicit-format date parsers stay
+allowed. The contract failed before the fix and passes afterward; the full
+SQL unit family contains 24 passing functions (0.02 s without the real-server
+fixture, which is exercised again by the full gate).
+
+Implicit-clock regressions also reject raw relative keyword literals in
+comparison, CASE and COALESCE contexts, including padded/mixed-case, E escapes,
+dollar quotes and decoded U& strings. Explicitly text-typed literals and
+explicit-format date parsers remain allowed. New refusal contract failed
+before this fix; all 25 SQL unit functions pass afterward (0.02 s).
+
+Synthetic sample contracts cover wide separated winners, overlapping losers,
+narrow intervals whose bounds miss the floors, inclusive conservative
+boundaries, and the precise minimum of 8 fresh samples; no clock is read.
+Actual generator accounting covers 130calibration/timing batches plus 130
+confirmation batches (131,104 distinct integer/finite-number/unscaled-string
+values per type, 393,312 total), with zero within/across-batch repeats (0.45 s).
+
+Calibration preserves a shared input count for every variant. The baseline
+keeps its per-mode work target (20 ms precise, 2 ms quick), while the fastest
+observed body targets a 1 ms floor,
+subject to the unchanged input-memory and slowest-variant wall caps. Two
+calibration batches are excluded from measured samples. Fresh cached-winner
+confirmation likewise calibrates two checked batches before 8–128 fresh measured pairs in precise (until a bound decision or
+budget/sample cap), or 3 in quick. Tiny helpers are not exempt from timing qualification.

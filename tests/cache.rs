@@ -473,6 +473,13 @@ fn cached_winner_report_distinguishes_fresh_confirmation() {
     let measured = run(dir.path(), &m, "precise", &[]);
     let hit = run(dir.path(), &m, "quick", &[]);
     assert_eq!(hit["decision"]["winner"], "same", "{hit:#}");
+    assert!(
+        hit["execution"]["calibrated_iterations_per_size"][0]
+            .as_u64()
+            .unwrap()
+            > 8,
+        "fresh confirmation must calibrate rather than sample eight calls: {hit:#}"
+    );
     assert_eq!(
         hit["candidates"][0]["measurements"]["cache_confirmation"]["confirmed"],
         true
@@ -488,4 +495,17 @@ fn cached_winner_report_distinguishes_fresh_confirmation() {
         let text = fs::read_to_string(entry.path()).unwrap();
         assert!(!text.contains("cache_confirmation"));
     }
+    let precise_hit = run(dir.path(), &m, "precise", &["--cache-timings"]);
+    assert_eq!(precise_hit["decision"]["winner"], "same", "{precise_hit:#}");
+    assert_eq!(
+        precise_hit["candidates"][0]["measurements"]["cache_confirmation"]["confirmed"], true,
+        "{precise_hit:#}"
+    );
+    assert!(
+        precise_hit["candidates"][0]["measurements"]["cache_confirmation"]["samples"]
+            .as_u64()
+            .unwrap()
+            >= 8,
+        "{precise_hit:#}"
+    );
 }
