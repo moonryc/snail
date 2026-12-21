@@ -630,7 +630,7 @@ mod tests {
             !crossed_barrier,
             "CONNECT check crossed an unfinished clone-publication barrier"
         );
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{result:?}");
     }
     #[test]
     fn role_administration_never_records_the_plain_password() {

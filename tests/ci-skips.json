@@ -35,7 +35,8 @@
       "snail::sql::query_count_db::tests::role_administration_never_records_the_plain_password": "SKIP: explicit disposable SNAIL_TEST_PG_URL required",
       "snail::sql::query_count_db::tests::role_statistics_include_every_database_not_only_the_clone": "SKIP: explicit disposable SNAIL_TEST_PG_URL required",
       "snail::sql::tests::adoption_state_rechecks_restrictions_while_locked": "SKIP locked adoption contract: disposable server URL unset",
-      "snail::sql::tests::real_transactions_rollback_and_server_readonly": "SKIP real transaction proof: SNAIL_TEST_PG_URL unset"
+      "snail::sql::tests::real_transactions_rollback_and_server_readonly": "SKIP real transaction proof: SNAIL_TEST_PG_URL unset",
+      "snail::sql::tests::scratch_drop_has_checkpoint_budget_and_keeps_short_lock_timeout": "SKIP scratch cleanup contract: disposable server URL unset"
     }
   }
 }

@@ -351,9 +351,15 @@ suppression, then passed (0.13 s). A separate pure contract verifies CREATE ROLE
 contains a SCRAM verifier, not the plaintext password, independently of tracking
 configuration; the real-driver role unit also verifies login interoperability.
 The two new DB units and parallel integration contract have exact macOS skip
-exemptions with PostgreSQL counterpart coverage (34 exemptions total).
+exemptions with PostgreSQL counterpart coverage (35 exemptions total).
 
 A measurable-floor timing contract had been listed as parallel-safe and failed
 under CI contention even though the original correctly remained selected. It is
 now serialized without weakening its assertion; a runner contract failed before
-that scheduling correction. There are 19 runner contracts.
+that scheduling correction. There are 20 runner contracts.
+
+The complete gate exposed one older scratch-cleanup unit that omitted both the
+shared database-fixture mutex and a missing-URL diagnostic. It could overlap the
+publication fixture and silently count as passing on macOS. It now shares the
+mutex and reports an exact covered exemption. A failing-before runner contract
+checks PostgreSQL environment guards for captured skip diagnostics.

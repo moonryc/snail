@@ -3792,7 +3792,9 @@ mod tests {
     }
     #[test]
     fn scratch_drop_has_checkpoint_budget_and_keeps_short_lock_timeout() {
+        let _database_lock = super::database_test_lock();
         let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+            eprintln!("SKIP scratch cleanup contract: disposable server URL unset");
             return;
         };
         let name = format!("snail_tpl_cleanup_{}", std::process::id());

@@ -92,3 +92,14 @@ class CiSkipPolicy(unittest.TestCase):
 
     def test_measurable_floor_timing_contract_is_not_parallel_safe(self):
         self.assertNotIn('scalar_candidate_below_floors_loses_at_one_unscaled_input_size',runner.SAFE)
+
+    def test_database_environment_guards_do_not_silently_count_as_passes(self):
+        import re
+        guards = 0
+        for folder in ('src', 'tests'):
+            for path in (runner.ROOT / folder).rglob('*.rs'):
+                for branch in re.findall(r'let Ok\([^)]*\)\s*=\s*std::env::var\("SNAIL_TEST_PG(?:_OTHER)?_URL"\)\s*else\s*\{(.*?)\n\s*\};', path.read_text(), re.S):
+                    guards += 1
+                    self.assertIn('SKIP', branch, str(path.relative_to(runner.ROOT)))
+                    self.assertIn('eprintln!', branch, str(path.relative_to(runner.ROOT)))
+        self.assertGreater(guards, 0)
