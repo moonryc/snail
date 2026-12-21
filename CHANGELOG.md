@@ -6,8 +6,10 @@
   cached confirmation (quick stays exploratory at 3); report failed timing
   predicates distinctly and count observations in each timing summary.
 
-- Require resolved deciding-size timing intervals and gain floors between
-  conservative confidence bounds; unresolved timing cannot select a winner.
+- Require deciding-size gain floors between conservative confidence bounds;
+  interval narrowness alone cannot authorize a winner. Use up to 128 precise
+  rounds inside unchanged budgets, stopping on clear bounds or the precision
+  target; report actual fixed-n interval coverage.
 - Amortize fast candidates and cached confirmation with shared calibrated input
   counts, without increasing memory/wall caps; align SQL final median intervals
   with the intervals already used by adaptive stopping.

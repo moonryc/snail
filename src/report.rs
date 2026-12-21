@@ -69,6 +69,7 @@ pub struct CacheConfirmation {
     pub original: Option<Timing>,
     pub candidate: Option<Timing>,
     pub samples: usize,
+    pub confidence_level: Option<f64>,
     pub confirmed: bool,
     pub reason: Option<String>,
 }
@@ -118,6 +119,11 @@ impl CacheConfirmation {
             original,
             candidate: measured,
             samples,
+            confidence_level: crate::selection::median_interval_parameters(baseline.len())
+                .zip(crate::selection::median_interval_parameters(
+                    candidate.len(),
+                ))
+                .map(|(b, c)| b.1.min(c.1)),
             confirmed: reason.is_none(),
             reason,
         }
@@ -128,6 +134,7 @@ impl CacheConfirmation {
             original: None,
             candidate: None,
             samples: 0,
+            confidence_level: None,
             confirmed: false,
             reason: Some(reason),
         }

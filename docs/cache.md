@@ -102,8 +102,9 @@ Virtual enum definitions and the complete generated-input contract enter cache
 identity.
 
 Calibration preserves a shared input count for every variant. The baseline
-and fastest observed body now share the existing per-mode work target
-(20 ms precise, 2 ms quick),
+keeps its per-mode work target (20 ms precise, 2 ms quick), while the fastest
+observed body targets a 1 ms floor,
 subject to the unchanged input-memory and slowest-variant wall caps. Two
 calibration batches are excluded from measured samples. Fresh cached-winner
-confirmation likewise calibrates two checked batches before at least 8 fresh measured pairs in precise, or 3 in quick. Tiny helpers are not exempt from timing qualification.
+confirmation likewise calibrates two checked batches before 8–128 fresh measured pairs in precise (until a bound decision or
+budget/sample cap), or 3 in quick. Tiny helpers are not exempt from timing qualification.

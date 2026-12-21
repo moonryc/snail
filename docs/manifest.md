@@ -230,9 +230,9 @@ bounded exploratory sampling. Cache remains step 5.
 Require nonempty, strictly increasing positive sizes, finite positive medians,
 finite confidence bounds `0 <= lower <= median <= upper`, and matching sizes.
 Failed/invalid/incomplete candidates cannot win. Measured execution additionally
-requires all three sizes for scaled inputs (one for unscaled inputs). Both
-deciding-size intervals must be resolved and their conservative bounds must
-clear the floors below. This heuristic is not a formal significance proof.
+requires all three sizes for scaled inputs (one for unscaled inputs). The
+deciding-size conservative bounds must clear the floors below, with at least 8
+fresh precise samples (3 in exploratory quick mode). This heuristic is not a formal significance proof.
 
 Require both floors at the **largest size**, inclusively:
 
@@ -449,13 +449,13 @@ linear interval-NFA reachability (no ambiguous backtracking) and validates
 identical literals once per type. Virtual enum export/member names `__proto__`,
 `constructor` and `prototype` are refused.
 
-Both deciding-size intervals must also be resolved: neither endpoint may be
-more than five percent from its median. A median-only gain is insufficient.
-Unresolved intervals or insufficient bound-to-bound gains keep the original,
-reporting `interval unresolved` or `conservative gain below the floors`.
-Precise also requires 8 fresh samples per deciding variant (otherwise
-`too few samples (N<8)`); quick requires 3 and remains exploratory.
-An actual budget stop with missing timings reports `budget reached`. This qualification applies in both modes;
-quick results remain exploratory. Smaller-size regression allowances are
-unchanged. Failure logs from CI are retained as artifacts; missing log files
-now make the upload step fail explicitly.
+Deciding-size conservative bounds must clear both floors. Width alone neither
+accepts nor rejects a winner: a wide but clearly separated pair can qualify,
+while narrow overlapping intervals cannot. A 5% precision target is only an
+adaptive stopping heuristic/report label. Precise requires 8 fresh samples per
+deciding variant (otherwise `too few samples (N<8)`); quick requires 3 and remains
+exploratory. Bounds that cannot clear the floors report
+`conservative gain below the floors`. A real budget stop with missing timings
+reports `budget reached`. Smaller-size regression allowances are unchanged.
+Failure logs from CI are retained as artifacts; missing log files make the
+upload step fail explicitly.

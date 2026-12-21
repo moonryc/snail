@@ -501,8 +501,11 @@ fn cached_winner_report_distinguishes_fresh_confirmation() {
         precise_hit["candidates"][0]["measurements"]["cache_confirmation"]["confirmed"], true,
         "{precise_hit:#}"
     );
-    assert_eq!(
-        precise_hit["candidates"][0]["measurements"]["cache_confirmation"]["samples"], 8,
+    assert!(
+        precise_hit["candidates"][0]["measurements"]["cache_confirmation"]["samples"]
+            .as_u64()
+            .unwrap()
+            >= 8,
         "{precise_hit:#}"
     );
 }

@@ -236,7 +236,7 @@ fn quadratic_dedupe_loses_to_set_in_precise_mode_and_stdout_is_measured() {
                 .all(|n| n.as_u64().unwrap() >= 8)
         );
         assert_eq!(field["timings_per_size"].as_array().unwrap().len(), 3);
-        assert_eq!(field["confidence_level"], 0.95);
+        assert!(field["confidence_level"].as_f64().unwrap() >= 0.95);
     }
 }
 
@@ -558,7 +558,12 @@ fn precise_sampling_records_intervals_and_caps() {
     {
         assert!((8..=28).contains(&n.as_u64().unwrap()));
     }
-    assert_eq!(report["original_measurements"]["confidence_level"], 0.95);
+    assert!(
+        report["original_measurements"]["confidence_level"]
+            .as_f64()
+            .unwrap()
+            >= 0.95
+    );
 }
 
 #[test]

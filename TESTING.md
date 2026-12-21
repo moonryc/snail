@@ -82,7 +82,8 @@ then passed with fresh alternating confirmation (5.95 s). It also covers a forge
 baseline paired with an uncached candidate. The real SQL cache contract now edits
 a distinct candidate entry too (10.74 s total; precise warmup 6.25 s is slowest).
 `cached_winner_report_distinguishes_fresh_confirmation` proves a genuinely faster
-cached candidate still wins with three fresh confirmation samples; its provenance
+cached candidate still wins with three exploratory quick samples and at least
+eight precise fresh confirmation samples; its provenance
 assertion failed before the report-field fix (2.39 s), then passed (1.89 s).
 A cache verifier unit test covers missing/expired/incomplete evidence, unchanged
 relative/absolute floors, fallback to the next confirmed candidate, and fresh
@@ -171,17 +172,17 @@ dollar quotes and decoded U& strings. Explicitly text-typed literals and
 explicit-format date parsers remain allowed. New refusal contract failed
 before this fix; all 25 SQL unit functions pass afterward (0.02 s).
 
-Deciding-size confidence is a qualification gate in both modes. Synthetic
-sample-set tests cover unresolved intervals, narrow intervals whose bounds do
-not clear the gain floors, and inclusive conservative boundaries; no clock is
-read by these tests. Actual generator counts separately prove integer/finite
-number/unscaled-string distinctness within and across 30 calibration/timing
-batches plus ten confirmation batches (19,472 distinct values per type,
-0 repeats, 0.20 s). The existing content-memo timing regression remains.
+Synthetic sample contracts cover wide separated winners, overlapping losers,
+narrow intervals whose bounds miss the floors, inclusive conservative
+boundaries, and the precise minimum of 8 fresh samples; no clock is read.
+Actual generator accounting covers 130calibration/timing batches plus 130
+confirmation batches (131,104 distinct integer/finite-number/unscaled-string
+values per type, 393,312 total), with zero within/across-batch repeats (0.45 s).
 
 Calibration preserves a shared input count for every variant. The baseline
-and fastest observed body now share the existing per-mode work target
-(20 ms precise, 2 ms quick),
+keeps its per-mode work target (20 ms precise, 2 ms quick), while the fastest
+observed body targets a 1 ms floor,
 subject to the unchanged input-memory and slowest-variant wall caps. Two
 calibration batches are excluded from measured samples. Fresh cached-winner
-confirmation likewise calibrates two checked batches before at least 8 fresh measured pairs in precise, or 3 in quick. Tiny helpers are not exempt from timing qualification.
+confirmation likewise calibrates two checked batches before 8–128 fresh measured pairs in precise (until a bound decision or
+budget/sample cap), or 3 in quick. Tiny helpers are not exempt from timing qualification.

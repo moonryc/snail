@@ -209,10 +209,11 @@ invocation/thenable-detection/clock overhead.
   complete earlier rounds, discarding a partial round rather than marking its
   unvisited variants failed. Fewer than three samples cannot select a winner.
   Slow stdin/storage/host scheduling prevents a hard real-time CLI guarantee.
-- **Precise**: adaptive **8–28** measured rounds, target relative median-interval
-  width ≤5%, or a wall/sample cap. Order-statistic/sign-test ranges have at least
-  **95% fixed-n IID** coverage with enough samples. Fewer samples at a wall cap
-  use their actual conservative level. Adaptive stopping and dependent real
+- **Precise**: adaptive **8–128** measured rounds, target relative median-interval
+  width ≤5%, clear gain bounds, or a wall/sample cap. Order-statistic/sign-test ranges have at least
+  **95% fixed-n IID** coverage; the actual level for the chosen rank/count is
+  reported, not clipped to 0.95. Fewer than 8 fresh samples cannot win in precise.
+  Partial sets at a wall cap retain their actual level. Adaptive stopping and dependent real
   runtimes make these descriptive ranges, **not sequential/significance proofs**.
 
 Selector: largest-size gain **≥10% AND ≥1 µs**, or stricter manifest floors.
@@ -316,20 +317,19 @@ requested/actual length pairs observed in initial correctness and size probes
 (up to 64 distinct pairs per array), with a note that finite key domains can
 shorten arrays. This is not a claim of full requested cardinality in every call.
 
-The selector also requires both deciding-size intervals to have endpoint
-distances at most 5% of their medians. Candidate upper bound must be at least
-10% and 1 µs below baseline lower bound (or the manifest's stricter floors),
-inclusively. Median-only wins and unresolved deciding intervals retain the
-original with `interval unresolved` or `conservative gain below the floors`,
-according to the failed predicate. Precise needs at least 8 fresh observations
-for each deciding variant; fewer gives `too few samples (N<8)` even when the
-interval is narrow. Quick uses the same
-qualification while remaining exploratory. Sampling ranges remain heuristic,
-not sequential/significance proofs.
+Candidate upper bound must be at least 10% and 1 µs below baseline lower bound
+(or stricter manifest floors), inclusively, in addition to median floors and
+small-size rules. Wide but separated intervals may win; interval narrowness
+alone cannot. Precise needs at least 8 fresh deciding observations; fewer gives
+`too few samples (N<8)`. Quick requires 3 and remains exploratory. Overlapping or
+insufficient bounds report `conservative gain below the floors`. The 5% width
+criterion remains a stopping target and report label, not a selection gate.
+Sampling ranges are not sequential/significance proofs.
 
 Calibration preserves a shared input count for every variant. The baseline
-and fastest observed body now share the existing per-mode work target
-(20 ms precise, 2 ms quick),
+keeps its per-mode work target (20 ms precise, 2 ms quick), while the fastest
+observed body targets a 1 ms floor,
 subject to the unchanged input-memory and slowest-variant wall caps. Two
 calibration batches are excluded from measured samples. Fresh cached-winner
-confirmation likewise calibrates two checked batches before at least 8 fresh measured pairs in precise, or 3 in quick. Tiny helpers are not exempt from timing qualification.
+confirmation likewise calibrates two checked batches before 8–128 fresh measured pairs in precise (until a bound decision or
+budget/sample cap), or 3 in quick. Tiny helpers are not exempt from timing qualification.

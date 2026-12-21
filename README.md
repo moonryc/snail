@@ -74,7 +74,7 @@ For JS/TS, `--mode quick` has a ten-second total wall budget (eight seconds for 
 two reserved for cleanup/report/output) and three exploratory samples targeting
 2 ms each. It stops at round boundaries and reports **quick budget reached** with
 complete measurements retained. Incomplete correctness checks always retain the
-original; checks are never reduced to fit. Default `precise` uses adaptive 8–28
+original; checks are never reduced to fit. Default `precise` uses adaptive 8–128
 samples targeting 20 ms and a sixty-second cap. See [cache policy](docs/cache.md).
 `--report <FILE>` is relative to workdir, not cwd: use `--workdir ./run
 --report report.json` for `./run/report.json` (not `--report ./run/report.json`,

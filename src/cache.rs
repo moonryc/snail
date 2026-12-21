@@ -161,7 +161,10 @@ impl Session {
                     || entry.timings.is_empty()
                     || entry.timings.len() > 3
                     || entry.samples.len() != entry.timings.len()
-                    || entry.samples.iter().any(|n| *n < 3)
+                    || entry
+                        .samples
+                        .iter()
+                        .any(|n| *n < 3 || *n > selection::MAX_PRECISE_ROUNDS)
                     || entry.samples.last().copied().unwrap_or(0) < selection::minimum_samples(mode)
                     || entry.timings.iter().any(|t| {
                         !t.median_us.is_finite()
@@ -205,6 +208,40 @@ impl Session {
                 .as_ref()
                 .is_some_and(|c| c.confirmed && c.samples >= selection::minimum_samples(self.mode))
     }
+    fn summaries(&self, i: usize, samples: &[Vec<Vec<f64>>], sizes: &[u64]) -> Vec<Timing> {
+        self.hits[i]
+            .as_ref()
+            .map(|e| e.timings.clone())
+            .unwrap_or_else(|| {
+                samples[i]
+                    .iter()
+                    .zip(sizes)
+                    .filter_map(|(v, size)| crate::execution::summarize(*size, v))
+                    .collect()
+            })
+    }
+    /// Cached hints may stop/prune planning; fresh confirmation still gates selection.
+    pub fn sampling_decided(
+        &self,
+        active: &[bool],
+        samples: &[Vec<Vec<f64>>],
+        sizes: &[u64],
+        thresholds: crate::manifest::Thresholds,
+    ) -> bool {
+        if !active[0] {
+            return false;
+        }
+        self.summaries(0, samples, sizes)
+            .last()
+            .is_some_and(|base| {
+                active.iter().enumerate().skip(1).all(|(i, yes)| {
+                    !yes || self.hit(i)
+                        || self.summaries(i, samples, sizes).last().is_some_and(|t| {
+                            selection::bounds_decided(base, t, thresholds, self.mode)
+                        })
+                })
+            })
+    }
     /// Cached summaries may rank/prune work, never authorize a winner.
     pub fn confirmation_order(
         &self,
@@ -216,18 +253,7 @@ impl Session {
         if !active[0] {
             return vec![];
         }
-        let timings = |i: usize| {
-            self.hits[i]
-                .as_ref()
-                .map(|e| e.timings.clone())
-                .unwrap_or_else(|| {
-                    samples[i]
-                        .iter()
-                        .zip(sizes)
-                        .filter_map(|(v, size)| crate::execution::summarize(*size, v))
-                        .collect()
-                })
-        };
+        let timings = |i| self.summaries(i, samples, sizes);
         let baseline = timings(0);
         let mut order: Vec<_> = (1..active.len())
             .filter_map(|i| {

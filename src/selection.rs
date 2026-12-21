@@ -40,6 +40,63 @@ impl Decision {
     }
 }
 
+pub(crate) const MAX_PRECISE_ROUNDS: usize = 128;
+/// Rank and actual fixed-n IID coverage of the shared sign interval.
+/// Adaptive stopping and dependent runtime noise do not acquire this guarantee.
+pub(crate) fn median_interval_parameters(n: usize) -> Option<(usize, f64)> {
+    if !(3..=MAX_PRECISE_ROUNDS).contains(&n) {
+        return None;
+    }
+    let mut tail = 2_f64.powi(-(n as i32));
+    let mut mass = tail;
+    let mut k = 0;
+    while k + 1 < n / 2 {
+        let next = mass * (n - k) as f64 / (k + 1) as f64;
+        if 2.0 * (tail + next) > 0.05 {
+            break;
+        }
+        tail += next;
+        mass = next;
+        k += 1;
+    }
+    Some((k, 1.0 - 2.0 * tail))
+}
+pub(crate) fn confidence_level(timings: &[Timing]) -> Option<f64> {
+    if timings.is_empty() {
+        return None;
+    }
+    timings.iter().try_fold(1.0_f64, |level, t| {
+        Some(level.min(median_interval_parameters(t.samples)?.1))
+    })
+}
+/// A stopping hint, not authorization: either conservative gains clear both
+/// floors, or even the optimistic bounds cannot clear them.
+pub(crate) fn bounds_decided(
+    base: &Timing,
+    candidate: &Timing,
+    thresholds: Thresholds,
+    mode: Mode,
+) -> bool {
+    if !thresholds.is_valid()
+        || !valid_timings(std::slice::from_ref(base))
+        || !valid_timings(std::slice::from_ref(candidate))
+        || base.samples.min(candidate.samples) < minimum_samples(mode)
+    {
+        return false;
+    }
+    let conservative = base.confidence_us.lower - candidate.confidence_us.upper;
+    let optimistic = base.confidence_us.upper - candidate.confidence_us.lower;
+    (at_least(
+        conservative,
+        base.confidence_us.lower * thresholds.min_relative_gain,
+    ) && at_least(conservative, thresholds.min_absolute_gain_us))
+        || !at_least(
+            optimistic,
+            base.confidence_us.upper * thresholds.min_relative_gain,
+        )
+        || !at_least(optimistic, thresholds.min_absolute_gain_us)
+}
+
 fn valid_timings(timings: &[Timing]) -> bool {
     !timings.is_empty()
         && timings.windows(2).all(|w| w[0].size < w[1].size)
@@ -113,6 +170,20 @@ fn qualification_failure(
     if n < minimum {
         return Some(format!("too few samples ({n}<{minimum})"));
     }
+    let required = if matches!(mode, Mode::Precise) {
+        0.95
+    } else {
+        0.75
+    };
+    if [original.last().unwrap(), candidate.timings.last().unwrap()]
+        .iter()
+        .any(|t| {
+            median_interval_parameters(t.samples)
+                .is_none_or(|(_, level)| !at_least(level, required))
+        })
+    {
+        return Some("interval coverage below required level".into());
+    }
     for (base, measured) in original
         .iter()
         .zip(&candidate.timings)
@@ -167,9 +238,6 @@ fn qualification_failure(
             "largest size gain {:.3} us < {:.3} us",
             gain, thresholds.min_absolute_gain_us
         ));
-    }
-    if !interval_resolved(base) || !interval_resolved(measured) {
-        return Some("interval unresolved".into());
     }
     let conservative_gain = base.confidence_us.lower - measured.confidence_us.upper;
     if !at_least(
@@ -247,6 +315,16 @@ pub fn minimum_samples(mode: Mode) -> usize {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn actual_order_statistic_coverage_is_reported_not_clipped() {
+        assert_eq!(median_interval_parameters(3), Some((0, 0.75)));
+        assert_eq!(median_interval_parameters(8), Some((0, 0.9921875)));
+        assert!(median_interval_parameters(2).is_none());
+        for n in 8..=MAX_PRECISE_ROUNDS {
+            let (_, level) = median_interval_parameters(n).unwrap();
+            assert!((0.95..1.0).contains(&level));
+        }
+    }
+    #[test]
     fn wide_but_separated_order_statistic_intervals_win() {
         let base =
             crate::execution::summarize(16, &[80.0, 90.0, 95.0, 100.0, 100.0, 105.0, 110.0, 120.0])
@@ -262,6 +340,12 @@ mod tests {
             timings: vec![measured],
         };
         for mode in [Mode::Quick, Mode::Precise] {
+            assert!(bounds_decided(
+                &base,
+                &candidate.timings[0],
+                Thresholds::default(),
+                mode
+            ));
             assert_eq!(
                 select(
                     std::slice::from_ref(&base),
@@ -293,6 +377,12 @@ mod tests {
             timings: vec![measured],
         };
         for mode in [Mode::Quick, Mode::Precise] {
+            assert!(bounds_decided(
+                &base,
+                &candidate.timings[0],
+                Thresholds::default(),
+                mode
+            ));
             assert_eq!(
                 select(
                     std::slice::from_ref(&base),
@@ -481,7 +571,7 @@ mod tests {
                 Mode::Precise
             )
             .as_deref(),
-            Some("interval unresolved")
+            Some("conservative gain below the floors")
         );
     }
     #[test]
