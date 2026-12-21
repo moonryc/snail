@@ -306,6 +306,11 @@ is meaningful: the original is retained with
 `original fails on all inputs: nothing to compare`. This also covers large error
 messages whose diagnostic detail is omitted. Mixed successful/exceptional input
 sets still compare the full outcome kind, error class and message normally.
+An observed `ReferenceError` from the original on **any** checked input instead
+retains the original with
+`original has an unresolved name: the measured context is incomplete`.
+This conservative context policy covers checks during sampling too, survives a
+failed/discarded worker, and does not depend on diagnostic message size.
 
 ## Limits and deferred scope
 

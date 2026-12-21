@@ -87,7 +87,11 @@ an equivalent standalone function with the same name and parameters, not as an
 instance with class state. It must therefore be self-contained; surrounding
 imports, constructors and neighboring members are not supplied. A method range
 or any candidate for it that uses `this` or `super` is refused with
-`method uses this/super: not supported yet`; comments and literals do not count.
+`method uses this/super: not supported yet`. The enclosing class name as an
+identifier token is also refused, with `method references its class: not supported yet`.
+These checks include code inside recursively nested template interpolations;
+comments and literal text do not count. The token policy is conservative, not
+full lexical-binding analysis.
 Copied replacements restore the original method name and static/get/set context;
 a replacement declaration must keep the method name and async modifier. Simple
 method-form candidate code is also accepted for query-count replacements.

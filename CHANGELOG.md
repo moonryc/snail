@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Inspect nested template interpolation code for unsupported method receiver
+  and enclosing-class references. Refuse selection when any checked original
+  call, including sampling checks, produces a ReferenceError.
+
 - Refuse receiver-dependent method ranges/candidates and retain the original
   without timing when every checked original input throws or rejects.
 - Refuse workspace dependency backlinks that could import uncopied source;
