@@ -14,6 +14,7 @@ pub mod report;
 pub mod selection;
 pub mod sql;
 pub mod usage;
+pub mod workload;
 
 use clap::ValueEnum;
 use serde::Serialize;

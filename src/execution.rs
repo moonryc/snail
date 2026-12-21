@@ -844,6 +844,7 @@ pub fn evaluate_cached<'a>(
             "language": parsed.manifest.language, "entry": parsed.manifest.original.entry,
             "inputs": parsed.manifest.inputs, "mocks": parsed.manifest.mocks,
             "sizes": sizes, "seed": parsed.generation_seed,
+            "workload": parsed.active_workload,
             "imports": parsed.manifest.imports, "patterns": crate::string_pattern::plans(&parsed.manifest.inputs.types),
             "package_entries": parsed.resolved_packages.entries, "package_modules": parsed.resolved_packages.modules,
         }))
@@ -1243,6 +1244,9 @@ pub fn evaluate_cached<'a>(
     let sampling_deadline = deadline
         .checked_sub(validation_reserve + Duration::from_millis(200))
         .unwrap_or(deadline);
+    let workload_batch = parsed
+        .active_workload
+        .then(|| crate::workload::Batch::new(&parsed.manifest.inputs.cases));
     let mut previous_round = Duration::ZERO;
     let mut budget_capped = Instant::now() >= sampling_deadline;
     let all_cached = workers
@@ -1272,6 +1276,9 @@ pub fn evaluate_cached<'a>(
             break;
         }
         for size_index in 0..size_count {
+            if let Some(batch) = workload_batch {
+                iterations[size_index] = batch.iterations(iterations[size_index]);
+            }
             let mut fastest_us = f64::INFINITY;
             let mut slowest_wall = 0.0_f64;
             sampling_location = format!(
@@ -2016,7 +2023,7 @@ pub fn reject_repo_overlap(workdir: &Path, repo: &Path) -> Result<(), Error> {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub struct Formatting {
     pub candidate: String,
     pub status: &'static str,

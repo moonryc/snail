@@ -25,7 +25,7 @@ pub struct Evaluation {
     pub timings: Vec<Timing>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Decision {
     pub winner: String,
     pub reason: String,

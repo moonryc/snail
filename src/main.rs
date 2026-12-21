@@ -265,6 +265,9 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
     usage.candidate_count = parsed.manifest.candidates.len();
     workspace.validate_report_path(cli.report.as_deref())?;
     workspace.protect_code_files(cli.report.as_deref(), &parsed.code_files)?;
+    if !parsed.manifest.workload.is_empty() {
+        workspace.protect_workload_outputs(cli.report.as_deref(), &parsed.code_files)?;
+    }
     if matches!(cli.emit, Emit::Patch) {
         snail::patch::validate(&parsed)?;
         workspace.validate_patch_path(cli.report.as_deref())?;
@@ -286,17 +289,13 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
     if cli.clear_cache {
         snail::cache::clear(&workspace);
     }
-    let mut report = if parsed.manifest.language == "sql" {
-        snail::sql::evaluate_cached(
-            &parsed,
-            cli.mode,
-            cli.pg_url.as_deref(),
-            pg_options,
-            Some(&context),
-        )?
-    } else {
-        snail::execution::evaluate_cached(&mut parsed, cli.mode, &workspace, Some(&context))?
-    };
+    let mut report = snail::workload::evaluate_cached(
+        &mut parsed,
+        cli.mode,
+        cli.pg_url.as_deref(),
+        pg_options,
+        &context,
+    )?;
     snail::sql::check_interrupted()?;
     report.total_wall_ms = start.elapsed().as_secs_f64() * 1000.;
     if matches!(cli.mode, Mode::Quick)

@@ -70,6 +70,27 @@ fn report_cannot_overwrite_the_patch() {
     assert!(!root.path().join("run/winner.patch").exists());
 }
 
+#[test]
+fn patch_output_cannot_replace_its_input_file() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("run")).unwrap();
+    let source = "function f(x) { return x; }\n";
+    fs::write(root.path().join("run/winner.patch"), source).unwrap();
+    let out = run(
+        root.path(),
+        manifest(
+            json!({"code_file":{"path":"run/winner.patch","start_line":1,"end_line":1},"entry":"f"}),
+        ),
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        fs::read_to_string(root.path().join("run/winner.patch")).unwrap(),
+        source
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn a_measured_winner_emits_an_applicable_range_only_patch() {

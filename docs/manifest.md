@@ -10,6 +10,10 @@ object**; test argument objects and mock return values are arbitrary JSON data.
 Rust validation is authoritative for cross-field rules, unique IDs, depth/node
 limits and UI detection. [Machine-readable schema](manifest.schema.json).
 
+Optional [`workload` sets](workloads-and-patches.md) add real inputs alongside
+generated inputs. `--emit patch` writes a snapshot-checked range diff when
+`original.code_file` is used.
+
 Step 2 **extends v1 additively** with optional `inputs.types`, `inputs.seed`,
 `mocks`, and `repo`. Existing step-1 manifests still parse; explicit cases and
 fallback type inference need no migration. Execution has separate safety limits

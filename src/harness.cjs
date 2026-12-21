@@ -274,7 +274,7 @@ function jsonBatchType(t) {
   if(t.type==='object') return entries(t.fields).every(([,v])=>jsonBatchType(v));
   return true;
 }
-const plainBatches=types.every(jsonBatchType);
+const plainBatches=!plan.workload && types.every(jsonBatchType);
 const seed = plan.inputs.seed ?? plan.seed;
 // Select exactly one collection. Prefer the first eligible array (DFS, sorted
 // object keys); otherwise the first string. A marker overrides that default.
@@ -560,9 +560,9 @@ async function check() {
   for(let zone=0;zone<zones.length;zone++) {
     const tz=zones[zone];environment.TZ=tz;
     for(let i=0;i<plan.inputs.cases.length;i++) {const c=plan.inputs.cases[i];progress(`${tz}:explicit:${i}`);push(checks,checked(`${tz}:explicit:${i}`,await diagnosticInvoke(c.args)));}
-    if(types.length) for(let i=0;i<33;i++) {progress(`${tz}:edge:${i}`);push(checks,checked(`${tz}:edge:${i}`,await diagnosticInvoke(generatedArgs(i,12,true))));}
-    if(types.length) for(let i=0;i<16;i++) {progress(`${tz}:seeded:${i}`);push(checks,checked(`${tz}:seeded:${i}`,await diagnosticInvoke(generatedArgs(random(i)%10000,1+random(i+16)%16,false,false,null,i))));}
-    for(let i=0;i<coveragePlans.length;i++) {
+    if(!plan.workload && types.length) for(let i=0;i<33;i++) {progress(`${tz}:edge:${i}`);push(checks,checked(`${tz}:edge:${i}`,await diagnosticInvoke(generatedArgs(i,12,true))));}
+    if(!plan.workload && types.length) for(let i=0;i<16;i++) {progress(`${tz}:seeded:${i}`);push(checks,checked(`${tz}:seeded:${i}`,await diagnosticInvoke(generatedArgs(random(i)%10000,1+random(i+16)%16,false,false,null,i))));}
+    for(let i=0;!plan.workload && i<coveragePlans.length;i++) {
       const c=coveragePlans[i],name=`${tz}:${c.array?'nested-array':c.string?'sample':c.enum?'enum':c.pattern?'pattern':'wrapper'}:${i}:${c.length??c.branch??'literal'}`;
       progress(name);
       push(checks,checked(name,await diagnosticInvoke(generatedArgs(i,4,false,false,c))));
@@ -576,6 +576,7 @@ async function check() {
 // Different deterministic content per batch AND per call, identical across
 // workers. No retained-input cache hits at the three-size benchmark boundary.
 function batchArgs(index,batch,call) {
+  if(plan.workload) return plan.inputs.cases[(batch+call)%plan.inputs.cases.length].args;
   // Coprime strides are collision-free over 30 rounds x 65536 calls before
   // the invertible per-position/per-field 32-bit mapping (range < 2^32).
   const derived=imul(batch+1,104729)+imul(call+1,7919)+19;

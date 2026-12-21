@@ -20,7 +20,7 @@ pub enum Switch {
     On,
     Off,
 }
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
     pub enabled: bool,
@@ -36,7 +36,7 @@ impl Default for Options {
         }
     }
 }
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UniqueKey {
     pub table: String,

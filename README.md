@@ -114,6 +114,7 @@ see the [type grammar](docs/manifest.md#type-description-grammar).
 
 - [Known-fix proposals and readable mismatch diagnostics](docs/known-fixes.md)
 - [Public examples](examples/README.md)
+- [Supplemental real input sets and patch output](docs/workloads-and-patches.md)
 - [Agent guide](docs/agent-guide.md)
 - [Manifest/schema, examples, selection rule](docs/manifest.md)
 - [Execution, sandbox, tests, equality, timing, repository checks, limitations](docs/execution.md)

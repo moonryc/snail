@@ -23,7 +23,7 @@ pub struct Package {
     pub dependency: bool,
     pub lockfile_hash: Option<String>,
 }
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct Resolution {
     pub provenance: Provenance,
     #[serde(default)]

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add named supplemental workloads with independent correctness, timing and
+  confidence results. Require a shared qualifying candidate across generated
+  inputs and every real input set, using fresh measurements.
+- Add `--emit patch` for a provenance-labelled unified diff of the winning
+  source range. Preserve export/class context and refuse changed source files.
+
 - Inspect nested template interpolation code for unsupported method receiver
   and enclosing-class references. Refuse selection when any checked original
   call, including sampling checks, produces a ReferenceError.

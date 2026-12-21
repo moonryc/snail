@@ -149,13 +149,40 @@ mod tests {
     }
 
     #[test]
+    fn patch_preserves_a_missing_final_newline() {
+        let root = tempfile::tempdir().unwrap();
+        let parsed = parsed(
+            root.path(),
+            "// before\nfunction f(x) { return x*2; }",
+            2,
+            2,
+        );
+        let patch = render(&parsed, "rewrite", "function f(x) { return 2*x; }").unwrap();
+        fs::write(root.path().join("change.patch"), patch).unwrap();
+        let output = Command::new("git")
+            .current_dir(root.path())
+            .args(["apply", "--unidiff-zero", "change.patch"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join("src/value.ts")).unwrap(),
+            "// before\nfunction f(x) { return 2*x; }"
+        );
+    }
+
+    #[test]
     fn changed_snapshot_is_manifest_error_even_outside_the_range() {
         let root = tempfile::tempdir().unwrap();
         let source = "// before\nfunction f(x) {\nreturn x*2;\n}\n// after\n";
         let parsed = parsed(root.path(), source, 2, 4);
         fs::write(
             root.path().join("src/value.ts"),
-            source.replace("// after", "// changed"),
+            source.replace("// after", "// other"),
         )
         .unwrap();
         let error = render(&parsed, "rewrite", "function f(x) { return 2*x; }").unwrap_err();
