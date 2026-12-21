@@ -236,3 +236,9 @@ for the targeted group. No runtime package installation is permitted.
 | Date | Type / file | Wall time | Slowest step | Lesson |
 |---|---|---|---|---|
 | 2026-12-20 | Trusted repository-test query counts, `tests/query_count.rs`, `tests/query-count-fixture` | 4 contracts, 8.56 s | N+1 matrix: 12 fresh clone/copy executions | Disable tracking only in the monitor session; scoped reset after setup means exactly 6 versus 2 calls with 10 rows each. Copy dependencies rather than link them; assert env scrubbing and source bytes/mtime/mode independently. |
+
+Follow-up targeted validation: 3 pure query-count units pass (0.01 s); the four
+real-server contracts pass in 8.88 s, including a child process killed with its
+test group, whole-file lexical refusal and copy-confined npm executable links.
+Statistics observation now refuses evictions/global resets and leftover sessions;
+setup-error cleanup uses the ordinary explicit cleanup path.

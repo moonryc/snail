@@ -34,7 +34,7 @@ pub(crate) struct CountDatabase {
     monitor: Option<Client>,
     scratch: Scratch,
     dbid: u32,
-    deallocations: i64,
+    statistics_epoch: (i64, String),
     pub url: String,
     pub port: u16,
 }
@@ -74,10 +74,30 @@ impl CountDatabase {
         }
         drop(admin);
         let scratch = Scratch::create(config, template, None)?;
-        let mut monitor = scratch
-            .config
-            .connect(NoTls)
-            .map_err(|_| runtime("cannot connect to query-count clone"))?;
+        let port = scratch.config.get_ports().first().copied().unwrap_or(5432);
+        let mut result = Self {
+            monitor: None,
+            scratch,
+            dbid: 0,
+            statistics_epoch: (0, String::new()),
+            url: String::new(),
+            port,
+        };
+        if let Err(error) = result.configure(&host) {
+            // Cleanup failure has precedence over the setup failure, as in SQL.
+            result.cleanup()?;
+            return Err(error);
+        }
+        Ok(result)
+    }
+    fn configure(&mut self, host: &str) -> Result<(), Error> {
+        self.monitor = Some(
+            self.scratch
+                .config
+                .connect(NoTls)
+                .map_err(|_| runtime("cannot connect to query-count clone"))?,
+        );
+        let monitor = self.monitor.as_mut().unwrap();
         // Only the monitor disables its own statistics. Test sessions inherit the
         // server's normal tracking. No query-text subtraction or global reset.
         let track: String = monitor
@@ -91,7 +111,7 @@ impl CountDatabase {
         }
         monitor.batch_execute("SET statement_timeout='2s'; SET pg_stat_statements.track='none'; CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
             .map_err(|_| runtime("query_count needs permission to CREATE EXTENSION, SET pg_stat_statements.track, read statistics and execute database-scoped reset"))?;
-        let dbid: u32 = monitor
+        self.dbid = monitor
             .query_opt(
                 "SELECT oid FROM pg_database WHERE datname=current_database()",
                 &[],
@@ -109,28 +129,19 @@ impl CountDatabase {
                 )
             })?
             .get(0);
-        let port = scratch.config.get_ports().first().copied().unwrap_or(5432);
-        let host = if host == "::1" { "[::1]" } else { &host };
-        let user = encode(scratch.config.get_user().unwrap());
-        let password = scratch
+        let host = if host == "::1" { "[::1]" } else { host };
+        let user = encode(self.scratch.config.get_user().unwrap());
+        let password = self
+            .scratch
             .config
             .get_password()
             .map(|p| format!(":{}", encode_bytes(p)))
             .unwrap_or_default();
-        let url = format!(
-            "postgresql://{user}{password}@{host}:{port}/{}?connect_timeout=2",
-            scratch.name
+        self.url = format!(
+            "postgresql://{user}{password}@{host}:{}/{}?connect_timeout=2",
+            self.port, self.scratch.name
         );
-        let mut result = Self {
-            monitor: Some(monitor),
-            scratch,
-            dbid,
-            deallocations: 0,
-            url,
-            port,
-        };
-        result.reset()?;
-        Ok(result)
+        self.reset()
     }
     pub fn reset(&mut self) -> Result<(), Error> {
         let monitor = self.monitor.as_mut().unwrap();
@@ -138,28 +149,38 @@ impl CountDatabase {
         // argument) signatures support this call. Never fall back to global reset.
         monitor.query_one("SELECT pg_stat_statements_reset(0::oid,$1::oid,0::bigint)", &[&self.dbid])
             .map_err(|_| Error::new(ExitCode::Unsupported, "database-scoped pg_stat_statements_reset unavailable or denied; global reset and parallel fallback refused"))?;
-        self.deallocations = monitor
-            .query_one("SELECT dealloc FROM pg_stat_statements_info", &[])
-            .map_err(|_| {
-                runtime("pg_stat_statements_info unavailable; cannot detect evicted counts")
-            })?
-            .get(0);
+        self.statistics_epoch = epoch(monitor)?;
         Ok(())
     }
     pub fn counts(&mut self) -> Result<Counts, Error> {
         let monitor = self.monitor.as_mut().unwrap();
-        let before: i64 = monitor
-            .query_one("SELECT dealloc FROM pg_stat_statements_info", &[])
-            .map_err(|_| runtime("cannot read query-count statistics"))?
+        let sessions: i64 = monitor
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE datid=$1 AND pid<>pg_backend_pid()",
+                &[&self.dbid],
+            )
+            .map_err(|_| runtime("cannot inspect test database sessions"))?
             .get(0);
-        if before != self.deallocations {
+        if sessions != 0 {
             return Err(Error::new(
                 ExitCode::Unsupported,
-                "pg_stat_statements entries were evicted; query count incomplete",
+                "test left database sessions open; query count incomplete",
+            ));
+        }
+        if epoch(monitor)? != self.statistics_epoch {
+            return Err(Error::new(
+                ExitCode::Unsupported,
+                "pg_stat_statements entries were evicted or globally reset; query count incomplete",
             ));
         }
         let rows = monitor.query("SELECT query, calls, rows FROM pg_stat_statements WHERE dbid=$1 ORDER BY calls DESC, queryid, userid, toplevel", &[&self.dbid])
             .map_err(|_| runtime("cannot read clone query-count statistics"))?;
+        if epoch(monitor)? != self.statistics_epoch {
+            return Err(Error::new(
+                ExitCode::Unsupported,
+                "pg_stat_statements entries were evicted or globally reset; query count incomplete",
+            ));
+        }
         let mut counts = Counts {
             calls: 0,
             rows: 0,
@@ -188,6 +209,17 @@ impl CountDatabase {
         drop(self.monitor.take());
         self.scratch.cleanup()
     }
+}
+fn epoch(monitor: &mut Client) -> Result<(i64, String), Error> {
+    let row = monitor
+        .query_one(
+            "SELECT dealloc, stats_reset::text FROM pg_stat_statements_info",
+            &[],
+        )
+        .map_err(|_| {
+            runtime("pg_stat_statements_info unavailable; cannot detect incomplete counts")
+        })?;
+    Ok((row.get(0), row.get(1)))
 }
 // Fields drop in declaration order: close the monitor before Scratch's retry.
 fn encode(value: &str) -> String {

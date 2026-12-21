@@ -79,10 +79,13 @@ tracked and nonignored untracked files are obtained with `git ls-files`;
 symlinked**, including transitive dependencies. Provision it yourself first;
 snail never installs dependencies or runs install/lifecycle scripts. This uses
 more disk but prevents test writes from following dependency links into the
-original. Symlinks (including symlink-based dependency layouts), special files,
+original. Directory/absolute/outside symlinks (including symlink-based dependency layouts), special files,
 missing tracked files, non-UTF-8 paths, >100,000 files or >512 MiB are refused.
 Nested ignored/hoisted dependency trees outside root `node_modules` are not
-materialized automatically; arrange a self-contained installation first.
+materialized automatically; arrange a self-contained installation first. Npm
+`.bin` links to regular files inside the copied dependency root are preserved
+only as relative links confined to that copy; source dependency links are never
+used by the test.
 The copies, bounded stdout/stderr files and profiles remain in the workdir for
 inspection. Treat the entire workdir as sensitive and remove it yourself.
 
@@ -98,7 +101,8 @@ are removed (unless the name is exactly the selected `db_url_env`):
 - DATABASE_URL and other DATABASE_URL-like / DB URL variables;
 - all other credentials, NODE_OPTIONS, loader options and environment settings.
 
-Tests must explicitly use the selected URL and close their connections. Snail
+Tests must explicitly use the selected URL and close their connections; leftover
+clone sessions refuse the count as incomplete. Snail
 refuses **any URL** (`a URL in the command`) or numeric `host:port`-like command
 argument (`a host:port in the command is not the clone`), exit 4. This conservative
 check may reject a harmless colon-number argument. The clone does not exist when
@@ -153,7 +157,7 @@ signature is mandatory: old/denied signatures refuse with exit 4, **never a
 global reset**, whether serial or parallel. Distinct clone dbids allow concurrent
 independent invocations; variants within an invocation run serially. A missing
 clone OID refuses with exit 4: `the clone's dbid can't be determined`.
-Statistics eviction is detected and refused rather than reporting partial
+Statistics eviction/global reset is detected before and after observation and refused rather than reporting partial
 counts. Keep the dedicated server and its statistics configuration stable.
 
 After the test exits, calls/rows are summed from `pg_stat_statements WHERE dbid =

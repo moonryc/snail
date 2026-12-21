@@ -259,6 +259,20 @@ fn query_count_manifest_safety_refusals_before_connecting() {
         run(&root.path().join("gain"), None, &m).status.code(),
         Some(3)
     );
+    let repo = root.path().join("lexical-repo");
+    fs::create_dir(&repo).unwrap();
+    fs::write(
+        repo.join("load.cjs"),
+        "/*\nfunction load() {return [];}\n*/\n",
+    )
+    .unwrap();
+    m["repo"] = json!(repo);
+    m["min_relative_gain"] = json!(0.20);
+    m["code_file"]["start_line"] = json!(2);
+    m["code_file"]["end_line"] = json!(2);
+    let out = run(&root.path().join("lexer"), None, &m);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(out.stdout.is_empty());
 }
 
 #[test]
@@ -309,11 +323,8 @@ fn query_count_wall_timeout_retains_original_and_cleans_clones() {
     let root = tempfile::tempdir().unwrap();
     let repo = fixture(root.path());
     let test = fs::read_to_string(repo.join("test.cjs")).unwrap();
-    fs::write(
-        repo.join("test.cjs"),
-        format!("{test}\nsetInterval(()=>{{}},1000);\n"),
-    )
-    .unwrap();
+    fs::write(repo.join("timeout-child.cjs"), "require('node:fs').writeFileSync('.snail-child-ready',String(process.pid)); setInterval(()=>{},1000);\n").unwrap();
+    fs::write(repo.join("test.cjs"),format!("{test}\nrequire('node:child_process').spawn(process.execPath,['timeout-child.cjs'],{{stdio:'ignore'}});\n")).unwrap();
     let template = format!("snail_tpl_query_timeout_{}", std::process::id());
     import(&root.path().join("setup"), &url, &template);
     let mut m = manifest(&repo, &template);
@@ -336,4 +347,24 @@ fn query_count_wall_timeout_retains_original_and_cleans_clones() {
         "test wall timeout; process group killed"
     );
     assert_eq!(report["scratch_cleaned"], true);
+    for entry in fs::read_dir(work).unwrap() {
+        let entry = entry.unwrap();
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("repo-copy-")
+        {
+            let pid = fs::read_to_string(entry.path().join(".snail-child-ready"))
+                .expect("trusted subprocess started before timeout");
+            let state = Command::new("/bin/ps")
+                .args(["-p", pid.trim(), "-o", "stat="])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&state.stdout);
+            assert!(
+                state.trim().is_empty() || state.trim().starts_with('Z'),
+                "child process survived timeout: {state}"
+            );
+        }
+    }
 }

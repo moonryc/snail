@@ -91,6 +91,7 @@ pub fn run(
         .map_err(|_| Error::invalid("invalid query_count manifest"))?;
     if manifest.version != 1
         || manifest.kind != "query_count"
+        || manifest.repo.as_os_str().is_empty()
         || manifest.test_command.is_empty()
         || manifest
             .test_command
@@ -195,9 +196,11 @@ pub fn run(
             let copy = copy_repo(&repo, &files, workspace.root(), index, repeat)?;
             // Copy rather than link every dependency. A writable test can never
             // follow a node_modules link back to the target repository.
-            let replacement = format!("{prefix}{}{suffix}", crate::stdout_code(code));
-            fs::write(copy.join(relative), replacement)
-                .map_err(|_| refuse("the repo copy fails"))?;
+            if index != 0 {
+                let replacement = format!("{prefix}{}{suffix}", crate::stdout_code(code));
+                fs::write(copy.join(relative), replacement)
+                    .map_err(|_| refuse("the repo copy fails"))?;
+            }
             let mut db =
                 crate::sql::CountDatabase::create(url, &manifest.postgres.template, options)?;
             let result = (|| {
@@ -222,8 +225,10 @@ pub fn run(
             let cleanup = db.cleanup();
             cleanup?;
             runs.push(result?);
-            let after = repository_files(&repo)?;
-            if after != files || fingerprint(&repo, &after)? != source_hash {
+            let unchanged = repository_files(&repo).is_ok_and(|after| {
+                after == files && fingerprint(&repo, &after).is_ok_and(|hash| hash == source_hash)
+            });
+            if !unchanged {
                 return Err(refuse(
                     "the test touches anything outside the workdir copy if detectable",
                 ));
@@ -351,6 +356,10 @@ fn add_dependencies(
         Err(_) => return Err(refuse("the repo copy fails")),
     };
     if metadata.file_type().is_symlink() {
+        if internal_bin_link(repo, relative) {
+            files.insert(relative.into());
+            return Ok(());
+        }
         return Err(refuse("the repo copy fails"));
     }
     if metadata.is_file() {
@@ -370,6 +379,29 @@ fn add_dependencies(
     }
     Ok(())
 }
+// Preserve npm executable links only when the relative target is a regular file
+// inside the copied dependency tree. Directory/absolute/outside links refuse.
+fn internal_bin_link(repo: &Path, relative: &Path) -> bool {
+    if !relative.starts_with("node_modules/.bin") {
+        return false;
+    }
+    let path = repo.join(relative);
+    let Ok(target) = fs::read_link(&path) else {
+        return false;
+    };
+    let mut depth = relative.parent().map_or(0, |p| p.components().count());
+    for component in target.components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => (),
+            Component::ParentDir if depth > 1 => depth -= 1,
+            _ => return false,
+        }
+    }
+    target.is_relative()
+        && fs::canonicalize(&path)
+            .is_ok_and(|target| target.starts_with(repo.join("node_modules")) && target.is_file())
+}
 fn regular(repo: &Path, relative: &Path) -> Result<fs::Metadata, Error> {
     let mut path = repo.to_path_buf();
     for component in relative.components() {
@@ -378,6 +410,7 @@ fn regular(repo: &Path, relative: &Path) -> Result<fs::Metadata, Error> {
             .map_err(|_| refuse("the repo copy fails"))?
             .file_type()
             .is_symlink()
+            && !(path == repo.join(relative) && internal_bin_link(repo, relative))
         {
             return Err(refuse("the repo copy fails"));
         }
@@ -399,6 +432,9 @@ fn fingerprint(repo: &Path, files: &BTreeSet<PathBuf>) -> Result<Vec<u8>, Error>
         }
         hash.update(relative.to_string_lossy().as_bytes());
         hash.update(meta.len().to_be_bytes());
+        if let Ok(target) = fs::read_link(repo.join(relative)) {
+            hash.update(target.to_string_lossy().as_bytes());
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -447,9 +483,14 @@ fn copy_repo(
     for relative in files {
         regular(repo, relative)?;
         let dest = copy.join(relative);
-        fs::create_dir_all(dest.parent().unwrap())
-            .and_then(|_| fs::copy(repo.join(relative), dest))
-            .map_err(|_| refuse("the repo copy fails"))?;
+        fs::create_dir_all(dest.parent().unwrap()).map_err(|_| refuse("the repo copy fails"))?;
+        #[cfg(unix)]
+        if let Ok(target) = fs::read_link(repo.join(relative)) {
+            // regular() already verified a confined relative executable link.
+            std::os::unix::fs::symlink(target, &dest).map_err(|_| refuse("the repo copy fails"))?;
+            continue;
+        }
+        fs::copy(repo.join(relative), dest).map_err(|_| refuse("the repo copy fails"))?;
     }
     Ok(copy)
 }
@@ -635,6 +676,41 @@ mod tests {
         assert_eq!(select(&variants, 0.20), 1);
         variants[0].passed = false;
         assert_eq!(select(&variants, 0.20), 0);
+    }
+    #[test]
+    #[cfg(unix)]
+    fn dependency_executable_links_stay_in_the_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        fs::create_dir_all(repo.join("node_modules/.bin")).unwrap();
+        fs::create_dir_all(repo.join("node_modules/tool")).unwrap();
+        let repo = fs::canonicalize(repo).unwrap();
+        fs::write(repo.join("node_modules/tool/cli.cjs"), "module.exports=1;").unwrap();
+        std::os::unix::fs::symlink("../tool/cli.cjs", repo.join("node_modules/.bin/tool")).unwrap();
+        let relative = Path::new("node_modules/.bin/tool");
+        assert!(internal_bin_link(&repo, relative));
+        let files = BTreeSet::from([relative.into(), PathBuf::from("node_modules/tool/cli.cjs")]);
+        let copy = copy_repo(&repo, &files, root.path(), 0, 0).unwrap();
+        let copy = fs::canonicalize(copy).unwrap();
+        assert!(
+            fs::canonicalize(copy.join(relative))
+                .unwrap()
+                .starts_with(&copy)
+        );
+        fs::write(copy.join(relative), "module.exports=2;").unwrap();
+        assert_eq!(
+            fs::read_to_string(repo.join(relative)).unwrap(),
+            "module.exports=1;"
+        );
+        fs::remove_file(repo.join(relative)).unwrap();
+        // A link that leaves the dependency root and reenters it is not portable
+        // to a new copy, even when its original target exists.
+        std::os::unix::fs::symlink(
+            "../../../repo/node_modules/tool/cli.cjs",
+            repo.join(relative),
+        )
+        .unwrap();
+        assert!(!internal_bin_link(&repo, relative));
     }
     #[test]
     fn command_and_environment_contracts() {
