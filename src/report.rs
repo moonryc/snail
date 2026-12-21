@@ -314,6 +314,16 @@ impl Workspace {
         Ok(())
     }
 
+    pub fn validate_patch_path(&self, report: Option<&Path>) -> Result<(), Error> {
+        if self.report_path(report)? == self.report_path(Some(Path::new("winner.patch")))? {
+            return Err(Error::new(
+                ExitCode::Usage,
+                "report must differ from winner.patch",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate_report_path(&self, requested: Option<&Path>) -> Result<(), Error> {
         self.report_path(requested).map(|_| ())
     }

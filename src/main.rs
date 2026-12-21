@@ -7,6 +7,12 @@ use snail::error::{Error, ExitCode};
 use snail::manifest;
 use snail::report::Workspace;
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Emit {
+    Code,
+    Patch,
+}
+
 #[derive(Parser)]
 #[command(
     version,
@@ -39,6 +45,9 @@ struct Cli {
     /// Quick exploratory sampling or adaptive precise sampling
     #[arg(long, value_enum, default_value = "precise")]
     mode: Mode,
+    /// Additionally write a snapshot-checked winner.patch for original.code_file
+    #[arg(long, value_enum, default_value = "code")]
+    emit: Emit,
     /// Enable deterministic, untrusted built-in candidate proposals
     #[arg(long, value_enum, default_value = "on")]
     known_fixes: snail::known_fixes::Switch,
@@ -256,6 +265,15 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
     usage.candidate_count = parsed.manifest.candidates.len();
     workspace.validate_report_path(cli.report.as_deref())?;
     workspace.protect_code_files(cli.report.as_deref(), &parsed.code_files)?;
+    if matches!(cli.emit, Emit::Patch) {
+        snail::patch::validate(&parsed)?;
+        workspace.validate_patch_path(cli.report.as_deref())?;
+        workspace.protect_code_files(
+            Some(std::path::Path::new("winner.patch")),
+            &parsed.code_files,
+        )?;
+        workspace.write_document(Some(std::path::Path::new("winner.patch")), &[])?;
+    }
     let context = snail::cache::Context {
         workspace: &workspace,
         options: snail::cache::Options {
@@ -291,7 +309,9 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
             );
         }
     }
-    workspace.write_report(cli.report.as_deref(), &report)?;
+    let mut report_document = serde_json::to_vec_pretty(&report)
+        .map_err(|e| Error::internal("cannot serialize report", e))?;
+    report_document.push(b'\n');
     usage.win = report.decision.winner != "original";
     let winner = report.decision.winner.clone();
     let summary = report.summary_text();
@@ -304,6 +324,11 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
         .find(|candidate| candidate.id == winner)
         .map(|candidate| candidate.code.as_str())
         .unwrap_or(&parsed.manifest.original.code);
+    if matches!(cli.emit, Emit::Patch) {
+        let patch = snail::patch::render(&parsed, &winner, code)?;
+        workspace.write_document(Some(std::path::Path::new("winner.patch")), &patch)?;
+    }
+    workspace.write_document(cli.report.as_deref(), &report_document)?;
     io::stdout()
         .lock()
         .write_all(snail::stdout_code(code).as_bytes())
