@@ -35,7 +35,10 @@ requires explicit administrator CONNECT provisioning.
 See [init scaffolds](docs/init.md).
 
 Manifests can reference read-only `code_file` line ranges; use `--manifest FILE`
-for paths relative to the manifest directory. See [source ranges](docs/manifest.md#read-only-source-ranges).
+for paths relative to the manifest directory. Exported declarations and single
+class methods are supported; repository tools link installed dependencies rather
+than copying them (`link_readonly` adds other dependency directories; links
+require macOS). See [source ranges](docs/manifest.md#read-only-source-ranges).
 
 Run `snail doctor --json` for bounded local readiness checks (exit 7 on a
 failed check). Optional `--pg-url URL` checks PostgreSQL reach/CREATEDB without

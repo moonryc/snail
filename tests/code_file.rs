@@ -488,3 +488,358 @@ fn special_markers_inside_strings_templates_and_html_markers_in_comments_are_all
         .is_ok()
     );
 }
+
+#[test]
+fn exported_and_single_method_ranges_resolve_to_inner_declarations() {
+    let dir = tempfile::tempdir().unwrap();
+    for text in [
+        "export function f(x: number) { return x * 2; }\n",
+        "export const f = (x: number) => x * 2;\n",
+        "export default function(x: number) { return x * 2; }\n",
+        "export async function f(x: number) { return x * 2; }\n",
+    ] {
+        fs::write(dir.path().join("source.ts"), text).unwrap();
+        let p = snail::manifest::parse_with_base(
+            manifest("source.ts", 1, 1).to_string().as_bytes(),
+            dir.path(),
+        )
+        .unwrap();
+        assert!(!p.manifest.original.code.contains("export"));
+        assert!(p.manifest.original.code.contains("f"));
+        assert_eq!(
+            p.code_files[0].file_hash,
+            format!("{:x}", Sha256::digest(text.as_bytes()))
+        );
+    }
+    for method in [
+        "f(x: number) { return x * 2; }",
+        "static f(x: number) { return x * 2; }",
+        "async f(x: number) { return x * 2; }",
+        "static async f(x: number) { return x * 2; }",
+        "public f(x: number) { return x * 2; }",
+        "protected async f(x: number) { return x * 2; }",
+        "private static f(x: number) { return x * 2; }",
+        "public override f(x: number) { return x * 2; }",
+        "public get f() { return 2; }",
+        "protected set f(x: number) { void x; }",
+        "get f() { return 2; }",
+        "set f(x: number) { void x; }",
+    ] {
+        let text = format!("export class C {{\n  {method}\n  other() {{ return 1; }}\n}}\n");
+        fs::write(dir.path().join("source.ts"), &text).unwrap();
+        let p = snail::manifest::parse_with_base(
+            manifest("source.ts", 2, 2).to_string().as_bytes(),
+            dir.path(),
+        )
+        .unwrap();
+        assert!(
+            p.manifest.original.code.contains("function f("),
+            "{}",
+            p.manifest.original.code
+        );
+        assert!(!p.manifest.original.code.contains("other"));
+        assert_eq!(p.code_files[0].start_line, 2);
+    }
+    for (text, start, end) in [
+        ("class C {\n f() {}\n g() {}\n}\n", 2, 3),
+        ("class C {\n readonly f() {}\n}\n", 2, 2),
+        ("class C {\n @decorate\n f() {}\n}\n", 2, 2),
+        ("const obj = {\n f() {}\n};\n", 2, 2),
+        ("function outer() {\n f() {}\n}\n", 2, 2),
+    ] {
+        fs::write(dir.path().join("source.ts"), text).unwrap();
+        assert!(
+            snail::manifest::parse_with_base(
+                manifest("source.ts", start, end).to_string().as_bytes(),
+                dir.path()
+            )
+            .is_err(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn contextual_ranges_compile_before_correctness_evaluation() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let shapes = [
+        ("export function f(x: number) { return x * 2; }\n", 1),
+        ("export const f = (x: number) => x * 2;\n", 1),
+        ("export default function(x: number) { return x * 2; }\n", 1),
+        ("export async function f(x: number) { return x * 2; }\n", 1),
+        ("class C {\n f(x: number) { return x * 2; }\n}\n", 2),
+        ("class C {\n static f(x: number) { return x * 2; }\n}\n", 2),
+        ("class C {\n async f(x: number) { return x * 2; }\n}\n", 2),
+        (
+            "class C {\n static async f(x: number) { return x * 2; }\n}\n",
+            2,
+        ),
+        ("class C {\n get f() { return 2; }\n}\n", 2),
+        ("class C {\n set f(x: number) { void x; }\n}\n", 2),
+    ];
+    let mut m = manifest("source-0.ts", 1, 1);
+    m["inputs"]["generated_sizes"] = json!([1, 2, 3]);
+    let mut candidates = Vec::new();
+    for (i, (text, line)) in shapes.iter().enumerate() {
+        let path = format!("source-{i}.ts");
+        fs::write(root.path().join(&path), text).unwrap();
+        if i > 0 {
+            candidates.push(json!({"id":format!("shape-{i}"), "source":"agent", "code_file":{"path":path,"start_line":line,"end_line":line}}));
+        }
+    }
+    m["candidates"] = json!(candidates);
+    fs::write(root.path().join("manifest.json"), m.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_snail"))
+        .current_dir(root.path())
+        .env("SNAIL_USAGE_LOG", "off")
+        .args([
+            "--manifest",
+            "manifest.json",
+            "--workdir",
+            "run",
+            "--mode",
+            "quick",
+            "--known-fixes",
+            "off",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value =
+        serde_json::from_slice(&fs::read(root.path().join("run/report.json")).unwrap()).unwrap();
+    assert_eq!(report["code_files"].as_array().unwrap().len(), shapes.len());
+    for (i, (text, _)) in shapes.iter().enumerate() {
+        assert_eq!(
+            fs::read_to_string(root.path().join(format!("source-{i}.ts"))).unwrap(),
+            *text
+        );
+    }
+}
+
+#[test]
+fn code_file_repository_tools_link_dependency_directories() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    for directory in ["node_modules", "vendor"] {
+        fs::create_dir(repo.join(directory)).unwrap();
+        fs::File::create(repo.join(directory).join("large.dat"))
+            .unwrap()
+            .set_len(513 * 1024 * 1024)
+            .unwrap();
+    }
+    fs::write(
+        repo.join("src/f.ts"),
+        "export function f(x: number) { return x * 2; }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join("node_modules/typescript")).unwrap();
+    fs::write(
+        repo.join("node_modules/typescript/package.json"),
+        r#"{"name":"typescript","version":"0.0.0","bin":{"tsc":"cli.cjs"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("node_modules/typescript/cli.cjs"),
+        r#"const fs=require('node:fs'),assert=require('node:assert/strict');
+assert(fs.lstatSync('node_modules').isSymbolicLink());
+assert(fs.lstatSync('vendor').isSymbolicLink());
+assert.equal(JSON.parse(fs.readFileSync('vendor/data.json','utf8')).ready,true);
+assert(fs.readFileSync('src/f.ts','utf8').startsWith('export function f'));
+"#,
+    )
+    .unwrap();
+    fs::write(repo.join("vendor/data.json"), r#"{"ready":true}"#).unwrap();
+    let mut m = manifest("repo/src/f.ts", 1, 1);
+    m["candidates"] =
+        json!([{"id":"same","source":"agent","code":"function f(x: number) { return x * 2; }"}]);
+    m["repo"] = json!(repo);
+    m["link_readonly"] = json!(["vendor"]);
+    fs::write(root.path().join("manifest.json"), m.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_snail"))
+        .current_dir(root.path())
+        .env("SNAIL_USAGE_LOG", "off")
+        .args([
+            "--manifest",
+            "manifest.json",
+            "--workdir",
+            "run",
+            "--mode",
+            "quick",
+            "--known-fixes",
+            "off",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value =
+        serde_json::from_slice(&fs::read(root.path().join("run/report.json")).unwrap()).unwrap();
+    let checks = report["candidates"][0]["style_checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["tool"] == "tsc" && c["status"] == "passed"),
+        "{checks:#?}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/f.ts")).unwrap(),
+        "export function f(x: number) { return x * 2; }\n"
+    );
+}
+
+#[test]
+fn method_receivers_are_refused_in_sources_and_candidates() {
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/method-context");
+    let input = fs::read(fixture.join("this.json")).unwrap();
+    let parsed = snail::manifest::parse_with_base(&input, &fixture);
+    assert!(
+        parsed.is_err(),
+        "receiver-dependent methods cannot be measured without an instance"
+    );
+    assert!(
+        parsed
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("method uses this/super: not supported yet")
+    );
+    let root = tempfile::tempdir().unwrap();
+    for source in [
+        "total(x) { return this.rate * x; }",
+        "total(x) { return super.total(x); }",
+    ] {
+        fs::write(
+            root.path().join("svc.js"),
+            format!("class Pricing extends Base {{\n {source}\n}}\n"),
+        )
+        .unwrap();
+        let mut m = manifest("svc.js", 2, 2);
+        m["original"]["entry"] = json!("total");
+        let error = snail::manifest::parse_with_base(m.to_string().as_bytes(), root.path())
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("method uses this/super: not supported yet")
+        );
+    }
+    fs::write(
+        root.path().join("svc.js"),
+        "class C {\n f(x) { /* this; super */ return x + 'this super'.length; }\n}\n",
+    )
+    .unwrap();
+    let mut m = manifest("svc.js", 2, 2);
+    assert!(snail::manifest::parse_with_base(m.to_string().as_bytes(), root.path()).is_ok());
+    for candidate in [
+        "function f(x) { return this.rate * x; }",
+        "function f(x) { return super.f(x); }",
+    ] {
+        m["candidates"] = json!([{"id":"receiver","source":"agent","code":candidate}]);
+        let parsed = snail::manifest::parse_with_base(m.to_string().as_bytes(), root.path());
+        assert!(parsed.is_err());
+        assert!(
+            parsed
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("method uses this/super: not supported yet")
+        );
+    }
+}
+
+#[test]
+fn method_context_references_include_interpolation_code_and_class_names() {
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/method-context");
+    for (name, reason) in [
+        ("template", "method uses this/super: not supported yet"),
+        ("class", "method references its class: not supported yet"),
+    ] {
+        let input = fs::read(fixture.join(format!("{name}.json"))).unwrap();
+        let parsed = snail::manifest::parse_with_base(&input, &fixture);
+        assert!(
+            parsed.is_err(),
+            "{name} context must not be lost by extraction"
+        );
+        assert!(parsed.err().unwrap().to_string().contains(reason));
+    }
+    let root = tempfile::tempdir().unwrap();
+    for (source, reason) in [
+        (
+            r#"f(x) { return `outer${`inner${this.x}`}`; }"#,
+            "method uses this/super: not supported yet",
+        ),
+        (
+            r#"f(x) { return `${super.f(x)}`; }"#,
+            "method uses this/super: not supported yet",
+        ),
+        (
+            r#"static f(x) { return `outer${`inner${Pricing.rate}`}`; }"#,
+            "method references its class: not supported yet",
+        ),
+        (
+            r#"static f(x) { return Pr\u0069cing.rate; }"#,
+            "method references its class: not supported yet",
+        ),
+        (
+            "static f(x) { return \u{00a0}Pricing.rate; }",
+            "method references its class: not supported yet",
+        ),
+    ] {
+        fs::write(
+            root.path().join("svc.js"),
+            format!("class Pricing extends Base {{\n {source}\n}}\n"),
+        )
+        .unwrap();
+        let m = manifest("svc.js", 2, 2);
+        let parsed = snail::manifest::parse_with_base(m.to_string().as_bytes(), root.path());
+        assert!(parsed.is_err(), "{source}");
+        assert!(
+            parsed.err().unwrap().to_string().contains(reason),
+            "{source}"
+        );
+    }
+    for source in [
+        r#"f(x) { return `this super Pricing ${x}`; }"#,
+        r#"f(x) { return `\${this.x}`; }"#,
+    ] {
+        fs::write(
+            root.path().join("svc.js"),
+            format!("class Pricing {{\n {source}\n}}\n"),
+        )
+        .unwrap();
+        let mut m = manifest("svc.js", 2, 2);
+        assert!(snail::manifest::parse_with_base(m.to_string().as_bytes(), root.path()).is_ok());
+        for (candidate, reason) in [
+            (
+                r#"function f(x) { return `${this.x}`; }"#,
+                "method uses this/super: not supported yet",
+            ),
+            (
+                r#"function f(x) { return `outer${`inner${Pricing.rate}`}`; }"#,
+                "method references its class: not supported yet",
+            ),
+        ] {
+            m["candidates"] = json!([{"id":"context","source":"agent","code":candidate}]);
+            let parsed = snail::manifest::parse_with_base(m.to_string().as_bytes(), root.path());
+            assert!(parsed.is_err());
+            assert!(parsed.err().unwrap().to_string().contains(reason));
+        }
+    }
+}

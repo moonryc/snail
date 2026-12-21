@@ -73,10 +73,31 @@ unknown fields, zero/reversed/out-of-file ranges, partial functions and multiple
 statements are manifest errors (exit 3). Paths/errors from source reads are not
 copied into diagnostics or the usage journal.
 
-TS/JS ranges must be one self-contained function declaration or one const/let/var
-function binding. A conservative lexical gate refuses neighboring statements;
-Node strips types and V8 compiles (never executes) the full range and its function
-expression before evaluation. Ambiguous constructs (e.g. object return-type
+TS/JS ranges must be one self-contained function declaration, const/let/var
+function binding, or exactly one method of a simple named top-level class.
+`export function`, `export const`, `export default function` (named or anonymous),
+and `export async function` are accepted. Export context is retained for copied
+replacements; the measured code/candidate is the inner declaration. Anonymous
+default functions get the manifest's `original.entry` name for isolated execution.
+Class methods may be static, async, getters or setters; valid TS
+`public`/`private`/`protected`/`override` modifiers are retained too.
+`readonly` is not a valid modifier on a method (function-valued class fields are
+not method ranges). A method is measured as
+an equivalent standalone function with the same name and parameters, not as an
+instance with class state. It must therefore be self-contained; surrounding
+imports, constructors and neighboring members are not supplied. A method range
+or any candidate for it that uses `this` or `super` is refused with
+`method uses this/super: not supported yet`. The enclosing class name as an
+identifier token is also refused, with `method references its class: not supported yet`.
+These checks include code inside recursively nested template interpolations;
+comments and literal text do not count. The token policy is conservative, not
+full lexical-binding analysis.
+Copied replacements restore the original method name and static/get/set context;
+a replacement declaration must keep the method name and async modifier. Simple
+method-form candidate code is also accepted for query-count replacements.
+Decorators, computed/`#private` names and two methods in one range are refused.
+A conservative lexical gate refuses neighboring statements; Node strips types
+and V8 compiles (never executes) each normalized function before evaluation. Ambiguous constructs (e.g. object return-type
 literals before a declaration body, complex typed bindings) may be refused;
 use an inline snippet for those. The usual official Node/macOS requirements still
 apply. SQL uses the PostgreSQL parser and must be exactly one statement; all
@@ -101,6 +122,21 @@ original/inputs/mocks, never the path. Inline-only manifest hashes are unchanged
   version strings. Node applies only to TS/JS; Postgres only to SQL. These are
   **advisory caller metadata**, not interpreted semver constraints. Detected
   versions are reported separately. Actual TS/JS execution requires Node 24+.
+- `link_readonly`: optional list of at most 32 extra repo-relative dependency
+  directories for TS/JS repository tooling (`repo` or `--repo` required), e.g.
+  `["vendor", "packages/shared-deps"]`. `node_modules` directories are discovered
+  automatically. Linked directory contents do not count toward the copy byte/file
+  limits. Paths must exist inside the canonical repo, without traversal or `.git`,
+  and must not overlap one another. A link may neither contain a `code_file` nor
+  lie within its containing directory tree. A root-level `code_file` therefore
+  cannot be combined with dependency links; place measured source under a separate
+  source directory. See [dependency trust limits](query-count.md#copies-trusted-test-execution-and-limits).
+  Links require macOS; other platforms refuse with exit 6 and
+  `read-only dependency links need macOS`. Workspace dependency symlinks that
+  resolve into repository source outside `node_modules` are refused by package
+  name, so tests cannot silently import the real original instead of the copy.
+  This does not grant dependencies to the isolated candidate sandbox; package
+  imports still require the independent package allowlist. Not an SQL option.
 - `inputs.cases`: required array (may be empty). Each has required positional
   `args` array and optional/null string `name`. JSON cannot encode NaN, Infinity,
   undefined or Date; use type descriptions for their generated coverage.
@@ -302,7 +338,8 @@ For `.tsx`, `.jsx`, `.js`, `.mjs` and `.cjs`, JSX before the end of a range is r
 before the range`: JSX text (including apostrophes) is not ordinary JS lexical
 context. JSX only after a range is allowed; a pure helper above a component can
 be extracted, including after normal React imports. For `.tsx`/`.jsx` inputs the
-range must also begin at brace depth zero in every valid lexical reading.
+range must also begin at brace depth zero in every valid lexical reading,
+except a supported direct member of a simple named class.
 Neither a nested helper nor function-looking JSX text can be promoted into an
 original. The lexer uses bounded nesting/work/branch counts and fails closed
 when source context is too complex. A helper below a component is refused. In `.ts`, `.mts` and `.cts`, angle

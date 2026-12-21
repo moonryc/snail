@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "language": "js",
+  "original": {"code_file": {"path": "svc.js", "start_line": 2, "end_line": 2}, "entry": "total"},
+  "candidates": [{"id": "zero", "source": "agent", "code": "function total(items) { return this.rate * 0; }"}],
+  "inputs": {"cases": [{"args": [[1, 2, 3]]}], "types": [{"type": "array", "items": {"type": "number"}}]}
+}

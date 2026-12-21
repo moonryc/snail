@@ -7,6 +7,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+mod fragment;
+pub(crate) use fragment::Fragment;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Range {
@@ -18,6 +21,8 @@ pub struct Range {
 pub struct Record {
     #[serde(skip)]
     pub(crate) path: PathBuf,
+    #[serde(skip)]
+    pub(crate) fragment: Option<Fragment>,
     pub variant: String,
     pub file_hash: String,
     pub start_line: usize,
@@ -25,6 +30,23 @@ pub struct Record {
 }
 
 pub fn read(range: &Range, base: &Path, language: &str) -> Result<(String, String), Error> {
+    let (code, hash, _) = read_details(range, base, language)?;
+    Ok((code, hash))
+}
+pub(crate) fn selection(
+    range: &Range,
+    base: &Path,
+    language: &str,
+    entry: Option<&str>,
+) -> Result<(Fragment, String), Error> {
+    let (code, hash, prefix) = read_details(range, base, language)?;
+    Ok((Fragment::parse(&code, &prefix, entry)?, hash))
+}
+fn read_details(
+    range: &Range,
+    base: &Path,
+    language: &str,
+) -> Result<(String, String, String), Error> {
     if range.start_line == 0 || range.end_line < range.start_line {
         return Err(Error::invalid(
             "code_file requires 1-based inclusive start_line <= end_line",
@@ -86,6 +108,7 @@ pub fn read(range: &Range, base: &Path, language: &str) -> Result<(String, Strin
     if language != "sql"
         && path.extension().is_some_and(|e| e == "tsx" || e == "jsx")
         && !crate::source_lex::top_level_prefix(&text[..start])
+        && !fragment::class_member_prefix(&text[..start])
     {
         return Err(Error::invalid(
             "code_file range must start at top level in .tsx/.jsx",
@@ -95,19 +118,50 @@ pub fn read(range: &Range, base: &Path, language: &str) -> Result<(String, Strin
     if code.len() > 256 * 1024 {
         return Err(Error::invalid("code_file range exceeds 256 KiB"));
     }
-    Ok((code, format!("{:x}", Sha256::digest(&bytes))))
+    Ok((
+        code,
+        format!("{:x}", Sha256::digest(&bytes)),
+        text[..start].to_owned(),
+    ))
 }
 
 pub fn resolve(value: &mut Value, base: &Path) -> Result<Vec<Record>, Error> {
     let language = value["language"].as_str().unwrap_or("").to_owned();
     let mut records = Vec::new();
+    let entry = value["original"]["entry"].as_str().map(str::to_owned);
     if let Some(original) = value.get_mut("original") {
-        resolve_variant(original, "original".into(), &language, base, &mut records)?;
+        resolve_variant(
+            original,
+            "original".into(),
+            &language,
+            base,
+            entry.as_deref(),
+            &mut records,
+        )?;
     }
     if let Some(candidates) = value["candidates"].as_array_mut() {
         for candidate in candidates {
             let id = candidate["id"].as_str().unwrap_or("").to_owned();
-            resolve_variant(candidate, id, &language, base, &mut records)?;
+            resolve_variant(
+                candidate,
+                id,
+                &language,
+                base,
+                entry.as_deref(),
+                &mut records,
+            )?;
+        }
+    }
+    if let Some(fragment) = records
+        .iter()
+        .find(|r| r.variant == "original")
+        .and_then(|r| r.fragment.as_ref())
+        && let Some(candidates) = value["candidates"].as_array()
+    {
+        for candidate in candidates {
+            if let Some(code) = candidate["code"].as_str() {
+                fragment.validate_method_candidate(code)?;
+            }
         }
     }
     Ok(records)
@@ -117,6 +171,7 @@ fn resolve_variant(
     variant: String,
     language: &str,
     base: &Path,
+    entry: Option<&str>,
     records: &mut Vec<Record>,
 ) -> Result<(), Error> {
     let Some(object) = value.as_object_mut() else {
@@ -130,8 +185,8 @@ fn resolve_variant(
     }
     let range: Range =
         serde_json::from_value(range).map_err(|_| Error::invalid("invalid code_file object"))?;
-    let (code, file_hash) = read(&range, base, language)?;
-    if language == "sql" {
+    let (code, file_hash, prefix) = read_details(&range, base, language)?;
+    let fragment = if language == "sql" {
         let statements =
             sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &code)
                 .map_err(|_| Error::invalid("code_file range must parse as one SQL statement"))?;
@@ -140,16 +195,19 @@ fn resolve_variant(
                 "code_file range must parse as one SQL statement",
             ));
         }
-    } else if !function_shape(&code) {
-        return Err(Error::invalid(
-            "code_file range must contain one complete function declaration or binding",
-        ));
-    }
-    object.insert("code".into(), json!(code));
+        None
+    } else {
+        Some(Fragment::parse(&code, &prefix, entry)?)
+    };
+    object.insert(
+        "code".into(),
+        json!(fragment.as_ref().map_or(code.as_str(), |f| &f.code)),
+    );
     records.push(Record {
         path: std::fs::canonicalize(base.join(&range.path))
             .map_err(|_| Error::invalid("cannot resolve code_file"))?,
         variant,
+        fragment,
         file_hash,
         start_line: range.start_line,
         end_line: range.end_line,

@@ -158,6 +158,7 @@ struct Worker {
     protocol_bad: Arc<AtomicBool>,
     reader: Option<thread::JoinHandle<()>>,
     request_cap: Duration,
+    unresolved_name: Arc<AtomicBool>,
     // One bounded, nonce-authenticated progress slot, never an expanding queue.
     last_progress: Arc<Mutex<Option<String>>>,
 }
@@ -257,6 +258,7 @@ impl Worker {
             protocol_bad,
             reader: Some(reader),
             request_cap: REQUEST_CAP,
+            unresolved_name: Arc::new(AtomicBool::new(false)),
             last_progress,
         })
     }
@@ -322,6 +324,7 @@ impl Worker {
         if response["nonce"] != nonce
             || response["op"] != op
             || !response.is_object()
+            || !response["unresolved_name"].is_boolean()
             || !response
                 .get("violation")
                 .is_some_and(|v| v.is_null() || v.is_string())
@@ -329,7 +332,7 @@ impl Worker {
             return Err("protocol integrity: malformed reply envelope".to_owned());
         }
         let allowed: &[&str] = if response.get("error").is_some() {
-            &["nonce", "op", "error", "violation"]
+            &["nonce", "op", "error", "violation", "unresolved_name"]
         } else {
             match op {
                 "check" => &[
@@ -339,20 +342,39 @@ impl Worker {
                     "input_types",
                     "scaling",
                     "violation",
+                    "unresolved_name",
                 ],
-                "diagnose" => &["nonce", "op", "length", "violation"],
-                "inspect" => &["nonce", "op", "hash", "leaf", "violation"],
-                "prepare" => &["nonce", "op", "prepared", "violation"],
-                "oracle" => &["nonce", "op", "hashes", "violation"],
-                "call" => &["nonce", "op", "us", "violation"],
-                "sample" => &["nonce", "op", "us", "total_us", "hashes", "violation"],
-                "result" => &["nonce", "op", "hash", "violation"],
+                "diagnose" => &["nonce", "op", "length", "violation", "unresolved_name"],
+                "inspect" => &[
+                    "nonce",
+                    "op",
+                    "hash",
+                    "leaf",
+                    "violation",
+                    "unresolved_name",
+                ],
+                "prepare" => &["nonce", "op", "prepared", "violation", "unresolved_name"],
+                "oracle" => &["nonce", "op", "hashes", "violation", "unresolved_name"],
+                "call" => &["nonce", "op", "us", "violation", "unresolved_name"],
+                "sample" => &[
+                    "nonce",
+                    "op",
+                    "us",
+                    "total_us",
+                    "hashes",
+                    "violation",
+                    "unresolved_name",
+                ],
+                "result" => &["nonce", "op", "hash", "violation", "unresolved_name"],
                 _ => return Err("protocol integrity: unknown request op".to_owned()),
             }
         };
         let object = response.as_object().unwrap();
         if object.len() != allowed.len() || allowed.iter().any(|key| !object.contains_key(*key)) {
             return Err("protocol integrity: unexpected reply fields".to_owned());
+        }
+        if response["unresolved_name"].as_bool().unwrap() {
+            self.unresolved_name.store(true, Ordering::Relaxed);
         }
         if let Some(error) = response.get("error") {
             return Err(error
@@ -367,7 +389,11 @@ impl Worker {
             "check" => {
                 response["checks"].as_array().is_some_and(|xs| {
                     xs.iter().all(|v| {
-                        v.as_object().is_some_and(|m| m.len() == 4)
+                        v.as_object().is_some_and(|m| m.len() == 5)
+                            && matches!(
+                                v["kind"].as_str(),
+                                Some("return" | "resolve" | "throw" | "reject" | "skipped")
+                            )
                             && v["name"].is_string()
                             && valid_hash(&v["hash"])
                             && v["preview"]
@@ -692,6 +718,19 @@ pub fn evaluate_cached<'a>(
         || start + Duration::from_secs(if matches!(mode, Mode::Quick) { 8 } else { 60 }),
         |c| c.deadline(mode),
     );
+    let sources = parsed
+        .code_files
+        .iter()
+        .map(|r| r.path.clone())
+        .collect::<Vec<_>>();
+    let links = if let Some(repo) = &parsed.manifest.repo {
+        crate::readonly_links::Links::new(repo, &parsed.manifest.link_readonly, &sources)?
+    } else {
+        if !parsed.manifest.link_readonly.is_empty() {
+            return Err(Error::invalid("link_readonly requires repo or --repo"));
+        }
+        crate::readonly_links::Links::default()
+    };
     let node = find_node()?;
     if !cfg!(target_os = "macos") || !Path::new("/usr/bin/sandbox-exec").is_file() {
         return Err(unavailable(
@@ -848,6 +887,12 @@ pub fn evaluate_cached<'a>(
             root,
             &parsed.manifest.original.code,
             &parsed.manifest.language,
+            &links,
+            parsed
+                .code_files
+                .iter()
+                .find(|r| r.variant == "original")
+                .and_then(|r| r.fragment.clone()),
             deadline,
         )
     });
@@ -876,6 +921,7 @@ pub fn evaluate_cached<'a>(
     report.runtime_versions.status = "detected; requested versions are advisory, not constraints";
     report.decision = selection::Decision::original("no_qualifying_candidate");
     let mut workers: Vec<Option<Worker>> = Vec::new();
+    let original_unresolved = Arc::new(AtomicBool::new(false));
     let mut checks: Vec<Option<Vec<Value>>> = Vec::new();
     // Formatting is trusted but admission is repeated on the measured bytes.
     let codes = stripped
@@ -951,6 +997,9 @@ pub fn evaluate_cached<'a>(
                 )
             };
             let mut worker = Worker::spawn(c).map_err(startup_reason)?;
+            if index == 0 {
+                worker.unresolved_name = Arc::clone(&original_unresolved);
+            }
             worker.request_cap = request_cap;
             let ready = worker.receive(deadline).map_err(startup_reason)?;
             if ready["unsupported"] == true {
@@ -1029,11 +1078,14 @@ pub fn evaluate_cached<'a>(
                 }
                 report.quick_budget_reached =
                     matches!(mode, Mode::Quick) && Instant::now() >= deadline;
-                report.decision = selection::Decision::original(if report.quick_budget_reached {
-                    "quick budget reached: correctness checks incomplete; original retained"
-                } else {
-                    "baseline_execution_failed"
-                });
+                report.decision =
+                    selection::Decision::original(if original_unresolved.load(Ordering::Relaxed) {
+                        "original has an unresolved name: the measured context is incomplete"
+                    } else if report.quick_budget_reached {
+                        "quick budget reached: correctness checks incomplete; original retained"
+                    } else {
+                        "baseline_execution_failed"
+                    });
                 report.original_measurements.edge_cases_failed.push(reason);
                 for c in &mut report.candidates {
                     c.status = "not evaluated";
@@ -1062,6 +1114,30 @@ pub fn evaluate_cached<'a>(
     report.original_measurements.check_digest = Some(crate::diagnostics::digest(
         &serde_json::to_string(baseline).unwrap(),
     ));
+    let original_refusal = if original_unresolved.load(Ordering::Relaxed) {
+        Some("original has an unresolved name: the measured context is incomplete")
+    } else if baseline.is_empty()
+        || baseline
+            .iter()
+            .all(|check| matches!(check["kind"].as_str(), Some("throw" | "reject")))
+    {
+        Some("original fails on all inputs: nothing to compare")
+    } else {
+        None
+    };
+    if let Some(reason) = original_refusal {
+        report.decision = selection::Decision::original(reason);
+        report
+            .original_measurements
+            .edge_cases_failed
+            .push(reason.into());
+        for candidate in &mut report.candidates {
+            candidate.status = "failed";
+            candidate.reason = Some(reason.into());
+            candidate.not_selected_reason = Some(reason.into());
+        }
+        return Ok(report);
+    }
     for index in 1..workers.len() {
         let candidate = &mut report.candidates[index - 1];
         if let Some(results) = &checks[index] {
@@ -1558,6 +1634,7 @@ pub fn evaluate_cached<'a>(
             }
         }
     }
+    let unresolved_name = original_unresolved.load(Ordering::Relaxed);
     // Join the bounded reader after killing the worker, so trailing unsolicited
     // frames are checked too, not ignored after the final useful response.
     for index in 0..workers.len() {
@@ -1572,6 +1649,25 @@ pub fn evaluate_cached<'a>(
                 }
             }
         }
+    }
+    if unresolved_name {
+        let reason = "original has an unresolved name: the measured context is incomplete";
+        report.decision = selection::Decision::original(reason);
+        report
+            .original_measurements
+            .edge_cases_failed
+            .push(reason.to_owned());
+        report.original_measurements.post_timing_checks_passed = false;
+        report.original_measurements.sampling_status = Some(reason.to_owned());
+        for candidate in &mut report.candidates {
+            candidate.status = "failed";
+            candidate.reason = Some(reason.to_owned());
+            candidate.not_selected_reason = candidate.reason.clone();
+        }
+        if let Some(details) = &mut report.execution {
+            details.total_wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+        }
+        return Ok(report);
     }
     fn measurements(
         target: &mut Measurements,
@@ -1984,6 +2080,7 @@ fn format_candidates(
 }
 
 struct StyleTool {
+    read_roots: Vec<PathBuf>,
     name: &'static str,
     executable: PathBuf,
     dependencies: PathBuf,
@@ -1994,6 +2091,7 @@ struct StyleWorkspace {
     copy: PathBuf,
     candidate: PathBuf,
     original: String,
+    fragment: Option<crate::code_file::Fragment>,
     tools: Vec<Result<StyleTool, String>>,
     baselines: Vec<Option<Result<Vec<String>, String>>>,
 }
@@ -2030,6 +2128,7 @@ fn resolve_style_tool(repo: &Path, name: &'static str) -> Result<StyleTool, Stri
             }
             let dependencies = fs::canonicalize(dependencies).map_err(|e| e.to_string())?;
             return Ok(StyleTool {
+                read_roots: Vec::new(),
                 name,
                 executable,
                 dependencies,
@@ -2047,6 +2146,7 @@ fn resolve_style_tool(repo: &Path, name: &'static str) -> Result<StyleTool, Stri
                 continue;
             }
             return Ok(StyleTool {
+                read_roots: Vec::new(),
                 name,
                 package_root: executable.parent().unwrap().to_owned(),
                 executable,
@@ -2062,13 +2162,19 @@ impl StyleWorkspace {
         root: &Path,
         original: &str,
         language: &str,
+        links: &crate::readonly_links::Links,
+        fragment: Option<crate::code_file::Fragment>,
         deadline: Instant,
     ) -> Result<Self, String> {
         let repo = fs::canonicalize(repo).map_err(|e| e.to_string())?;
         let copy = root.join("style-repo");
         fs::create_dir(&copy).map_err(|e| e.to_string())?;
-        copy_tree(&repo, &copy, &mut (0, 0), deadline).map_err(|e| e.to_string())?;
-        link_style_dependencies(&repo, &copy, deadline)?;
+        copy_tree(&repo, &copy, &repo, links, &mut (0, 0), deadline).map_err(|e| e.to_string())?;
+        links.install(&copy).map_err(|e| e.to_string())?;
+        if !links.contains(Path::new("node_modules")) {
+            link_style_dependencies(&repo, &copy, deadline)?;
+        }
+        let snippet = fragment.as_ref().map_or(original, |f| f.source.as_str());
         // Preserve the original's module context and path/globs when locatable.
         let mut files = Vec::new();
         style_sources(&copy, &mut files).map_err(|e| e.to_string())?;
@@ -2076,7 +2182,7 @@ impl StyleWorkspace {
         let mut found = None;
         for file in files {
             let text = fs::read_to_string(&file).map_err(|e| e.to_string())?;
-            if text.contains(original) {
+            if text.contains(snippet) {
                 found = Some((file, text));
                 break;
             }
@@ -2096,15 +2202,19 @@ impl StyleWorkspace {
                 original.to_owned(),
             )
         };
-        let tools = ["tsc", "eslint", "prettier"]
+        let mut tools: Vec<_> = ["tsc", "eslint", "prettier"]
             .into_iter()
             .map(|name| resolve_style_tool(&repo, name))
             .collect();
+        for tool in tools.iter_mut().filter_map(|t| t.as_mut().ok()) {
+            tool.read_roots = links.targets().cloned().collect();
+        }
         Ok(Self {
             repo,
             copy,
             candidate,
             original,
+            fragment,
             tools,
             baselines: vec![None, None, None],
         })
@@ -2190,7 +2300,19 @@ impl StyleWorkspace {
                     match self.baselines[i].as_ref().unwrap() {
                         Err(reason) => format!("skipped: baseline tool infrastructure: {reason}"),
                         Ok(baseline) => {
-                            let rewritten = self.original.replacen(original_snippet, code, 1);
+                            let rewritten = if let Some(fragment) = &self.fragment {
+                                match fragment.replacement(code) {
+                                    Ok(replacement) => {
+                                        self.original.replacen(&fragment.source, &replacement, 1)
+                                    }
+                                    Err(_) => {
+                                        checks.push(StyleCheck { tool: name.to_owned(), status: "failed: candidate does not preserve source declaration context".into() });
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                self.original.replacen(original_snippet, code, 1)
+                            };
                             match style_write(&self.copy, &self.candidate, rewritten.as_bytes())
                                 .map_err(|e| e.to_string())
                                 .and_then(|()| {
@@ -2421,6 +2543,7 @@ fn run_style_command(
     let real_file = repo.join(candidate.strip_prefix(copy).map_err(|e| e.to_string())?);
     let policy_path = copy.join(format!(".snail-{}.sb", tool.name));
     let mut reads = dependency_roots(repo);
+    reads.extend(tool.read_roots.iter().cloned());
     reads.extend([
         repo.to_owned(),
         copy.to_owned(),
@@ -2722,6 +2845,8 @@ fn diagnostics(tool: &str, exit: Option<i32>, text: &str) -> Result<Vec<String>,
 fn copy_tree(
     from: &Path,
     to: &Path,
+    repo: &Path,
+    links: &crate::readonly_links::Links,
     budget: &mut (usize, u64),
     deadline: Instant,
 ) -> Result<(), Error> {
@@ -2730,6 +2855,9 @@ fn copy_tree(
             return Err(Error::invalid("repo style copy exceeded wall-clock budget"));
         }
         let entry = entry.map_err(|e| Error::internal("cannot read repo entry", e))?;
+        if links.contains(entry.path().strip_prefix(repo).unwrap()) {
+            continue;
+        }
         if [".git", "node_modules", "target", ".next", "dist"]
             .iter()
             .any(|n| entry.file_name() == *n)
@@ -2750,7 +2878,7 @@ fn copy_tree(
         if meta.is_dir() {
             fs::create_dir(&destination)
                 .map_err(|e| Error::internal("cannot copy repo directory", e))?;
-            copy_tree(&entry.path(), &destination, budget, deadline)?;
+            copy_tree(&entry.path(), &destination, repo, links, budget, deadline)?;
         } else if meta.is_file() {
             budget.1 += entry
                 .metadata()
@@ -2762,12 +2890,6 @@ fn copy_tree(
             fs::copy(entry.path(), destination)
                 .map_err(|e| Error::internal("cannot copy repo file", e))?;
         }
-    }
-    // Symlink only the caller-trusted installed dependencies; never install.
-    #[cfg(unix)]
-    if from.join("node_modules").is_dir() && !to.join("node_modules").exists() {
-        std::os::unix::fs::symlink(from.join("node_modules"), to.join("node_modules"))
-            .map_err(|e| Error::internal("cannot link existing dependencies", e))?;
     }
     Ok(())
 }
@@ -2952,27 +3074,27 @@ mod tests {
         put(&policy, profile(&node, &[], None)).unwrap();
         for (body, op) in [
             (
-                "console.log(JSON.stringify({nonce:'wrong',op:'progress',case:'edge:0',size_index:null}));console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,prepared:true}))",
+                "console.log(JSON.stringify({nonce:'wrong',op:'progress',case:'edge:0',size_index:null}));console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,unresolved_name:false,prepared:true}))",
                 "prepare",
             ),
             (
-                "console.log(JSON.stringify({nonce:r.nonce,op:'progress',case:'edge:0',size_index:4}));console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,prepared:true}))",
+                "console.log(JSON.stringify({nonce:r.nonce,op:'progress',case:'edge:0',size_index:4}));console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,unresolved_name:false,prepared:true}))",
                 "prepare",
             ),
             (
-                "console.log(JSON.stringify({nonce:'wrong',op:r.op,violation:null,prepared:true}))",
+                "console.log(JSON.stringify({nonce:'wrong',op:r.op,violation:null,unresolved_name:false,prepared:true}))",
                 "prepare",
             ),
             (
-                "const a=JSON.stringify({nonce:r.nonce,op:r.op,violation:null,prepared:true});process.stdout.write(a+'\\n'+a+'\\n')",
+                "const a=JSON.stringify({nonce:r.nonce,op:r.op,violation:null,unresolved_name:false,prepared:true});process.stdout.write(a+'\\n'+a+'\\n')",
                 "prepare",
             ),
             (
-                "console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,prepared:true,extra:1}))",
+                "console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,unresolved_name:false,prepared:true,extra:1}))",
                 "prepare",
             ),
             (
-                "setTimeout(()=>console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,us:0.0001})),30)",
+                "setTimeout(()=>console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,unresolved_name:false,us:0.0001})),30)",
                 "call",
             ),
         ] {
@@ -3001,7 +3123,7 @@ mod tests {
         let policy = dir.path().join("pause.sb");
         put(&policy, profile(&node, &[], None)).unwrap();
         let mut c = command(&node, &policy, dir.path());
-        c.args(["-e","setInterval(()=>{},1);require('node:readline').createInterface({input:process.stdin}).on('line',s=>{const r=JSON.parse(s);console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,prepared:true}))})"]);
+        c.args(["-e","setInterval(()=>{},1);require('node:readline').createInterface({input:process.stdin}).on('line',s=>{const r=JSON.parse(s);console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,unresolved_name:false,prepared:true}))})"]);
         let mut worker = Worker::spawn(c).unwrap();
         for _ in 0..2 {
             worker

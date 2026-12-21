@@ -494,8 +494,14 @@ async function invoke(args, preparedInput) {
   if(keys(timers).length) { violation='background timer survived function return'; }
   return run;
 }
+let unresolvedName = false;
 function outcome(run) {
-  const result=(run.kind==='throw'||run.kind==='reject')?[run.kind,canonical(S(run.value?.constructor?.name ?? typeof run.value)),canonical(S(run.value?.message ?? run.value))]:[run.kind,canonical(run.value)];
+  let result;
+  if(run.kind==='throw'||run.kind==='reject') {
+    const errorClass=S(run.value?.constructor?.name ?? typeof run.value);
+    unresolvedName ||= errorClass==='ReferenceError';
+    result=[run.kind,canonical(errorClass),canonical(S(run.value?.message ?? run.value))];
+  } else result=[run.kind,canonical(run.value)];
   return {result,calls:arraySlice(run.calls)};
 }
 let diagnosticName=null, diagnosticLeaves=[];
@@ -524,7 +530,7 @@ function leaves(t,path,out) {
   } else push(out,{path,value:stringSlice(readable(t),0,200),hash:digest(t)});
 }
 function checked(name,run) {
-  if(run===null) return {name,hash:digest(null),preview:"skipped diagnostic",detail:null};
+  if(run===null) return {name,kind:'skipped',hash:digest(null),preview:"skipped diagnostic",detail:null};
   const value=outcome(run);
   const text=stringify(value);
   const detail=diagnosticName===name || text.length<=4096;
@@ -539,7 +545,7 @@ function checked(name,run) {
     }
     push(diagnosticLeaves,{path:'$.calls.length',value:S(value.calls.length)});
   }
-  return {name,hash:digestText(text),preview:stringSlice(readable(value.result[1]),0,160),detail:detail && !diagnosticName ? diagnosticLeaves : null};
+  return {name,kind:run.kind,hash:digestText(text),preview:stringSlice(readable(value.result[1]),0,160),detail:detail && !diagnosticName ? diagnosticLeaves : null};
 }
 let activeRequest=null;
 let currentCase=null;
@@ -613,7 +619,7 @@ async function dispatch(request) {
     if(!pending || !prepared || prepared.next!==request.call) throw new E('invalid result order');
     result={hash:digest(outcome(pending))};pending=null;prepared.next++;
   } else throw new E('unknown request');
-  return {...result,nonce:request.nonce,op:request.op,violation};
+  return {...result,nonce:request.nonce,op:request.op,violation,unresolved_name:unresolvedName};
 }
 const reader=createInterface({input:process.stdin,crlfDelay:Infinity});
 let tail=promiseResolve();

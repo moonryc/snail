@@ -292,14 +292,15 @@ fn dependency_closure_loaded_once_mocks_work_and_versions_invalidate_cache() {
         "{\"name\":\"unrelated\",\"version\":\"1.0.0\"}",
     )
     .unwrap();
-    let code = "const pkg=require('parent');function f(xs){if(globalThis.fixtureLoads!==1)throw Error('loaded more than once');return lookup(pkg.sum(xs));}";
+    let code = "const pkg=require('parent');function f(xs,lookup){if(globalThis.fixtureLoads!==1)throw Error('loaded more than once');return lookup(pkg.sum(xs));}";
     let mut input = manifest(code, code, &["parent"]);
     input["mocks"] = json!([{"name":"lookup","returns":42}]);
     let out = run(dir.path(), &repo, &input, "precise");
     let r = report(dir.path(), &out);
     assert_eq!(
-        r["candidates"][0]["measurements"]["post_timing_checks_passed"],
-        true
+        r["candidates"][0]["measurements"]["post_timing_checks_passed"], true,
+        "decision={} original_errors={}",
+        r["decision"], r["original_measurements"]["edge_cases_failed"]
     );
     assert_eq!(r["packages"]["packages"].as_array().unwrap().len(), 2);
     assert_eq!(r["packages"]["read_allowlist"].as_array().unwrap().len(), 5);

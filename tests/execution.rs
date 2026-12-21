@@ -1151,3 +1151,71 @@ fn sample_ordinals_rotate_per_unique_array_element_and_retry() {
         assert!(probe["actual"].as_u64().unwrap() > 1, "{probe}");
     }
 }
+
+#[test]
+fn originals_that_fail_every_checked_input_never_admit_a_winner() {
+    for (original, candidate) in [
+        (
+            "function f(x) { throw new Error('unavailable'); }",
+            "function f(x) { throw new Error('unavailable'); }",
+        ),
+        (
+            "async function f(x) { throw new Error('unavailable'); }",
+            "async function f(x) { throw new Error('unavailable'); }",
+        ),
+        (
+            "function f(x) { throw new Error('x'.repeat(5000)); }",
+            "function f(x) { throw new Error('x'.repeat(5000)); }",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (_, report) = run(
+            root.path(),
+            &manifest(original, &[candidate], json!([{"type":"number"}])),
+        );
+        assert_eq!(report["decision"]["winner"], "original");
+        assert_eq!(
+            report["decision"]["reason"],
+            "original fails on all inputs: nothing to compare"
+        );
+        assert_eq!(
+            report["candidates"][0]["measurements"]["timed_calls_checked"],
+            0
+        );
+    }
+}
+
+#[test]
+fn any_unresolved_original_name_refuses_comparison() {
+    for code in [
+        "function f(x) { if(x < 0) return missingRate; return x; }",
+        "async function f(x) { if(x < 0) return missingRate; return x; }",
+        "function f(x) { if(x < 0) throw new ReferenceError('x'.repeat(5000)); return x; }",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut input = manifest(code, &[code], json!([{"type":"number"}]));
+        input["inputs"]["cases"] = json!([{"args":[-1]},{"args":[1]}]);
+        let (_, report) = run(root.path(), &input);
+        assert_eq!(report["decision"]["winner"], "original");
+        assert_eq!(
+            report["decision"]["reason"],
+            "original has an unresolved name: the measured context is incomplete"
+        );
+        assert_eq!(
+            report["candidates"][0]["measurements"]["timed_calls_checked"],
+            0
+        );
+    }
+}
+
+#[test]
+fn unresolved_names_during_sampling_also_refuse_winners() {
+    let root = tempfile::tempdir().unwrap();
+    let code = "let calls=0;function f(x) { if(++calls>500) return missingRate; return x; }";
+    let input = manifest(code, &[code], json!([{"type":"number"}]));
+    let (_, report) = run(root.path(), &input);
+    let reason = "original has an unresolved name: the measured context is incomplete";
+    assert_eq!(report["decision"]["winner"], "original");
+    assert_eq!(report["decision"]["reason"], reason);
+    assert_eq!(report["original_measurements"]["sampling_status"], reason);
+}

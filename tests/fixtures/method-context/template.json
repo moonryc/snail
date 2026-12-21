@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "language": "js",
+  "original": {
+    "code_file": {
+      "path": "template.js",
+      "start_line": 3,
+      "end_line": 3
+    },
+    "entry": "f"
+  },
+  "candidates": [
+    {
+      "id": "zero",
+      "source": "agent",
+      "code": "function f(x) { return x < 0 ? `${this.x * 0}` : 'ok'; }"
+    }
+  ],
+  "inputs": {
+    "cases": [
+      {
+        "args": [
+          -1
+        ]
+      },
+      {
+        "args": [
+          1
+        ]
+      }
+    ],
+    "types": [
+      {
+        "type": "number"
+      }
+    ]
+  }
+}

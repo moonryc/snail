@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 //! Trusted-test contracts against explicit disposable PostgreSQL servers only.
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -42,7 +43,7 @@ fn fixture(root: &Path) -> PathBuf {
 }
 fn manifest(repo: &Path, template: &str) -> Value {
     json!({"version":1,"kind":"query_count","repo":repo,"test_command":["node","test.cjs"],
-        "db_url_env":"DATABASE_URL","code_file":{"path":"load.cjs","start_line":1,"end_line":8},
+        "db_url_env":"DATABASE_URL","code_file":{"path":"src/load.cjs","start_line":1,"end_line":8},
         "candidates":[{"id":"batch","code":BATCH}],"postgres":{"template":template}})
 }
 fn run(root: &Path, url: Option<&str>, manifest: &Value) -> Output {
@@ -229,7 +230,7 @@ fn query_count_n_plus_one_contract_and_environment_scrub() {
             assert!(!entry.path().join("ignored.txt").exists());
             assert!(!entry.path().join(".git").exists());
             assert!(
-                !fs::symlink_metadata(entry.path().join("node_modules"))
+                fs::symlink_metadata(entry.path().join("node_modules"))
                     .unwrap()
                     .file_type()
                     .is_symlink()
@@ -272,9 +273,9 @@ fn query_count_manifest_safety_refusals_before_connecting() {
         Some(3)
     );
     let repo = root.path().join("lexical-repo");
-    fs::create_dir(&repo).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
     fs::write(
-        repo.join("load.cjs"),
+        repo.join("src/load.cjs"),
         "/*\nfunction load() {return [];}\n*/\n",
     )
     .unwrap();
@@ -887,4 +888,111 @@ fn parallel_query_count_runs_publish_restricted_clones_before_connect_checks() {
         assert_eq!(report["decision"]["winner"], "batch");
         assert_eq!(report["scratch_cleaned"], true);
     }
+}
+
+#[test]
+fn dependency_links_do_not_consume_the_repository_copy_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("node_modules")).unwrap();
+    fs::write(
+        repo.join("src/load.cjs"),
+        "function load() { return []; }\n",
+    )
+    .unwrap();
+    fs::write(repo.join("test.cjs"), "require('./src/load.cjs');\n").unwrap();
+    // Sparse data is a size contract, not a large memory/disk workload.
+    fs::File::create(repo.join("node_modules/large.dat"))
+        .unwrap()
+        .set_len(513 * 1024 * 1024)
+        .unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut m = manifest(&repo, "snail_tpl_unused");
+    m["code_file"] = json!({"path":"src/load.cjs","start_line":1,"end_line":1});
+    m["candidates"] = json!([]);
+    let out = run(&root.path().join("default-link"), None, &m);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("requires --pg-url"));
+    fs::create_dir(repo.join("vendor")).unwrap();
+    fs::File::create(repo.join("vendor/large.dat"))
+        .unwrap()
+        .set_len(513 * 1024 * 1024)
+        .unwrap();
+    m["link_readonly"] = json!(["vendor"]);
+    let out = run(&root.path().join("explicit-link"), None, &m);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for path in ["src", "src/deps"] {
+        fs::create_dir_all(repo.join(path)).unwrap();
+        m["link_readonly"] = json!([path]);
+        let out = run(&root.path().join(path.replace('/', "-")), None, &m);
+        assert_eq!(out.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("code_file"));
+    }
+}
+
+#[test]
+fn query_count_replacements_preserve_export_and_method_context() {
+    let _lock = server_lock();
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!("SKIP: needs explicit throwaway SNAIL_TEST_PG_URL");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let repo = fixture(root.path());
+    let template = format!("snail_tpl_count_context_{}", std::process::id());
+    import(&root.path().join("setup"), &url, &template);
+    let original = fs::read_to_string(repo.join("src/load.cjs"))
+        .unwrap()
+        .lines()
+        .take(8)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let test = fs::read_to_string(repo.join("test.cjs")).unwrap();
+    for (index, (prefix, header, suffix, path, loader, start)) in [
+        ("", "export async function load(client) {", "\nexport const other = 17;\n", "src/load.mjs", "const { load } = require('./src/load.mjs');", 1),
+        ("", "export const load = async (client) => {", "\nexport const other = 17;\n", "src/load.mjs", "const { load } = require('./src/load.mjs');", 1),
+        ("", "export default async function(client) {", "\nexport const other = 17;\n", "src/load.mjs", "const load = require('./src/load.mjs').default;", 1),
+        ("class Loader {\n", "static async load(client) {", "\n static other() { return 17; }\n}\nmodule.exports = { load: client => Loader.load(client), other: Loader.other() };\n", "src/load.cjs", "const { load } = require('./src/load.cjs');", 2),
+    ].into_iter().enumerate() {
+        let body = original.replacen("async function load(client) {", header, 1);
+        let source = format!("{prefix}{body}{suffix}");
+        fs::write(repo.join(path), &source).unwrap();
+        let mut test = test.replace("const { load } = require('./src/load.cjs');", loader);
+        test.push_str(&format!("\nassert.equal(require('./{path}').other, 17);\n"));
+        fs::write(repo.join("test.cjs"), test).unwrap();
+        let mut m = manifest(&repo, &template);
+        m["code_file"] = json!({"path":path,"start_line":start,"end_line":start+7});
+        let work = root.path().join(format!("context-{index}"));
+        let out = run(&work, Some(&url), &m);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let report: Value = serde_json::from_slice(&fs::read(work.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["decision"]["winner"], "batch", "{report:#}");
+        assert_eq!(fs::read_to_string(repo.join(path)).unwrap(), source);
+        for entry in fs::read_dir(work).unwrap().map(Result::unwrap) {
+            if entry.file_name().to_string_lossy().starts_with("repo-copy-") {
+                let replacement = fs::read_to_string(entry.path().join(path)).unwrap();
+                assert!(replacement.starts_with(prefix));
+                assert!(replacement.ends_with(suffix));
+            }
+        }
+    }
+    drop_template(&url, &template);
 }
