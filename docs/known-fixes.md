@@ -1,6 +1,6 @@
 # Known-fix proposals (step 4)
 
-The CLI tries four deterministic rules against the **original only**, after manifest
+The CLI tries five deterministic rules against the **original only**, after manifest
 validation. `--known-fixes on|off` defaults to `on`. Library users explicitly call
 `known_fixes::generate(&mut parsed, Switch::On)` before evaluation. Disable all
 rules in a manifest with `"known_fixes":{"enabled":false}`; disable individual
@@ -124,9 +124,48 @@ This metadata is internal, never enabled by a candidate-supplied source or ID.
 The array already supplied to the unnest form needs no binding change. PostgreSQL
 already optimizes many IN lists; merely changing syntax need not improve speed.
 
+## `keyset-row-compare`
+
+Recognizes a two- or three-column lexicographic WHERE predicate on one unaliased
+public table, for example:
+
+```sql
+SELECT a, b FROM page_entries
+WHERE a > $1 OR (a = $1 AND b > $2)
+ORDER BY a, b LIMIT 20
+-- proposal: WHERE (a, b) > ($1, $2)
+```
+
+All inequalities must point the same way and ORDER BY must contain exactly those
+columns, in that order and direction (`>`/`>=` with ASC, `<`/`<=` with DESC).
+Default ASC is accepted. Mirrored operands (`$1 < a`) and factored/expanded
+three-column chains are supported. Prefix comparisons **must be strict**; only
+the final column may be inclusive: `a > $1 OR (a = $1 AND b >= $2)` becomes
+`(a, b) >= ($1, $2)`, not a chain beginning with `a >= $1`.
+
+Every column must have an actual **NOT NULL** constraint in the template schema,
+verified on the scratch clone before preparing the proposal. No manifest
+assertion, index alone, current lack of NULLs, or observed output equality can
+substitute for that constraint. This is a conservative admission policy; it is
+not a claim that every nullable OR chain has different observed results.
+Nullable cursor parameters are still checked by the ordinary NULL equality suite.
+Mixed directions, mismatching/missing ORDER BY, non-strict prefixes, incomplete
+chains, expressions in place of columns/parameters, joins, aliases and CTEs skip
+with a reason. No uniqueness declaration is needed, and an index is not required
+for correctness (a matching composite B-tree can make the rewrite faster).
+All other query clauses and parameter bindings are preserved.
+
+Library generation stages a schema-dependent proposal internally. Until SQL
+execution verifies the schema, the rule reports `skipped: NOT NULL schema
+preconditions have not been checked`. Nullable columns leave a skipped rule
+with no candidate ID, and a `skipped` candidate with zero timed calls; they are
+never tested as a potential winner. Eligible proposals still undergo every
+ordinary correctness, fresh timed-output and post-timing check. See the
+[public example](../examples/known-fixes/keyset-row-compare/README.md).
+
 ## Reporting and diagnostics
 
-`known_fixes` lists all four rules with `applied`/`skipped`, a reason (skips begin
+`known_fixes` lists all five rules with `applied`/`skipped`, a reason (skips begin
 `skipped:`), and nullable `candidate_id`. The normal candidate entry contains the
 outcome, measurements, source, and optional parameter-binding note.
 

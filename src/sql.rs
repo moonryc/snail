@@ -2664,6 +2664,55 @@ fn evaluate_queries(
                 continue;
             }
         }
+        // Only internally generated metadata can authorize this rule. Check the
+        // actual clone schema before preparing or measuring the row comparison.
+        if let Some(preconditions) = i
+            .checked_sub(1)
+            .and_then(|index| parsed.manifest.candidates[index].sql_keyset.as_ref())
+        {
+            let mut missing = Vec::new();
+            for column in &preconditions.columns {
+                let not_null: bool = client.query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.' || $1) AND attname=$2 AND attnotnull AND NOT attisdropped)",
+                    &[&preconditions.table, column],
+                ).map_err(|e| runtime(pg_error(e)))?.get(0);
+                if !not_null {
+                    missing.push(column.as_str());
+                }
+            }
+            if !missing.is_empty() {
+                let reason = format!(
+                    "skipped: template schema must declare NOT NULL for keyset columns: {}",
+                    missing.join(", ")
+                );
+                let candidate = &mut report.candidates[i - 1];
+                candidate.status = "skipped";
+                candidate.reason = Some(reason.clone());
+                candidate.not_selected_reason = Some(reason.clone());
+                if let Some(rule) = report
+                    .known_fixes
+                    .iter_mut()
+                    .find(|r| r.rule == "keyset-row-compare")
+                {
+                    rule.status = "skipped";
+                    rule.reason = reason;
+                    rule.candidate_id = None;
+                }
+                statements.push(None);
+                continue;
+            }
+            if let Some(rule) = report
+                .known_fixes
+                .iter_mut()
+                .find(|r| r.rule == "keyset-row-compare")
+            {
+                rule.status = "applied";
+                rule.reason =
+                    "template NOT NULL preconditions verified; must pass ordinary candidate checks"
+                        .into();
+                rule.candidate_id = Some(parsed.manifest.candidates[i - 1].id.clone());
+            }
+        }
         let packed = i > 0 && parsed.manifest.candidates[i - 1].sql_pack;
         let types = if packed {
             variant_types(pg, true).map_err(Error::invalid)?

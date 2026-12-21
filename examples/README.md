@@ -13,7 +13,8 @@ examples for one rule without overwriting these. Compare the `known_fixes` rule
 entries and the ordinary candidate measurements; an applied rule is no promise
 of a win. Timing selection is always measured on your machine.
 
-The first four examples are `await-loop`, `batch-mock`, `offset-keyset`, `in-any`.
+The examples include `await-loop`, `batch-mock`, `offset-keyset`, `in-any`, and
+[keyset row comparison](known-fixes/keyset-row-compare/README.md).
 
 Run these commands from the repository root.
 Run Node examples on macOS with official Node 24+ (sandbox required):

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Add `kf:keyset-row-compare` for two- and three-column SQL cursor OR chains,
+  including mirrored and inclusive-final comparisons. Require matching ORDER BY
+  columns/directions and clone-schema NOT NULL constraints; explain every skip.
+- Add a composite-index pagination example and nullable/mixed-direction skips.
+- Keep the agent guide title independent of the installed version.
+
 ## 1.4.0
 
 - Serialize clone publication and CONNECT audits with a session advisory lock so

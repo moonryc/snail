@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "language": "sql",
+  "original": {
+    "code": "SELECT a, b FROM page_entries WHERE a > $1 OR (a = $1 AND b < $2) ORDER BY a ASC, b DESC LIMIT 20"
+  },
+  "candidates": [],
+  "inputs": {
+    "cases": [
+      {
+        "args": [
+          0,
+          0
+        ]
+      },
+      {
+        "args": [
+          60,
+          500
+        ]
+      },
+      {
+        "args": [
+          150,
+          999
+        ]
+      }
+    ],
+    "seed": 42
+  },
+  "postgres": {
+    "template": "snail_tpl_keyset_rows",
+    "parameters": [
+      {
+        "type": "int"
+      },
+      {
+        "type": "int"
+      }
+    ],
+    "scales": [
+      {
+        "size": 20000,
+        "args": [
+          20,
+          500
+        ],
+        "jitter": [
+          1,
+          10
+        ]
+      },
+      {
+        "size": 60000,
+        "args": [
+          60,
+          500
+        ],
+        "jitter": [
+          1,
+          10
+        ]
+      },
+      {
+        "size": 100000,
+        "args": [
+          100,
+          500
+        ],
+        "jitter": [
+          1,
+          10
+        ]
+      }
+    ]
+  }
+}

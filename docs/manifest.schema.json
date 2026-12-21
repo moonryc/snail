@@ -409,13 +409,14 @@
         },
         "disabled_rules": {
           "type": "array",
-          "maxItems": 4,
+          "maxItems": 5,
           "items": {
             "enum": [
               "await-loop",
               "batch-mock",
               "offset-keyset",
-              "in-any"
+              "in-any",
+              "keyset-row-compare"
             ]
           }
         },

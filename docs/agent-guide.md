@@ -1,4 +1,4 @@
-# snail v1.3.0
+# snail
 Run snail if it is on PATH, or `./target/release/snail` after `cargo build --release --locked --offline`.
 It checks agent-supplied function rewrites and selects faster correct code from a JSON manifest on stdin.
 It supports TS/JS snippets and isolated PostgreSQL queries, not React/JSX/TSX.

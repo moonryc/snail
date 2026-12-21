@@ -59,7 +59,7 @@ in a successful report with original retention if needed.
   `scaled_path` (JSON path, truncated to 200 characters), and `memo-sensitive`
   when flagged. Stdout remains code only. SQL has no TS/JS scaling summary.
 - `candidates`: manifest order. `id`, `status` (`winner`, `passed` correctness but
-  not selected, `failed`, `not evaluated`), `reason`,
+  not selected, `failed`, `skipped` (schema precondition), `not evaluated`), `reason`,
   `not_selected_reason` (null for winner, specific shared selector diagnosis for
   losers),
   `measurements`, `style_checks`. Every evaluated loser gets a reason identifying
@@ -133,11 +133,13 @@ This grouping relaxes only peer order, never exact metadata/NULL/cell equality.
 
 ## Known fixes and readable mismatches
 
-`known_fixes` is an ordered array of `{rule,status,reason,candidate_id}`. All four
+`known_fixes` is an ordered array of `{rule,status,reason,candidate_id}`. All five
 rules are listed, including language mismatches, disabled rules and conservative
 syntax skips. `status` is `applied` or `skipped`; skips include `skipped: <reason>`.
-Applied rules point to ordinary candidates. Candidate entries additionally carry
-`source` and nullable `parameter_binding` (the latter explains an IN scalar-list
+Applied rules point to ordinary candidates. Schema-dependent keyset proposals
+remain skipped until NOT NULL verification; a nullable-schema skip has no
+`candidate_id` and its staged candidate has status `skipped` with zero timed calls.
+Candidate entries additionally carry `source` and nullable `parameter_binding` (the latter explains an IN scalar-list
 to array binding change; printed code must be called with that binding).
 
 Mismatch entries identify the first differing path with readable values, e.g.

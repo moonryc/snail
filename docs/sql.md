@@ -325,7 +325,11 @@ sleeps/polling. Both SQL integration binaries run in the Ubuntu PostgreSQL job.
 ## Known-fix SQL proposals
 
 [Known-fix rules](known-fixes.md) conservatively propose boundary-key paging and
-IN-to-ANY changes. A key declaration is verified against the scratch database's
+IN-to-ANY changes. `keyset-row-compare` additionally turns same-direction
+lexicographic OR chains into row comparisons, requiring matching ORDER BY and
+actual NOT NULL constraints for every cursor column in the clone schema.
+Nullable or mixed-direction shapes are skipped, not inferred safe from data.
+A key declaration is verified against the scratch database's
 unique NOT NULL index, not trusted on assertion. IN scalar-list packing is an
 internal per-candidate binding adapter applied to every argument vector and
 EXPLAIN. The report states the array binding required when adopting printed SQL.
