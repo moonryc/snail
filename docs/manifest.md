@@ -91,7 +91,7 @@ or any candidate for it that uses `this` or `super` is refused with
 Copied replacements restore the original method name and static/get/set context;
 a replacement declaration must keep the method name and async modifier. Simple
 method-form candidate code is also accepted for query-count replacements.
-Decorators, computed/private names and two methods in one range are refused.
+Decorators, computed/`#private` names and two methods in one range are refused.
 A conservative lexical gate refuses neighboring statements; Node strips types
 and V8 compiles (never executes) each normalized function before evaluation. Ambiguous constructs (e.g. object return-type
 literals before a declaration body, complex typed bindings) may be refused;
