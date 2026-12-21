@@ -3,7 +3,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+mod process;
+use process::Process;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::code_file::Range;
@@ -68,6 +70,7 @@ struct Run {
     wall_ms: f64,
     counts: Counts,
     reason: Option<String>,
+    terminated_processes: Vec<u32>,
 }
 #[derive(Serialize)]
 struct Variant {
@@ -111,7 +114,7 @@ pub fn run(
         .filter(|s| crate::manifest::is_identifier(s))
         .ok_or_else(|| refuse("db_url_env missing"))?;
     // Never allow the URL to masquerade as executable-search/runtime configuration.
-    if ["PATH", "LANG", "TZ", "HOME", "TMPDIR"].contains(&env) {
+    if ["PATH", "LANG", "TZ", "HOME", "TMPDIR", process::MARKER].contains(&env) {
         return Err(refuse(
             "db_url_env conflicts with the minimal environment allowlist",
         ));
@@ -206,7 +209,7 @@ pub fn run(
                 crate::sql::CountDatabase::create(url, &manifest.postgres.template, options)?;
             let result = (|| {
                 db.reset()?;
-                let (passed, exit_code, wall_ms, reason) = execute(
+                let (passed, exit_code, wall_ms, reason, terminated_processes) = execute(
                     &manifest.test_command,
                     &copy,
                     env,
@@ -221,6 +224,7 @@ pub fn run(
                     wall_ms,
                     counts,
                     reason,
+                    terminated_processes,
                 })
             })();
             let cleanup = db.cleanup();
@@ -496,27 +500,7 @@ fn copy_repo(
     Ok(copy)
 }
 
-struct Process(Child);
-impl Drop for Process {
-    fn drop(&mut self) {
-        kill_group(&mut self.0);
-    }
-}
-#[cfg(unix)]
-unsafe extern "C" {
-    fn kill(pid: i32, signal: i32) -> i32;
-}
-fn kill_group(child: &mut Child) {
-    #[cfg(unix)]
-    if let Ok(pid) = i32::try_from(child.id()) {
-        // SAFETY: the child owns a new process group; negative PID selects it.
-        unsafe {
-            kill(-pid, 9);
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
+type TestExecution = (bool, Option<i32>, f64, Option<String>, Vec<u32>);
 fn execute(
     argv: &[String],
     copy: &Path,
@@ -524,7 +508,7 @@ fn execute(
     url: &str,
     port: u16,
     timeout: u64,
-) -> Result<(bool, Option<i32>, f64, Option<String>), Error> {
+) -> Result<TestExecution, Error> {
     let home = copy.join(".snail-home");
     let tmp = copy.join(".snail-tmp");
     fs::create_dir(&home)
@@ -585,6 +569,8 @@ fn execute(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    let marker = process::marker()?;
+    command.env(process::MARKER, &marker);
     let started = Instant::now();
     let child = match command.spawn() {
         Ok(c) => c,
@@ -594,48 +580,65 @@ fn execute(
                 None,
                 0.0,
                 Some("test command could not start".into()),
+                Vec::new(),
             ));
         }
     };
-    let mut process = Process(child);
-    loop {
-        crate::sql::check_interrupted()?;
-        if let Some(status) = process
-            .0
-            .try_wait()
-            .map_err(|_| refuse("cannot wait for trusted test"))?
-        {
-            return Ok((
-                status.success(),
-                status.code(),
-                started.elapsed().as_secs_f64() * 1000.0,
-                if status.success() {
-                    None
-                } else {
-                    Some("test exited nonzero".into())
-                },
-            ));
+    let mut process = Process::new(child, marker, copy);
+    let result = (|| {
+        loop {
+            crate::sql::check_interrupted()?;
+            if let Some(status) = process
+                .child
+                .try_wait()
+                .map_err(|_| refuse("cannot wait for trusted test"))?
+            {
+                return Ok((
+                    status.success(),
+                    status.code(),
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    if status.success() {
+                        None
+                    } else {
+                        Some("test exited nonzero".into())
+                    },
+                ));
+            }
+            let reason = if started.elapsed() >= Duration::from_secs(timeout) {
+                Some("test wall timeout; process group killed")
+            } else if out.metadata().map_or(u64::MAX, |m| m.len())
+                + err.metadata().map_or(u64::MAX, |m| m.len())
+                > 2 * 1024 * 1024
+            {
+                Some("test output exceeded 2 MiB; process group killed")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return Ok((
+                    false,
+                    None,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    Some(reason.into()),
+                ));
+            }
+            std::thread::park_timeout(Duration::from_millis(5));
         }
-        let reason = if started.elapsed() >= Duration::from_secs(timeout) {
-            Some("test wall timeout; process group killed")
-        } else if out.metadata().map_or(u64::MAX, |m| m.len())
-            + err.metadata().map_or(u64::MAX, |m| m.len())
-            > 2 * 1024 * 1024
-        {
-            Some("test output exceeded 2 MiB; process group killed")
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
-            return Ok((
-                false,
-                None,
-                started.elapsed().as_secs_f64() * 1000.0,
-                Some(reason.into()),
-            ));
-        }
-        std::thread::park_timeout(Duration::from_millis(5));
-    }
+    })();
+    let terminated = process.cleanup()?;
+    let (passed, exit, wall, reason) = result?;
+    let reason = if !terminated.is_empty() && reason.is_none() {
+        Some("test left detached processes; killed".into())
+    } else {
+        reason
+    };
+    Ok((
+        passed && terminated.is_empty(),
+        exit,
+        wall,
+        reason,
+        terminated,
+    ))
 }
 
 #[cfg(test)]
@@ -658,6 +661,7 @@ mod tests {
                         top_statements: vec![],
                     },
                     reason: None,
+                    terminated_processes: Vec::new(),
                 })
                 .collect(),
         }

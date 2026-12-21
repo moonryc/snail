@@ -123,7 +123,9 @@ argv array, not a shell string. Use `node`, a test-runner executable, or `npm te
 as separate arguments; no shell interpolation is done. The inherited environment
 is cleared completely. The only inherited value is **PATH**; LANG=`C.UTF-8`,
 TZ=`UTC`, and fresh HOME/TMPDIR directories inside the copy are set explicitly,
-plus `db_url_env` containing a freshly constructed clone URL. In particular these
+plus `db_url_env` containing a freshly constructed clone-role URL and a fresh
+`SNAIL_QUERY_COUNT_RUN_TOKEN` marker inherited by test subprocesses. That marker
+name is reserved and cannot be selected as `db_url_env`. In particular these
 are removed (unless the name is exactly the selected `db_url_env`):
 
 - PGHOST, PGDATABASE, PGUSER, PGPASSWORD, PGPORT, PGSERVICE;
@@ -158,9 +160,17 @@ dependencies, Git configuration or workdir concurrently.
 
 The wall timeout kills and waits for the **whole owned process group**, not only
 the direct child. The group is also killed after normal exit to stop lingering
-children. Signal interruption uses the same cleanup path. Detached processes,
-OS scheduling stalls, resource exhaustion and malicious trusted tests are not
-contained by a userspace timeout. Combined stdout/stderr over 2 MiB stops the
+children. Signal interruption uses the same cleanup path. Every run has a unique
+random environment marker. After normal exit, timeout or interruption, snail uses
+`ps` to find this user's processes carrying that exact marker and SIGKILLs them,
+including ordinary detached/setsid descendants. Inspection must be available
+before execution (else exit 6); cleanup is bounded and refuses if incomplete.
+Found PIDs are recorded in `terminated_processes` and in each copy's
+`.snail-process-cleanup.json` (including error/signal paths). A nominally passing
+test with lingering detached processes is disqualified. Marker cleanup is best
+effort, not a containment boundary: malicious code can erase its marker or change
+identity. OS scheduling stalls/resource exhaustion cannot be bounded by a
+userspace timeout. Combined stdout/stderr over 2 MiB stops the
 test; output is never emitted on snail's stdout. Test failure/timeout disqualifies
 a variant, rather than becoming a fast result.
 
@@ -182,19 +192,17 @@ non-superuser setup, provision the extension and grants explicitly with trusted
 administration. Do not grant these capabilities on a production server. The
 throwaway fixture account is not a deployment-role recommendation.
 
-After all setup, snail resolves the clone's database OID, and calls
-`pg_stat_statements_reset(0::oid, clone_dbid, 0::bigint)`. The database-scoped
-signature is mandatory: old/denied signatures refuse with exit 4, **never a
-global reset**, whether serial or parallel. Distinct clone dbids allow concurrent
-independent invocations; variants within an invocation run serially. A missing
-clone OID refuses with exit 4: `the clone's dbid can't be determined`.
-Statistics eviction/global reset is detected before and after observation and refused rather than reporting partial
-counts. Keep the dedicated server and its statistics configuration stable.
+After all setup, snail resolves the clone's database OID and the fresh test-role
+OID, then calls `pg_stat_statements_reset(run_role_oid, 0::oid, 0::bigint)`. This
+role-scoped signature is mandatory: unavailable/denied signatures refuse with
+exit 4, **never a global reset**. Unique role IDs isolate concurrent invocations;
+variants within an invocation run serially. A missing clone OID still refuses
+with exit 4: `the clone's dbid can't be determined`. Keep the dedicated server's
+statistics configuration stable.
 
-After the test exits, calls/rows are summed from `pg_stat_statements WHERE dbid =
-clone_dbid`. Counts include everything the test sends: setup, transactions,
-queries and cleanup. PostgreSQL reports successful completed statements, not
-failed/never-completed statements or wire round trips. With server tracking `all`,
+Counts include everything the test role sends: setup, transactions, queries and
+cleanup. PostgreSQL reports successful completed statements, not failed or
+never-completed statements or wire round trips. With server tracking `all`,
 nested routine statements also count. This is a `pg_stat_statements` workload
 metric, not a protocol-level counter.
 
@@ -231,7 +239,7 @@ quick/precise mode, cache and known-fix generation are not used.
 The atomic workdir-only JSON report has `kind`, `decision.winner`, threshold,
 isolation description, `scratch_cleaned`, and `variants` in original/manifest
 order. Each variant has `id`, `passed`, `reason`, and exactly two `runs`. Each run
-has `passed`, exit code, wall milliseconds and `counts`:
+has `passed`, exit code, wall milliseconds, `terminated_processes` and `counts`:
 
 - `calls`, total `rows`, `distinct_statements` (statistics entries);
 - `top_statements`: up to five normalized statements ordered by calls, with

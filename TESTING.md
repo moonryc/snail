@@ -303,3 +303,11 @@ Permissions, not inferred transaction/tuple ratios, protect tracking/reset state
 PostgreSQL 14 remains supported. The integration matrix separately disqualifies
 tracking changes, scoped resets and cross-database work, and rejects a template
 that grants PUBLIC reset-function execution.
+
+The timeout child contract now includes an ordinary detached grandchild. It
+failed before marker cleanup (both detached PIDs survived the process-group
+kill), explicitly removed its own leftovers, then passed in 4.26 s. Cleanup
+reports the found PIDs and a copy-local JSON record. A normal-exit contract also
+checks detached-child disqualification and leaves an unmarked control process
+untouched. Inspection uses BSD-style `ps eww -U <uid>` on macOS/Linux, never logs
+command/environment text, and fails closed if unavailable.

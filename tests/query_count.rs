@@ -219,7 +219,7 @@ fn query_count_n_plus_one_contract_and_environment_scrub() {
     assert_eq!(variants[5]["reason"], "nondeterministic query count");
     assert_eq!(variants[5]["runs"][0]["counts"]["calls"], 2);
     assert_eq!(variants[5]["runs"][1]["counts"]["calls"], 3);
-    for entry in fs::read_dir(work).unwrap() {
+    for entry in fs::read_dir(&work).unwrap() {
         let entry = entry.unwrap();
         if entry
             .file_name()
@@ -338,7 +338,7 @@ fn query_count_wall_timeout_retains_original_and_cleans_clones() {
     let repo = fixture(root.path());
     let test = fs::read_to_string(repo.join("test.cjs")).unwrap();
     fs::write(repo.join("timeout-child.cjs"), "require('node:fs').writeFileSync('.snail-child-ready',String(process.pid)); setInterval(()=>{},1000);\n").unwrap();
-    fs::write(repo.join("test.cjs"),format!("{test}\nrequire('node:child_process').spawn(process.execPath,['timeout-child.cjs'],{{stdio:'ignore'}});\n")).unwrap();
+    fs::write(repo.join("test.cjs"),format!("{test}\nrequire('node:child_process').spawn(process.execPath,['timeout-child.cjs'],{{stdio:'ignore'}}); const detached=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{{}},1000)'],{{detached:true,stdio:'ignore'}});detached.unref();require('node:fs').writeFileSync('.snail-detached-ready',String(detached.pid));\n")).unwrap();
     let template = format!("snail_tpl_query_timeout_{}", std::process::id());
     import(&root.path().join("setup"), &url, &template);
     let mut m = manifest(&repo, &template);
@@ -361,7 +361,7 @@ fn query_count_wall_timeout_retains_original_and_cleans_clones() {
         "test wall timeout; process group killed"
     );
     assert_eq!(report["scratch_cleaned"], true);
-    for entry in fs::read_dir(work).unwrap() {
+    for entry in fs::read_dir(&work).unwrap() {
         let entry = entry.unwrap();
         if entry
             .file_name()
@@ -381,6 +381,49 @@ fn query_count_wall_timeout_retains_original_and_cleans_clones() {
             );
         }
     }
+    let mut detached = Vec::new();
+    let mut alive = Vec::new();
+    for entry in fs::read_dir(&work).unwrap() {
+        let p = entry.unwrap().path();
+        if let Ok(pid) = fs::read_to_string(p.join(".snail-detached-ready")) {
+            let state = Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", pid.trim()])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&state.stdout);
+            if state
+                .lines()
+                .any(|line| !line.trim().is_empty() && !line.trim().starts_with('Z'))
+            {
+                alive.push(pid.clone());
+            }
+            detached.push(pid);
+        }
+    }
+    // Always clean fixture leftovers before asserting the regression.
+    for pid in &alive {
+        let _ = Command::new("kill").args(["-KILL", pid.trim()]).status();
+    }
+    assert_eq!(detached.len(), 2);
+    let reported: Vec<_> = report["variants"][0]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|r| {
+            r["terminated_processes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap())
+        })
+        .collect();
+    for pid in &detached {
+        assert!(reported.contains(&pid.trim().parse::<u64>().unwrap()));
+    }
+    assert!(
+        alive.is_empty(),
+        "detached processes survived timeout: {alive:?}"
+    );
 }
 
 #[test]
@@ -742,4 +785,60 @@ fn query_count_refuses_templates_with_public_reset_execution() {
         String::from_utf8_lossy(&out.stderr)
             .contains("run role can execute pg_stat_statements_reset")
     );
+}
+
+#[test]
+fn query_count_normal_exit_cleans_detached_children_not_unrelated_processes() {
+    let _lock = server_lock();
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!("SKIP: explicit disposable SNAIL_TEST_PG_URL required");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let repo = fixture(root.path());
+    fs::write(repo.join("orphan-test.cjs"),"const c=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore'});c.unref();require('node:fs').writeFileSync('.snail-detached-ready',String(c.pid));\n").unwrap();
+    let template = format!("snail_tpl_query_normal_child_{}", std::process::id());
+    import(&root.path().join("setup"), &url, &template);
+    let mut m = manifest(&repo, &template);
+    m["test_command"] = json!(["node", "orphan-test.cjs"]);
+    m["candidates"] = json!([]);
+    let mut unrelated = Command::new("node")
+        .args(["-e", "setInterval(()=>{},1000)"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let work = root.path().join("run");
+    let out = run(&work, Some(&url), &m);
+    let untouched = unrelated.try_wait().unwrap().is_none();
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+    drop_template(&url, &template);
+    assert!(untouched, "cleanup signalled an unrelated process");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value =
+        serde_json::from_slice(&fs::read(work.join("report.json")).unwrap()).unwrap();
+    for run in report["variants"][0]["runs"].as_array().unwrap() {
+        assert_eq!(run["exit_code"], 0);
+        assert_eq!(run["passed"], false);
+        assert_eq!(run["reason"], "test left detached processes; killed");
+        assert_eq!(run["terminated_processes"].as_array().unwrap().len(), 1);
+    }
+    for entry in fs::read_dir(&work).unwrap() {
+        let copy = entry.unwrap().path();
+        if let Ok(pid) = fs::read_to_string(copy.join(".snail-detached-ready")) {
+            let state = Command::new("/bin/ps")
+                .args(["-p", pid.trim(), "-o", "stat="])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&state.stdout);
+            assert!(state.trim().is_empty() || state.trim().starts_with('Z'));
+            assert!(copy.join(".snail-process-cleanup.json").exists());
+        }
+    }
 }

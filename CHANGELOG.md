@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Give trusted query-count tests a unique process marker; kill and report marked
+  detached descendants after exit/timeout/signals and refuse incomplete cleanup.
+
 - Refuse query-count execution unless all non-system databases are tool-owned
   marked templates/exact-name clones. Use fresh restricted clone-only LOGIN
   credentials; refuse cross-database CONNECT or statistics-parameter SET rights,
