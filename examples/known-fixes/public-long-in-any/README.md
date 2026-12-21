@@ -8,12 +8,16 @@ Run these commands from the repository root.
 
 Use your own disposable PostgreSQL 18 container, bound only to localhost:
 
+Port 55440 must be free; for parallel runs use another host port and the matching URL.
+
 ```sh
+(
 DOCKER=${DOCKER:-docker}
 CONTAINER_NAME="snail-example-$$"
 $DOCKER inspect "$CONTAINER_NAME" >/dev/null 2>&1 && { echo "$CONTAINER_NAME already exists; pick another name/port" >&2; exit 1; }
 $DOCKER run --rm -d --name "$CONTAINER_NAME" -p 127.0.0.1:55440:5432 \
-  -e POSTGRES_PASSWORD=fixture_only postgres:18-bookworm
+  -e POSTGRES_PASSWORD=fixture_only postgres:18-bookworm || exit 1
+trap '$DOCKER stop "$CONTAINER_NAME" >/dev/null 2>&1' EXIT
 export SNAIL_PG_URL=postgres://postgres:fixture_only@127.0.0.1:55440/postgres
 # Wait until this succeeds, then load the public fixture into the named template.
 for attempt in $(seq 1 60); do
@@ -26,8 +30,8 @@ done
   --from examples/known-fixes/public-long-in-any/fixture.sql
 ./target/release/snail --workdir ./.snail-work/public-long-in-any --mode quick \
   --pg-url "$SNAIL_PG_URL" < examples/known-fixes/public-long-in-any/manifest.json
-$DOCKER stop "$CONTAINER_NAME"
 rm -rf ./.snail-work/public-long-in-any
+)
 ```
 
 Expected winner: `kf:in-any` or the identical hand-written rewrite (measured, not guaranteed). `= ANY($1)` can avoid expanding a long ID array through `unnest`; the surrounding filter remains unchanged. The `looks-equivalent` candidate removes an ID and must be rejected by result equality.

@@ -27,11 +27,15 @@ cargo build --locked --offline
 For SQL use **your own throwaway** PostgreSQL 18 database. Example setup (local
 credentials are fixture-only; stop the container afterward):
 
+Port 55440 must be free; for parallel runs use another host port and the matching URL.
+
 ```sh
+(
 CONTAINER_NAME="snail-example-$$"
 docker inspect "$CONTAINER_NAME" >/dev/null 2>&1 && { echo "$CONTAINER_NAME already exists; pick another name/port" >&2; exit 1; }
 docker run --rm -d --name "$CONTAINER_NAME" -p 127.0.0.1:55440:5432 \
-  -e POSTGRES_PASSWORD=snail_fixture_only postgres:18-bookworm
+  -e POSTGRES_PASSWORD=snail_fixture_only postgres:18-bookworm || exit 1
+trap 'docker stop "$CONTAINER_NAME" >/dev/null 2>&1' EXIT
 for attempt in $(seq 1 60); do
   if docker exec "$CONTAINER_NAME" pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then break; fi
   if [ "$attempt" -eq 60 ]; then echo "PostgreSQL did not become ready after 60 attempts" >&2; exit 1; fi
@@ -45,8 +49,8 @@ docker exec "$CONTAINER_NAME" psql -U postgres -d snail_tpl_known_fixes \
   -c 'VACUUM ANALYZE records'
 ./target/debug/snail --workdir ./.snail-work/examples --mode quick \
   --pg-url "$SNAIL_PG_URL" < examples/known-fixes/offset-keyset/manifest.json
-docker stop "$CONTAINER_NAME"
 rm -rf ./.snail-work/examples
+)
 ```
 
 Wait for PostgreSQL readiness before importing: wait with `pg_isready -h 127.0.0.1 -p <port>` over TCP, because the Unix socket answers during the image's temporary init server (for example `docker exec "$CONTAINER_NAME" pg_isready -h 127.0.0.1 -p 5432 -U postgres`); do not use an application DB or
