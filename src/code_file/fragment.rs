@@ -6,6 +6,7 @@ pub(crate) struct Fragment {
     pub code: String,
     pub source: String,
     export: String,
+    default: bool,
     method: Option<Method>,
 }
 #[derive(Clone)]
@@ -51,15 +52,15 @@ impl Fragment {
             let mask = mask_js(&code).ok_or_else(invalid)?;
             let text = mask.trim_start();
             let text = text.strip_prefix("async ").unwrap_or(text);
-            if let Some(rest) = text.strip_prefix("function") {
-                if rest.trim_start().starts_with('(') {
-                    let name = entry.unwrap_or("default_function");
-                    if !is_identifier(name) {
-                        return Err(invalid());
-                    }
-                    let offset = mask.len() - rest.len();
-                    code.insert_str(offset, &format!(" {name}"));
+            if let Some(rest) = text.strip_prefix("function")
+                && rest.trim_start().starts_with('(')
+            {
+                let name = entry.unwrap_or("default_function");
+                if !is_identifier(name) {
+                    return Err(invalid());
                 }
+                let offset = mask.len() - rest.len();
+                code.insert_str(offset, &format!(" {name}"));
             }
         }
         if function_shape(&code) {
@@ -77,6 +78,7 @@ impl Fragment {
                 code,
                 source: source.into(),
                 export,
+                default,
                 method: None,
             });
         }
@@ -88,6 +90,7 @@ impl Fragment {
             code,
             source: source.into(),
             export,
+            default,
             method: Some(method),
         })
     }
@@ -119,7 +122,7 @@ impl Fragment {
             return Err(invalid());
         }
         let mask = mask_js(candidate).ok_or_else(invalid)?;
-        if self.export.contains("default")
+        if self.default
             && !mask
                 .trim_start()
                 .strip_prefix("async ")
@@ -189,8 +192,10 @@ pub(super) fn class_member_prefix(prefix: &str) -> bool {
             b'{' => {
                 if stack.is_empty() {
                     let words = mask[boundary..i].split_whitespace().collect::<Vec<_>>();
-                    let words = words.strip_prefix(&["export"]).unwrap_or(&words);
-                    let words = words.strip_prefix(&["default"]).unwrap_or(words);
+                    let words = words
+                        .iter()
+                        .rposition(|w| *w == "class")
+                        .map_or(&[][..], |i| &words[i..]);
                     class = matches!(words, ["class", name] if is_identifier(name))
                         || matches!(words, ["class", name, "extends", base] if is_identifier(name) && is_identifier(base));
                     member = i + 1;
@@ -210,14 +215,99 @@ pub(super) fn class_member_prefix(prefix: &str) -> bool {
                 if stack.is_empty() {
                     boundary = i + 1;
                 }
-                if stack == [b'{'] && b == b'}' {
+                if stack == *b"{" && b == b'}' {
                     member = i + 1;
                 }
             }
             b';' if stack.is_empty() => boundary = i + 1,
-            b';' if stack == [b'{'] => member = i + 1,
+            b';' if stack == *b"{" => member = i + 1,
             _ => (),
         }
     }
-    class && stack == [b'{'] && mask[member..].trim().is_empty()
+    class && stack == *b"{" && mask[member..].trim().is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn replacements_preserve_export_and_class_context() {
+        for (original, replacement, expected) in [
+            (
+                "export function f(x) { return x; }",
+                "function f(x) { return x + 1; }",
+                "export function f(x) { return x + 1; }",
+            ),
+            (
+                "export const f = x => x;",
+                "const f = x => x + 1;",
+                "export const f = x => x + 1;",
+            ),
+            (
+                "export default function(x) { return x; }",
+                "function f(x) { return x + 1; }",
+                "export default function f(x) { return x + 1; }",
+            ),
+            (
+                "export async function f(x) { return x; }",
+                "async function f(x) { return x + 1; }",
+                "export async function f(x) { return x + 1; }",
+            ),
+        ] {
+            let fragment = Fragment::parse(original, "", Some("f")).unwrap();
+            assert_eq!(fragment.replacement(replacement).unwrap(), expected);
+        }
+        for (method, candidate, expected) in [
+            (
+                "f(x) { return x; }",
+                "function f(x) { return x+1; }",
+                "f(x) { return x+1; }",
+            ),
+            (
+                "static f(x) { return x; }",
+                "function f(x) { return x+1; }",
+                "static f(x) { return x+1; }",
+            ),
+            (
+                "async f(x) { return x; }",
+                "async function f(x) { return x+1; }",
+                "async f(x) { return x+1; }",
+            ),
+            (
+                "static async f(x) { return x; }",
+                "async function f(x) { return x+1; }",
+                "static async f(x) { return x+1; }",
+            ),
+            (
+                "get f() { return 1; }",
+                "function f() { return 2; }",
+                "get f() { return 2; }",
+            ),
+            (
+                "set f(x) { void x; }",
+                "function f(x) { void x; }",
+                "set f(x) { void x; }",
+            ),
+        ] {
+            let fragment = Fragment::parse(
+                method,
+                "import { x } from './util';\nclass C {\n",
+                Some("f"),
+            )
+            .unwrap();
+            assert_eq!(fragment.replacement(candidate).unwrap(), expected);
+            assert!(
+                fragment
+                    .replacement("function other(x) { return x; }")
+                    .is_err()
+            );
+            assert!(fragment.replacement("f() {} g() {}").is_err());
+        }
+        let fragment = Fragment::parse("f(x) { return x; }", "class C {\n", Some("f")).unwrap();
+        assert_eq!(
+            fragment.replacement("f(x) { return x+1; }").unwrap(),
+            "f(x) { return x+1; }"
+        );
+        assert!(Fragment::parse("f() {}", "class C {\n @decorate\n", Some("f")).is_err());
+    }
 }

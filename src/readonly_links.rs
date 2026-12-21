@@ -12,16 +12,10 @@ impl Links {
         let repo = fs::canonicalize(repo)
             .map_err(|_| Error::invalid("cannot resolve dependency repository"))?;
         let mut links = Self::default();
-        for relative in std::iter::once(Path::new("node_modules"))
-            .chain(configured.iter().map(PathBuf::as_path))
-        {
-            let path = repo.join(relative);
-            if !path.exists()
-                && relative == Path::new("node_modules")
-                && !configured.iter().any(|p| p == relative)
-            {
-                continue;
-            }
+        let mut directories = configured.to_vec();
+        discover(&repo, Path::new(""), configured, &mut directories, &mut 0)?;
+        for relative in directories {
+            let path = repo.join(&relative);
             let target = fs::canonicalize(&path).map_err(|_| {
                 Error::invalid("link_readonly must name existing dependency directories")
             })?;
@@ -43,7 +37,7 @@ impl Links {
                     ));
                 }
             }
-            links.0.insert(relative.to_owned(), target);
+            links.0.insert(relative, target);
         }
         let paths = links.0.keys().collect::<Vec<_>>();
         for (i, a) in paths.iter().enumerate() {
@@ -55,6 +49,14 @@ impl Links {
             }
         }
         Ok(links)
+    }
+    pub fn targets(&self) -> impl Iterator<Item = &PathBuf> {
+        self.0.values()
+    }
+    pub fn unchanged(&self, repo: &Path) -> bool {
+        self.0.iter().all(|(p, target)| {
+            fs::canonicalize(repo.join(p)).is_ok_and(|current| &current == target)
+        })
     }
     pub fn contains(&self, relative: &Path) -> bool {
         self.0.keys().any(|p| relative.starts_with(p))
@@ -99,4 +101,99 @@ pub(crate) fn validate_paths(paths: &[PathBuf]) -> Result<(), Error> {
         ));
     }
     Ok(())
+}
+
+fn discover(
+    repo: &Path,
+    relative: &Path,
+    configured: &[PathBuf],
+    found: &mut Vec<PathBuf>,
+    count: &mut usize,
+) -> Result<(), Error> {
+    for entry in fs::read_dir(repo.join(relative))
+        .map_err(|_| Error::invalid("cannot inspect dependency directories"))?
+    {
+        let entry = entry.map_err(|_| Error::invalid("cannot inspect dependency directories"))?;
+        *count += 1;
+        if *count > 100_000 || found.len() > 256 {
+            return Err(Error::invalid(
+                "dependency directory discovery limit exceeded",
+            ));
+        }
+        let path = relative.join(entry.file_name());
+        if configured.iter().any(|p| path.starts_with(p))
+            || [".git", "target", ".next", "dist"]
+                .iter()
+                .any(|p| entry.file_name() == *p)
+        {
+            continue;
+        }
+        if entry.file_name() == "node_modules" {
+            found.push(path);
+        } else if entry
+            .file_type()
+            .map_err(|_| Error::invalid("cannot inspect dependency directory"))?
+            .is_dir()
+        {
+            discover(repo, &path, configured, found, count)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dependency_directories_are_linked_without_reading_their_contents() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("node_modules/tool")).unwrap();
+        fs::create_dir_all(repo.join("vendor")).unwrap();
+        fs::write(repo.join("src/f.js"), "function f() {}\n").unwrap();
+        fs::File::create(repo.join("node_modules/tool/large.dat"))
+            .unwrap()
+            .set_len(513 * 1024 * 1024)
+            .unwrap();
+        fs::write(repo.join("vendor/data.json"), "{}").unwrap();
+        let links = Links::new(&repo, &["vendor".into()], &[repo.join("src/f.js")]).unwrap();
+        let copy = root.path().join("copy");
+        fs::create_dir(&copy).unwrap();
+        links.install(&copy).unwrap();
+        for relative in ["node_modules", "vendor"] {
+            assert!(
+                fs::symlink_metadata(copy.join(relative))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                fs::canonicalize(copy.join(relative)).unwrap(),
+                fs::canonicalize(repo.join(relative)).unwrap()
+            );
+            assert!(links.contains(Path::new(relative)));
+        }
+        assert_eq!(
+            fs::metadata(copy.join("node_modules/tool/large.dat"))
+                .unwrap()
+                .len(),
+            513 * 1024 * 1024
+        );
+        assert!(!links.contains(Path::new("src/f.js")));
+        assert!(links.unchanged(&repo));
+        for source in [
+            repo.join("node_modules/tool/large.dat"),
+            repo.join("test.js"),
+        ] {
+            if !source.exists() {
+                fs::write(&source, "function f() {}").unwrap();
+            }
+            assert!(Links::new(&repo, &[], &[source]).is_err());
+        }
+        for relative in ["", "..", "src/../vendor", "/vendor", ".git"] {
+            assert!(validate_paths(&[relative.into()]).is_err(), "{relative}");
+        }
+        assert!(Links::new(&repo, &["missing".into()], &[]).is_err());
+    }
 }

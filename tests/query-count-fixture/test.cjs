@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { Client } = require('pg');
-const { load } = require('./load.cjs');
+const { load } = require('./src/load.cjs');
 assert.equal(process.env.PGHOST, undefined);
 assert.equal(process.env.PGDATABASE, undefined);
 assert.equal(process.env.PGUSER, undefined);

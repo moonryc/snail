@@ -692,6 +692,19 @@ pub fn evaluate_cached<'a>(
         || start + Duration::from_secs(if matches!(mode, Mode::Quick) { 8 } else { 60 }),
         |c| c.deadline(mode),
     );
+    let sources = parsed
+        .code_files
+        .iter()
+        .map(|r| r.path.clone())
+        .collect::<Vec<_>>();
+    let links = if let Some(repo) = &parsed.manifest.repo {
+        crate::readonly_links::Links::new(repo, &parsed.manifest.link_readonly, &sources)?
+    } else {
+        if !parsed.manifest.link_readonly.is_empty() {
+            return Err(Error::invalid("link_readonly requires repo or --repo"));
+        }
+        crate::readonly_links::Links::default()
+    };
     let node = find_node()?;
     if !cfg!(target_os = "macos") || !Path::new("/usr/bin/sandbox-exec").is_file() {
         return Err(unavailable(
@@ -848,6 +861,12 @@ pub fn evaluate_cached<'a>(
             root,
             &parsed.manifest.original.code,
             &parsed.manifest.language,
+            &links,
+            parsed
+                .code_files
+                .iter()
+                .find(|r| r.variant == "original")
+                .and_then(|r| r.fragment.clone()),
             deadline,
         )
     });
@@ -1984,6 +2003,7 @@ fn format_candidates(
 }
 
 struct StyleTool {
+    read_roots: Vec<PathBuf>,
     name: &'static str,
     executable: PathBuf,
     dependencies: PathBuf,
@@ -1994,6 +2014,7 @@ struct StyleWorkspace {
     copy: PathBuf,
     candidate: PathBuf,
     original: String,
+    fragment: Option<crate::code_file::Fragment>,
     tools: Vec<Result<StyleTool, String>>,
     baselines: Vec<Option<Result<Vec<String>, String>>>,
 }
@@ -2030,6 +2051,7 @@ fn resolve_style_tool(repo: &Path, name: &'static str) -> Result<StyleTool, Stri
             }
             let dependencies = fs::canonicalize(dependencies).map_err(|e| e.to_string())?;
             return Ok(StyleTool {
+                read_roots: Vec::new(),
                 name,
                 executable,
                 dependencies,
@@ -2047,6 +2069,7 @@ fn resolve_style_tool(repo: &Path, name: &'static str) -> Result<StyleTool, Stri
                 continue;
             }
             return Ok(StyleTool {
+                read_roots: Vec::new(),
                 name,
                 package_root: executable.parent().unwrap().to_owned(),
                 executable,
@@ -2062,13 +2085,19 @@ impl StyleWorkspace {
         root: &Path,
         original: &str,
         language: &str,
+        links: &crate::readonly_links::Links,
+        fragment: Option<crate::code_file::Fragment>,
         deadline: Instant,
     ) -> Result<Self, String> {
         let repo = fs::canonicalize(repo).map_err(|e| e.to_string())?;
         let copy = root.join("style-repo");
         fs::create_dir(&copy).map_err(|e| e.to_string())?;
-        copy_tree(&repo, &copy, &mut (0, 0), deadline).map_err(|e| e.to_string())?;
-        link_style_dependencies(&repo, &copy, deadline)?;
+        copy_tree(&repo, &copy, &repo, links, &mut (0, 0), deadline).map_err(|e| e.to_string())?;
+        links.install(&copy).map_err(|e| e.to_string())?;
+        if !links.contains(Path::new("node_modules")) {
+            link_style_dependencies(&repo, &copy, deadline)?;
+        }
+        let snippet = fragment.as_ref().map_or(original, |f| f.source.as_str());
         // Preserve the original's module context and path/globs when locatable.
         let mut files = Vec::new();
         style_sources(&copy, &mut files).map_err(|e| e.to_string())?;
@@ -2076,7 +2105,7 @@ impl StyleWorkspace {
         let mut found = None;
         for file in files {
             let text = fs::read_to_string(&file).map_err(|e| e.to_string())?;
-            if text.contains(original) {
+            if text.contains(snippet) {
                 found = Some((file, text));
                 break;
             }
@@ -2096,15 +2125,19 @@ impl StyleWorkspace {
                 original.to_owned(),
             )
         };
-        let tools = ["tsc", "eslint", "prettier"]
+        let mut tools: Vec<_> = ["tsc", "eslint", "prettier"]
             .into_iter()
             .map(|name| resolve_style_tool(&repo, name))
             .collect();
+        for tool in tools.iter_mut().filter_map(|t| t.as_mut().ok()) {
+            tool.read_roots = links.targets().cloned().collect();
+        }
         Ok(Self {
             repo,
             copy,
             candidate,
             original,
+            fragment,
             tools,
             baselines: vec![None, None, None],
         })
@@ -2190,7 +2223,19 @@ impl StyleWorkspace {
                     match self.baselines[i].as_ref().unwrap() {
                         Err(reason) => format!("skipped: baseline tool infrastructure: {reason}"),
                         Ok(baseline) => {
-                            let rewritten = self.original.replacen(original_snippet, code, 1);
+                            let rewritten = if let Some(fragment) = &self.fragment {
+                                match fragment.replacement(code) {
+                                    Ok(replacement) => {
+                                        self.original.replacen(&fragment.source, &replacement, 1)
+                                    }
+                                    Err(_) => {
+                                        checks.push(StyleCheck { tool: name.to_owned(), status: "failed: candidate does not preserve source declaration context".into() });
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                self.original.replacen(original_snippet, code, 1)
+                            };
                             match style_write(&self.copy, &self.candidate, rewritten.as_bytes())
                                 .map_err(|e| e.to_string())
                                 .and_then(|()| {
@@ -2421,6 +2466,7 @@ fn run_style_command(
     let real_file = repo.join(candidate.strip_prefix(copy).map_err(|e| e.to_string())?);
     let policy_path = copy.join(format!(".snail-{}.sb", tool.name));
     let mut reads = dependency_roots(repo);
+    reads.extend(tool.read_roots.iter().cloned());
     reads.extend([
         repo.to_owned(),
         copy.to_owned(),
@@ -2722,6 +2768,8 @@ fn diagnostics(tool: &str, exit: Option<i32>, text: &str) -> Result<Vec<String>,
 fn copy_tree(
     from: &Path,
     to: &Path,
+    repo: &Path,
+    links: &crate::readonly_links::Links,
     budget: &mut (usize, u64),
     deadline: Instant,
 ) -> Result<(), Error> {
@@ -2730,6 +2778,9 @@ fn copy_tree(
             return Err(Error::invalid("repo style copy exceeded wall-clock budget"));
         }
         let entry = entry.map_err(|e| Error::internal("cannot read repo entry", e))?;
+        if links.contains(entry.path().strip_prefix(repo).unwrap()) {
+            continue;
+        }
         if [".git", "node_modules", "target", ".next", "dist"]
             .iter()
             .any(|n| entry.file_name() == *n)
@@ -2750,7 +2801,7 @@ fn copy_tree(
         if meta.is_dir() {
             fs::create_dir(&destination)
                 .map_err(|e| Error::internal("cannot copy repo directory", e))?;
-            copy_tree(&entry.path(), &destination, budget, deadline)?;
+            copy_tree(&entry.path(), &destination, repo, links, budget, deadline)?;
         } else if meta.is_file() {
             budget.1 += entry
                 .metadata()
@@ -2762,12 +2813,6 @@ fn copy_tree(
             fs::copy(entry.path(), destination)
                 .map_err(|e| Error::internal("cannot copy repo file", e))?;
         }
-    }
-    // Symlink only the caller-trusted installed dependencies; never install.
-    #[cfg(unix)]
-    if from.join("node_modules").is_dir() && !to.join("node_modules").exists() {
-        std::os::unix::fs::symlink(from.join("node_modules"), to.join("node_modules"))
-            .map_err(|e| Error::internal("cannot link existing dependencies", e))?;
     }
     Ok(())
 }

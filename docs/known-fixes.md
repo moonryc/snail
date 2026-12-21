@@ -127,7 +127,7 @@ already optimizes many IN lists; merely changing syntax need not improve speed.
 ## `keyset-row-compare`
 
 Recognizes a two- or three-column lexicographic WHERE predicate on one unaliased
-public table, for example:
+table, for example:
 
 ```sql
 SELECT a, b FROM page_entries
@@ -146,8 +146,9 @@ the final column may be inclusive: `a > $1 OR (a = $1 AND b >= $2)` becomes
 Every column must have an actual **NOT NULL** constraint in the template schema,
 verified on the scratch clone before preparing the proposal. No manifest
 assertion, index alone, current lack of NULLs, or observed output equality can
-substitute for that constraint. This is a conservative admission policy; it is
-not a claim that every nullable OR chain has different observed results.
+substitute for that constraint. This is a conservative policy choice: the recognized row comparison and OR
+chain are also equivalent with nullable columns under SQL three-valued logic.
+The rule nevertheless requires NOT NULL as its admission contract.
 Nullable cursor parameters are still checked by the ordinary NULL equality suite.
 Mixed directions, mismatching/missing ORDER BY, non-strict prefixes, incomplete
 chains, expressions in place of columns/parameters, joins, aliases and CTEs skip

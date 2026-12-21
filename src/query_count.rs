@@ -232,7 +232,9 @@ pub fn run(
             cleanup?;
             runs.push(result?);
             let unchanged = repository_files(&repo, &links).is_ok_and(|after| {
-                after == files && fingerprint(&repo, &after).is_ok_and(|hash| hash == source_hash)
+                links.unchanged(&repo)
+                    && after == files
+                    && fingerprint(&repo, &after).is_ok_and(|hash| hash == source_hash)
             });
             if !unchanged {
                 return Err(refuse(
@@ -271,7 +273,7 @@ pub fn run(
     )?;
     crate::sql::check_interrupted()?;
     let code = if winner == 0 {
-        &original
+        original
     } else {
         &manifest.candidates[winner - 1].code
     };
