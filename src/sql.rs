@@ -21,6 +21,10 @@ use crate::manifest::{Inputs, ParsedManifest};
 use crate::report::{Measurements, Report};
 use crate::selection::{self, Evaluation, Timing};
 
+mod query_count_db;
+pub(crate) use query_count_db::CountDatabase;
+pub use query_count_db::statements_loaded;
+
 type SqlResult<T> = Result<T, String>;
 const MARKER: &str = "snail tool-only template v1";
 const MAX_ROWS: usize = 200_000;

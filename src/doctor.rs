@@ -148,6 +148,13 @@ pub fn run(
             probe.as_ref().is_some_and(|v| v["createdb"] == true),
             "current role has CREATEDB or superuser right",
         ));
+        checks.push(check(
+            "pg_stat_statements",
+            probe
+                .as_ref()
+                .is_some_and(|v| v["pg_stat_statements"] == true),
+            "query_count requires -c shared_preload_libraries=pg_stat_statements",
+        ));
     }
     if json_output {
         println!(
@@ -159,7 +166,18 @@ pub fn run(
             println!("{}: {} — {}", c.check, c.status, c.detail);
         }
     }
-    if checks.iter().any(|c| c.status == "failed") {
+    if checks
+        .iter()
+        .any(|c| c.check == "postgres_reach" && c.status == "ok")
+        && checks
+            .iter()
+            .any(|c| c.check == "pg_stat_statements" && c.status == "failed")
+    {
+        Err(Error::new(
+            ExitCode::RuntimeUnavailable,
+            "pg_stat_statements must be loaded; start PostgreSQL with -c shared_preload_libraries=pg_stat_statements",
+        ))
+    } else if checks.iter().any(|c| c.status == "failed") {
         Err(Error::new(ExitCode::CheckFailed, "doctor check failed"))
     } else {
         Ok(())
@@ -228,7 +246,8 @@ fn postgres_child(url: &str, allow_remote: bool) -> Option<Value> {
 pub fn postgres_probe(url: &str, allow_remote: bool) -> Value {
     let result = crate::sql::doctor_postgres(url, allow_remote);
     match result {
-        Ok(createdb) => json!({"reachable":true,"createdb":createdb}),
+        Ok(createdb) => json!({"reachable":true,"createdb":createdb,
+            "pg_stat_statements":crate::sql::statements_loaded(url, allow_remote).unwrap_or(false)}),
         Err(_) => json!({"reachable":false,"createdb":false}),
     }
 }

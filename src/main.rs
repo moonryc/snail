@@ -210,6 +210,18 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
         return Err(Error::invalid("stdin exceeds 8 MiB manifest limit"));
     }
     usage.protect_sources(&input, &base);
+    if serde_json::from_slice::<serde_json::Value>(&input).is_ok_and(|v| v["kind"] == "query_count")
+    {
+        return snail::query_count::run(
+            &input,
+            &base,
+            workdir,
+            cli.repo.as_deref(),
+            cli.report.as_deref(),
+            cli.pg_url.as_deref(),
+            pg_options,
+        );
+    }
     let mut parsed = manifest::parse_with_base(&input, &base);
     if let Ok(parsed) = &mut parsed
         && let Some(repo) = &cli.repo
