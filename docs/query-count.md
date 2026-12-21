@@ -8,13 +8,22 @@ SQL latency, infer replacements, or run hostile code safely.
 
 ## Setup and manifest
 
-Use an explicitly provisioned **disposable local PostgreSQL 14+ server**, not an
-application/development server. Start it with the exact PostgreSQL option:
+Use an explicitly provisioned **disposable local PostgreSQL 14+ server**.
+**Never use a shared, development or application server**, even with a fixture
+template: tracked ORM configuration can ignore an environment URL. Start it with the exact PostgreSQL option:
 
 ```sh
 docker run --rm -d --name snail-count-test -p 55432:5432 \
   -e POSTGRES_PASSWORD=snail_fixture_only postgres:18-bookworm \
   -c shared_preload_libraries=pg_stat_statements
+```
+
+On this **new disposable container only**, explicitly restrict system-database
+CONNECT grants as administrator:
+
+```sh
+docker exec snail-count-test psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
+  -c 'REVOKE CONNECT ON DATABASE postgres, template0, template1 FROM PUBLIC'
 ```
 
 Import a trusted fixture using `pg-template`, or explicitly adopt a fixture with
@@ -23,6 +32,26 @@ checks the preload read-only. A reachable server without it returns **exit 6**,
 as does query-count evaluation, with
 `-c shared_preload_libraries=pg_stat_statements` in the diagnostic. Ordinary SQL
 selection does not require the extension. No extension is installed by doctor.
+
+After importing the fixture, explicitly `REVOKE CONNECT ON DATABASE
+snail_tpl_example FROM PUBLIC` as administrator. Do this only for fixture
+names on this new disposable server. Do not change shared-server grants to
+make a run pass. The evaluator refuses unless every non-system database is a
+marked snail template or exact-name scratch clone owned by the tool role:
+**exit 6**, `not a disposable server: N other databases`. It checks before the
+run and before each independent clone/variant.
+
+Each test receives a fresh random LOGIN role/password, never the administrative
+URL. The role has no superuser, CREATEDB, CREATEROLE, replication or BYPASSRLS
+rights and cannot SET `pg_stat_statements.track`. Only the clone gets its CONNECT
+and schema/table/sequence grants. A catalog check must prove it has CONNECT on
+**no other database**, including system/template databases; otherwise exit 6.
+The evaluator never revokes another database's PUBLIC grants automatically.
+This requires CREATEROLE in addition to the existing template/statistics rights.
+Roles are dropped after clone cleanup on success, errors and signals; marked,
+old, inactive leftovers are swept after stale-clone cleanup. Existing objects
+get data privileges, not ownership: migrations requiring ownership of inherited
+objects must use a fixture/test layout compatible with the restricted role.
 
 ```json
 {
@@ -113,9 +142,11 @@ On macOS, Seatbelt allows subprocesses/system-tool reads but **writes only insid
 the copy** (plus `/dev/null`) and outbound TCP only to **localhost at the clone's
 port**. A profile startup check must pass or execution is refused (exit 6).
 This is a trusted-test profile, not the candidate VM/Node permission profile.
-Seatbelt restricts a TCP endpoint, **not a PostgreSQL database name**: a trusted
-test could ignore the fresh URL and choose another database on the same server.
-Use a disposable server and a role unable to access unrelated databases.
+Seatbelt itself restricts a TCP endpoint, **not a PostgreSQL database name**.
+The disposable-server guard and clone-only login add the database identity
+boundary. A tracked ORM URL naming another database must not be usable with the
+run credentials; hardcoded administrative credentials remain caller-trusted
+code and are not a reason to use a shared server.
 On Linux there is **no OS filesystem/network isolation** for this trusted-test
 path. Source bytes, modes, mtimes and file inventory are checked after each run;
 a detected change refuses with exit 4:

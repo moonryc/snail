@@ -149,7 +149,7 @@ fn doctor_postgres_catalog_rights_on_explicit_throwaway_server() {
     let role = format!("snail_doctor_fixture_{}", std::process::id());
     client
         .batch_execute(&format!(
-            "CREATE ROLE {role} LOGIN PASSWORD 'snail_doctor_fixture_only' NOCREATEDB NOSUPERUSER"
+            "CREATE ROLE {role} LOGIN PASSWORD 'snail_doctor_fixture_only' NOCREATEDB NOSUPERUSER; GRANT CONNECT ON DATABASE postgres TO {role}"
         ))
         .unwrap();
     let limited = format!(
@@ -157,7 +157,11 @@ fn doctor_postgres_catalog_rights_on_explicit_throwaway_server() {
         config.get_ports()[0]
     );
     let out = run(dir.path(), &["doctor", "--json", "--pg-url", &limited], "");
-    client.batch_execute(&format!("DROP ROLE {role}")).unwrap();
+    client
+        .batch_execute(&format!(
+            "REVOKE CONNECT ON DATABASE postgres FROM {role}; DROP ROLE {role}"
+        ))
+        .unwrap();
     assert_eq!(out.status.code(), Some(7));
     let checks: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(

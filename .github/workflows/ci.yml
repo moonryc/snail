@@ -73,6 +73,8 @@ jobs:
         with:
           components: clippy, rustfmt
       - run: cargo fetch --locked
+      - name: Restrict CONNECT on the new disposable server
+        run: docker exec -i snail-query-count-pg psql -U postgres -d postgres -v ON_ERROR_STOP=1 < tests/query-count-fixture/provision.sql
       - run: cargo fmt --check
       - run: cargo clippy --locked --offline --all-targets -- -D warnings
       # Seatbelt unit tests belong to the macOS job; Linux exercises SQL here.

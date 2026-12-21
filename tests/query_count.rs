@@ -99,6 +99,13 @@ fn import(root: &Path, url: &str, template: &str) {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // Explicit caller-side fixture provisioning, never a runtime tool action.
+    postgres::Client::connect(url, postgres::NoTls)
+        .unwrap()
+        .batch_execute(&format!(
+            "REVOKE CONNECT ON DATABASE {template} FROM PUBLIC"
+        ))
+        .unwrap();
 }
 fn drop_template(url: &str, template: &str) {
     let mut client = url
@@ -411,4 +418,89 @@ fn query_count_refuses_non_disposable_server_before_test_execution() {
         String::from_utf8_lossy(&out.stderr).contains("not a disposable server: 1 other databases")
     );
     assert!(!root.path().join("run/report.json").exists());
+}
+
+#[test]
+fn query_count_uses_clone_only_unprivileged_login_and_removes_it() {
+    let _lock = server_lock();
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!("SKIP: explicit disposable SNAIL_TEST_PG_URL required");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let repo = fixture(root.path());
+    fs::write(repo.join("role-test.cjs"),r#"
+const assert=require('node:assert/strict');const fs=require('node:fs');const {Client}=require('pg');
+(async()=>{const url=new URL(process.env.DATABASE_URL);assert.match(url.username,/^snail_qc_/);assert.ok(url.password.length>=48);
+const c=new Client({connectionString:url.toString()});await c.connect();try {
+const role=(await c.query('SELECT rolsuper,rolcreatedb,rolcreaterole,rolreplication,rolbypassrls FROM pg_roles WHERE rolname=current_user')).rows[0];
+assert.ok(Object.values(role).every(v=>v===false));
+assert.equal((await c.query("SELECT count(*)::int AS n FROM pg_database WHERE datname<>current_database() AND has_database_privilege(current_user,oid,'CONNECT')")).rows[0].n,0);
+assert.equal((await c.query("SELECT has_parameter_privilege(current_user,'pg_stat_statements.track','SET') AS allowed")).rows[0].allowed,false);
+await c.query('CREATE TABLE role_contract (id integer)');await c.query('INSERT INTO role_contract VALUES (1)');await c.query('DROP TABLE role_contract');
+fs.writeFileSync('.snail-run-role',url.username);
+}finally{await c.end();}})().catch(e=>{console.error(e.message);process.exitCode=1;});
+"#).unwrap();
+    let template = format!("snail_tpl_query_role_{}", std::process::id());
+    import(&root.path().join("setup"), &url, &template);
+    let mut m = manifest(&repo, &template);
+    m["test_command"] = json!(["node", "role-test.cjs"]);
+    m["candidates"] = json!([]);
+    let work = root.path().join("run");
+    let out = run(&work, Some(&url), &m);
+    drop_template(&url, &template);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value =
+        serde_json::from_slice(&fs::read(work.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["variants"][0]["passed"], true);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut names = std::collections::BTreeSet::new();
+    for e in fs::read_dir(&work).unwrap() {
+        let p = e.unwrap().path();
+        if let Ok(role) = fs::read_to_string(p.join(".snail-run-role")) {
+            assert!(names.insert(role.clone()));
+            assert!(
+                !admin
+                    .query_one(
+                        "SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1)",
+                        &[&role]
+                    )
+                    .unwrap()
+                    .get::<_, bool>(0)
+            );
+        }
+    }
+    assert_eq!(names.len(), 2);
+}
+#[test]
+fn query_count_refuses_login_with_connect_to_another_database() {
+    let _lock = server_lock();
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!("SKIP: explicit disposable SNAIL_TEST_PG_URL required");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let repo = fixture(root.path());
+    let template = format!("snail_tpl_query_acl_{}", std::process::id());
+    import(&root.path().join("setup"), &url, &template);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .batch_execute("GRANT CONNECT ON DATABASE postgres TO PUBLIC")
+        .unwrap();
+    let mut m = manifest(&repo, &template);
+    m["candidates"] = json!([]);
+    let out = run(&root.path().join("run"), Some(&url), &m);
+    admin
+        .batch_execute("REVOKE CONNECT ON DATABASE postgres FROM PUBLIC")
+        .unwrap();
+    drop(admin);
+    drop_template(&url, &template);
+    assert_eq!(out.status.code(), Some(6));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("run role has CONNECT on another database")
+    );
 }

@@ -37,6 +37,7 @@ fn loaded(client: &mut Client) -> Result<bool, Error> {
 pub(crate) struct CountDatabase {
     monitor: Option<Client>,
     scratch: Scratch,
+    role: Option<RunRole>,
     dbid: u32,
     statistics_epoch: (i64, String),
     pub url: String,
@@ -89,24 +90,27 @@ impl CountDatabase {
     }
     pub fn create(url: &str, template: &str, options: RunOptions) -> Result<Self, Error> {
         let (config, host) = Self::checked_config(url, template, options)?;
-        let scratch = Scratch::create(config, template, None)?;
+        let role_config = config.clone();
+        let mut scratch = Scratch::create(config, template, None)?;
+        sweep_run_roles(&mut scratch.admin)?;
         let port = scratch.config.get_ports().first().copied().unwrap_or(5432);
         let mut result = Self {
             monitor: None,
             scratch,
+            role: None,
             dbid: 0,
             statistics_epoch: (0, String::new()),
             url: String::new(),
             port,
         };
-        if let Err(error) = result.configure(&host) {
+        if let Err(error) = result.configure(&host, &role_config) {
             // Cleanup failure has precedence over the setup failure, as in SQL.
             result.cleanup()?;
             return Err(error);
         }
         Ok(result)
     }
-    fn configure(&mut self, host: &str) -> Result<(), Error> {
+    fn configure(&mut self, host: &str, role_config: &Config) -> Result<(), Error> {
         self.monitor = Some(
             self.scratch
                 .config
@@ -146,17 +150,32 @@ impl CountDatabase {
             })?
             .get(0);
         let host = if host == "::1" { "[::1]" } else { host };
-        let user = encode(self.scratch.config.get_user().unwrap());
-        let password = self
-            .scratch
-            .config
-            .get_password()
-            .map(|p| format!(":{}", encode_bytes(p)))
-            .unwrap_or_default();
+        self.role = Some(RunRole::create(role_config)?);
+        let role = self.role.as_mut().unwrap();
+        monitor
+            .batch_execute(&format!(
+                "REVOKE CONNECT ON DATABASE {} FROM PUBLIC; GRANT CONNECT ON DATABASE {} TO {}",
+                quote(&self.scratch.name),
+                quote(&self.scratch.name),
+                quote(&role.name)
+            ))
+            .map_err(|_| runtime("cannot restrict clone CONNECT privileges"))?;
+        let schemas=monitor.query("SELECT nspname FROM pg_namespace WHERE nspname NOT LIKE 'pg_%' AND nspname<>'information_schema'",&[])
+            .map_err(|_|runtime("cannot inspect clone schemas"))?;
+        for row in schemas {
+            let schema: String = row.get(0);
+            monitor.batch_execute(&format!("GRANT USAGE,CREATE ON SCHEMA {} TO {}; GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA {} TO {}; GRANT USAGE,SELECT,UPDATE ON ALL SEQUENCES IN SCHEMA {} TO {}",quote(&schema),quote(&role.name),quote(&schema),quote(&role.name),quote(&schema),quote(&role.name)))
+                .map_err(|_|runtime("cannot grant clone-local test privileges"))?;
+        }
+        role.check_connect(self.dbid)?;
         self.url = format!(
-            "postgresql://{user}{password}@{host}:{}/{}?connect_timeout=2",
-            self.port, self.scratch.name
+            "postgresql://{}:{}@{host}:{}/{}?connect_timeout=2",
+            encode(&role.name),
+            role.password,
+            self.port,
+            self.scratch.name
         );
+        disposable_server(&mut self.scratch.admin)?;
         self.reset()
     }
     pub fn reset(&mut self) -> Result<(), Error> {
@@ -223,8 +242,149 @@ impl CountDatabase {
     }
     pub fn cleanup(mut self) -> Result<(), Error> {
         drop(self.monitor.take());
-        self.scratch.cleanup()
+        self.scratch.cleanup()?;
+        if let Some(role) = self.role.as_mut() {
+            role.cleanup()?;
+        }
+        Ok(())
     }
+}
+const ROLE_MARKER: &str = "snail query-count role v1";
+struct RunRole {
+    admin: Client,
+    name: String,
+    password: String,
+    cleaned: bool,
+}
+impl RunRole {
+    fn create(config: &Config) -> Result<Self, Error> {
+        use std::io::Read;
+        let mut bytes = [0u8; 48];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut bytes))
+            .map_err(|_| runtime("operating-system randomness unavailable for test credentials"))?;
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| runtime("role clock unavailable"))?
+            .as_nanos();
+        let name = format!(
+            "snail_qc_{}_{stamp}_{}",
+            std::process::id(),
+            hex(&bytes[..8])
+        );
+        let password = hex(&bytes[16..]);
+        let mut admin = config
+            .connect(NoTls)
+            .map_err(|_| runtime("cannot connect for test-role administration"))?;
+        admin
+            .batch_execute("SET statement_timeout='2s'; SET lock_timeout='500ms'")
+            .map_err(|_| runtime("cannot configure test-role administration"))?;
+        admin.batch_execute(&format!("CREATE ROLE {} LOGIN PASSWORD '{}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT",quote(&name),password))
+            .map_err(|_|runtime("cannot create restricted query-count LOGIN role; CREATEROLE is required"))?;
+        let mut role = Self {
+            admin,
+            name,
+            password,
+            cleaned: false,
+        };
+        let owner: u32 = role
+            .admin
+            .query_one("SELECT current_user::regrole::oid", &[])
+            .map_err(|_| runtime("cannot identify test-role administrator"))?
+            .get(0);
+        role.admin
+            .batch_execute(&format!(
+                "COMMENT ON ROLE {} IS '{ROLE_MARKER} owner {owner}'",
+                quote(&role.name)
+            ))
+            .map_err(|_| runtime("cannot mark query-count role for cleanup"))?;
+        let version: i32 = role
+            .admin
+            .query_one("SELECT current_setting('server_version_num')::integer", &[])
+            .map_err(|_| runtime("cannot inspect statistics parameter privileges"))?
+            .get(0);
+        let unsafe_parameter = if version >= 150000 {
+            role.admin
+                .query_one(
+                    "SELECT has_parameter_privilege($1,'pg_stat_statements.track','SET')",
+                    &[&role.name],
+                )
+                .map_err(|_| runtime("cannot inspect statistics parameter privileges"))?
+                .get::<_, bool>(0)
+        } else {
+            role.admin.query_one("SELECT context<>'superuser' FROM pg_settings WHERE name='pg_stat_statements.track'",&[])
+                .map_err(|_|runtime("cannot inspect statistics parameter context"))?.get::<_,bool>(0)
+        };
+        if unsafe_parameter {
+            return Err(runtime(
+                "run role can change pg_stat_statements.track; query count not trustworthy",
+            ));
+        }
+        Ok(role)
+    }
+    fn check_connect(&mut self, clone: u32) -> Result<(), Error> {
+        let other:bool=self.admin.query_one("SELECT EXISTS(SELECT 1 FROM pg_database WHERE oid<>$2 AND has_database_privilege($1,oid,'CONNECT'))",&[&self.name,&clone])
+            .map_err(|_|runtime("cannot inspect test-role CONNECT privileges"))?.get(0);
+        if other {
+            return Err(runtime(
+                "run role has CONNECT on another database; provision a disposable server with restricted CONNECT grants",
+            ));
+        }
+        Ok(())
+    }
+    fn cleanup(&mut self) -> Result<(), Error> {
+        if !self.cleaned {
+            self.admin.batch_execute(&format!("DROP ROLE {}",quote(&self.name)))
+            .map_err(|_|runtime("query-count role cleanup failed; remove the restricted role after resolving dependencies"))?;
+            self.cleaned = true;
+        }
+        Ok(())
+    }
+}
+impl Drop for RunRole {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+fn sweep_run_roles(admin: &mut Client) -> Result<(), Error> {
+    let owner: u32 = admin
+        .query_one("SELECT current_user::regrole::oid", &[])
+        .map_err(|_| runtime("cannot identify stale-role administrator"))?
+        .get(0);
+    let marker = format!("{ROLE_MARKER} owner {owner}");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| runtime("stale-role clock unavailable"))?
+        .as_nanos();
+    let rows=admin.query("SELECT rolname FROM pg_roles r WHERE shobj_description(oid,'pg_authid')=$1 AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolreplication AND NOT rolbypassrls AND NOT EXISTS(SELECT 1 FROM pg_stat_activity a WHERE a.usesysid=r.oid)",&[&marker])
+        .map_err(|_|runtime("cannot inspect stale query-count roles"))?;
+    for row in rows {
+        let name: String = row.get(0);
+        let Some(tail) = name.strip_prefix("snail_qc_") else {
+            continue;
+        };
+        let parts: Vec<_> = tail.split('_').collect();
+        if parts.len() != 3
+            || parts[0].parse::<u32>().is_err()
+            || parts[2].len() != 16
+            || !parts[2].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        if parts[1]
+            .parse::<u128>()
+            .ok()
+            .and_then(|stamp| now.checked_sub(stamp))
+            .is_some_and(|age| age > 3_600_000_000_000)
+        {
+            check_interrupted()?;
+            admin
+                .batch_execute(&format!("DROP ROLE {}", quote(&name)))
+                .map_err(|_| runtime("stale query-count role cleanup blocked by dependencies"))?;
+        }
+    }
+    Ok(())
 }
 fn tool_clone(name: &str) -> bool {
     let Some(tail) = name

@@ -269,3 +269,19 @@ PostgreSQL containers were stopped after an independent fixture replay.
 | broken | 1, 1 | 0, 0 | 0, 0 | 0, 0 | test failed |
 | rows | 0, 0 | 3, 3 | 110, 110 | 3, 3 | row-growth guard |
 | unstable | 0, 0 | 2, 3 | 10, 11 | 2, 3 | nondeterministic query count |
+
+## Disposable-server and clone-login contracts
+
+`tests/query_count.rs` now serializes its server-wide fixture changes. A new
+unrelated-database contract failed before the guard (exit 0 instead of 6), then
+passed in 1.08 s. The clone-only LOGIN audit failed against the old administrator
+URL, then passed in 2.00 s; the PUBLIC CONNECT refusal likewise failed before
+(exit 0 instead of 6), then passed in 1.38 s. Audits inspect role flags,
+`has_database_privilege`, parameter SET permission, fresh credentials, clone-local
+DDL and role deletion; no sandbox-escape tests are used.
+
+The fixture administrator explicitly applies `tests/query-count-fixture/provision.sql`
+to its **new disposable server** and revokes PUBLIC CONNECT on each imported
+fixture template. The evaluator never changes CONNECT on system/template/other
+databases. The ordinary-role doctor fixture explicitly grants/revokes its own
+CONNECT permission, rather than relying on PUBLIC.
