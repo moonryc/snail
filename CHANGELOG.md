@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.0
 
 - Fail CI on required test skips/ignored tests; allow only exact, explained
   database exemptions in the macOS job, with zero-skip PostgreSQL coverage.
