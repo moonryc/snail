@@ -29,4 +29,4 @@ Full docs: [Quick start](../README.md), [manifest](manifest.md), [SQL](sql.md), 
 More: [exit codes](exit-codes.md), [execution and limits](execution.md), [reports](report.md), [cache](cache.md), [adoption](adoption.md).
 
 ## When to use
-<!-- WHEN-TO-USE: pending the owner's decision; filled in before merge -->
+Run snail on performance-sensitive TS/JS/SQL you write or change: loops over large data, large or frequent queries, and code a review flagged as slow. Also run it when the owner asks for speed. Skip it for other code.
