@@ -888,3 +888,34 @@ fn parallel_query_count_runs_publish_restricted_clones_before_connect_checks() {
         assert_eq!(report["scratch_cleaned"], true);
     }
 }
+
+#[test]
+fn dependency_links_do_not_consume_the_repository_copy_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("node_modules")).unwrap();
+    fs::write(repo.join("src/load.cjs"), "function load() { return []; }\n").unwrap();
+    fs::write(repo.join("test.cjs"), "require('./src/load.cjs');\n").unwrap();
+    // Sparse data is a size contract, not a large memory/disk workload.
+    fs::File::create(repo.join("node_modules/large.dat")).unwrap().set_len(513 * 1024 * 1024).unwrap();
+    assert!(Command::new("git").args(["init", "-q"]).arg(&repo).status().unwrap().success());
+    let mut m = manifest(&repo, "snail_tpl_unused");
+    m["code_file"] = json!({"path":"src/load.cjs","start_line":1,"end_line":1});
+    m["candidates"] = json!([]);
+    let out = run(&root.path().join("default-link"), None, &m);
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("requires --pg-url"));
+    fs::create_dir(repo.join("vendor")).unwrap();
+    fs::File::create(repo.join("vendor/large.dat")).unwrap().set_len(513 * 1024 * 1024).unwrap();
+    m["link_readonly"] = json!(["vendor"]);
+    let out = run(&root.path().join("explicit-link"), None, &m);
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+    for path in ["src", "src/deps"] {
+        fs::create_dir_all(repo.join(path)).unwrap();
+        m["link_readonly"] = json!([path]);
+        let out = run(&root.path().join(path.replace('/', "-")), None, &m);
+        assert_eq!(out.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("code_file"));
+    }
+}

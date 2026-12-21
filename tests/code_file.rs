@@ -488,3 +488,44 @@ fn special_markers_inside_strings_templates_and_html_markers_in_comments_are_all
         .is_ok()
     );
 }
+
+#[test]
+fn exported_and_single_method_ranges_resolve_to_inner_declarations() {
+    let dir = tempfile::tempdir().unwrap();
+    for text in [
+        "export function f(x: number) { return x * 2; }\n",
+        "export const f = (x: number) => x * 2;\n",
+        "export default function(x: number) { return x * 2; }\n",
+        "export async function f(x: number) { return x * 2; }\n",
+    ] {
+        fs::write(dir.path().join("source.ts"), text).unwrap();
+        let p = snail::manifest::parse_with_base(manifest("source.ts", 1, 1).to_string().as_bytes(), dir.path()).unwrap();
+        assert!(!p.manifest.original.code.contains("export"));
+        assert!(p.manifest.original.code.contains("f"));
+        assert_eq!(p.code_files[0].file_hash, format!("{:x}", Sha256::digest(text.as_bytes())));
+    }
+    for method in [
+        "f(x: number) { return x * 2; }",
+        "static f(x: number) { return x * 2; }",
+        "async f(x: number) { return x * 2; }",
+        "static async f(x: number) { return x * 2; }",
+        "get f() { return 2; }",
+        "set f(x: number) { void x; }",
+    ] {
+        let text = format!("export class C {{\n  {method}\n  other() {{ return 1; }}\n}}\n");
+        fs::write(dir.path().join("source.ts"), &text).unwrap();
+        let p = snail::manifest::parse_with_base(manifest("source.ts", 2, 2).to_string().as_bytes(), dir.path()).unwrap();
+        assert!(p.manifest.original.code.contains("function f("), "{}", p.manifest.original.code);
+        assert!(!p.manifest.original.code.contains("other"));
+        assert_eq!(p.code_files[0].start_line, 2);
+    }
+    for (text, start, end) in [
+        ("class C {\n f() {}\n g() {}\n}\n", 2, 3),
+        ("class C {\n @decorate\n f() {}\n}\n", 2, 2),
+        ("const obj = {\n f() {}\n};\n", 2, 2),
+        ("function outer() {\n f() {}\n}\n", 2, 2),
+    ] {
+        fs::write(dir.path().join("source.ts"), text).unwrap();
+        assert!(snail::manifest::parse_with_base(manifest("source.ts", start, end).to_string().as_bytes(), dir.path()).is_err(), "{text}");
+    }
+}
