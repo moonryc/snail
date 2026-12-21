@@ -3269,6 +3269,56 @@ fn evaluate_queries(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn adoption_state_rechecks_restrictions_while_locked() {
+        let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+            eprintln!("SKIP locked adoption contract: disposable server URL unset");
+            return;
+        };
+        let name = format!("adopt_recheck_{}", std::process::id());
+        let locked = format!("{name}_lock");
+        let mut a = Client::connect(&url, NoTls).unwrap();
+        a.batch_execute(&format!("CREATE DATABASE {name} TEMPLATE template0"))
+            .unwrap();
+        struct Cleanup {
+            url: String,
+            name: String,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Ok(mut a) = Client::connect(&self.url, NoTls) {
+                    let _ = a.batch_execute(&format!("DROP DATABASE {}", self.name));
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            url,
+            name: name.clone(),
+        };
+        assert!(adoption_state(&mut a, &name).is_ok());
+        for (setting, reason) in [
+            ("IS_TEMPLATE true", "datistemplate=true"),
+            ("ALLOW_CONNECTIONS false", "datallowconn=false"),
+            ("COMMENT", "existing comment"),
+        ] {
+            let mut tx = a.transaction().unwrap();
+            tx.batch_execute(&format!(
+                "ALTER DATABASE {name} RENAME TO {locked}; ALTER DATABASE {locked} RENAME TO {name}"
+            ))
+            .unwrap();
+            let sql = if setting == "COMMENT" {
+                format!("COMMENT ON DATABASE {name} IS 'existing fixture description'")
+            } else {
+                format!("ALTER DATABASE {name} {setting}")
+            };
+            tx.batch_execute(&sql).unwrap();
+            let e = adoption_state(&mut tx, &name).unwrap_err();
+            assert!(e.to_string().contains(reason), "{e}");
+            tx.rollback().unwrap();
+        }
+        assert!(adoption_state(&mut a, &name).is_ok());
+    }
+
+    #[test]
     fn final_sql_interval_matches_the_sampling_interval() {
         let mut data: Vec<f64> = (0..28).map(|i| 1000.0 + f64::from(i)).collect();
         data[27] = 2000.0;

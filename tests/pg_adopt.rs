@@ -250,3 +250,59 @@ fn adoption_never_discovers_a_database_on_another_server() {
     refused(adopt(&url, &name), "does not exist on the --pg-url server");
     assert_eq!(marker(&mut remote, &name), None);
 }
+
+fn restricted_database_is_unchanged(suffix: &str, setting: &str, reason: &str) {
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!("SKIP adoption restriction contract: disposable server URL unset");
+        return;
+    };
+    let mut a = Client::connect(&url, NoTls).unwrap();
+    let mut cleanup = Resources::new(&url);
+    let name = format!("adopt_{suffix}_{}", std::process::id());
+    cleanup.database(&mut a, &name);
+    a.batch_execute(&setting.replace("$DATABASE", &name))
+        .unwrap();
+    let state = |a: &mut Client| {
+        let row=a.query_one("SELECT oid::text, datistemplate, datallowconn, pg_catalog.shobj_description(oid,'pg_database') FROM pg_catalog.pg_database WHERE datname=$1",&[&name]).unwrap();
+        (
+            row.get::<_, String>(0),
+            row.get::<_, bool>(1),
+            row.get::<_, bool>(2),
+            row.get::<_, Option<String>>(3),
+        )
+    };
+    let before = state(&mut a);
+    let out = adopt(&url, &name);
+    let after = state(&mut a);
+    // Restore fixture flags before assertions so cleanup also works on failure.
+    a.batch_execute(&format!(
+        "ALTER DATABASE {name} IS_TEMPLATE false ALLOW_CONNECTIONS true"
+    ))
+    .unwrap();
+    refused(out, reason);
+    assert_eq!(after, before);
+}
+#[test]
+fn adoption_refuses_a_postgresql_template_without_changes() {
+    restricted_database_is_unchanged(
+        "template",
+        "ALTER DATABASE $DATABASE IS_TEMPLATE true",
+        "datistemplate=true",
+    );
+}
+#[test]
+fn adoption_refuses_disabled_connections_without_changes() {
+    restricted_database_is_unchanged(
+        "disabled",
+        "ALTER DATABASE $DATABASE ALLOW_CONNECTIONS false",
+        "datallowconn=false",
+    );
+}
+#[test]
+fn adoption_refuses_an_existing_description_without_changes() {
+    restricted_database_is_unchanged(
+        "described",
+        "COMMENT ON DATABASE $DATABASE IS 'existing fixture description'",
+        "existing comment",
+    );
+}

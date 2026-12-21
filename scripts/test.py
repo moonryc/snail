@@ -75,6 +75,12 @@ def failure_diagnostics(text):
                            for c in report.get("candidates", [])]}, separators=(",", ":")))
     return lines
 
+def test_counts(text):
+    """Passed/failed/ignored/self-skipped counts from captured libtest output."""
+    matches = re.findall(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored", text)
+    counts = tuple(map(int, matches[-1])) if matches else (0, 0, 0)
+    return (*counts, 0)
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--group", help="only this Cargo test target (development)")
