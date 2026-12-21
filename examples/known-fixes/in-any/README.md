@@ -6,7 +6,7 @@ Expected winner: `kf:in-any` (measured, not hard-coded). The original expands an
 
 Counterexample: skip.json makes the array itself nullable. IN over unnest(NULL) is false whereas ANY(NULL) is NULL, so it must skip rather than deliberately change semantics.
 
-Run with `--workdir /tmp/snail-in-any --mode quick` and stdin from
+Run with `--workdir ./.snail-work/in-any --mode quick` and stdin from
 `examples/known-fixes/in-any/manifest.json`, following
 [the setup instructions](../../README.md). For the counterexample use `skip.json`
 and inspect the corresponding rule's explicit `skipped: ...` reason.

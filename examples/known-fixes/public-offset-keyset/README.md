@@ -4,26 +4,30 @@ Self-written public SQL example using synthetic event timestamps and identifiers
 
 ## Setup and run
 
-Use an unused local port for a disposable PostgreSQL 18 container (this example uses `55439`):
+Run these commands from the repository root.
+
+Use your own disposable PostgreSQL 18 container, bound only to localhost:
 
 ```sh
 DOCKER=${DOCKER:-docker}
-$DOCKER run --rm -d --name snail-examples -p 127.0.0.1:55439:5432 \
+CONTAINER_NAME="snail-example-$$"
+$DOCKER inspect "$CONTAINER_NAME" >/dev/null 2>&1 && { echo "$CONTAINER_NAME already exists; pick another name/port" >&2; exit 1; }
+$DOCKER run --rm -d --name "$CONTAINER_NAME" -p 127.0.0.1:55440:5432 \
   -e POSTGRES_PASSWORD=fixture_only postgres:18-bookworm
-export SNAIL_PG_URL=postgres://postgres:fixture_only@127.0.0.1:55439/postgres
+export SNAIL_PG_URL=postgres://postgres:fixture_only@127.0.0.1:55440/postgres
 for attempt in $(seq 1 60); do
-  if $DOCKER exec snail-examples pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then break; fi
-  if [ "$attempt" -eq 60 ]; then echo "PostgreSQL did not become ready within 60 seconds" >&2; exit 1; fi
+  if $DOCKER exec "$CONTAINER_NAME" pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then break; fi
+  if [ "$attempt" -eq 60 ]; then echo "PostgreSQL did not become ready after 60 attempts" >&2; exit 1; fi
   sleep 1
 done
-./target/release/snail --workdir /tmp/snail-public-offset --pg-url "$SNAIL_PG_URL" \
+./target/release/snail --workdir ./.snail-work/public-offset-keyset --pg-url "$SNAIL_PG_URL" \
   pg-template --template snail_tpl_public_offset --from examples/known-fixes/public-offset-keyset/fixture.sql
-$DOCKER exec snail-examples psql -U postgres -d snail_tpl_public_offset \
+$DOCKER exec "$CONTAINER_NAME" psql -U postgres -d snail_tpl_public_offset \
   -c 'VACUUM ANALYZE events'
-./target/release/snail --workdir /tmp/snail-public-offset --mode quick \
+./target/release/snail --workdir ./.snail-work/public-offset-keyset --mode quick \
   --pg-url "$SNAIL_PG_URL" < examples/known-fixes/public-offset-keyset/manifest.json
-$DOCKER stop snail-examples
-rm -rf /tmp/snail-public-offset
+$DOCKER stop "$CONTAINER_NAME"
+rm -rf ./.snail-work/public-offset-keyset
 ```
 
 Expected winner: `rewrite`, when measured. The baseline counts earlier `(ts,id)` keys and then applies OFFSET; the alternative directly seeks from the supplied complete composite cursor. Its intentionally wrong sibling checks only `ts`, losing the ID tie-breaker and therefore must fail equality.

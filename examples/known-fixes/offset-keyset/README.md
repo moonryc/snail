@@ -6,7 +6,7 @@ Expected winner: `kf:offset-keyset` (measured, not hard-coded). A real unique NO
 
 Counterexample: skip.json orders by a repeated payload, not the declared unique key. It must skip. A false unique declaration also fails database index verification in tests.
 
-Run with `--workdir /tmp/snail-offset-keyset --mode quick` and stdin from
+Run with `--workdir ./.snail-work/offset-keyset --mode quick` and stdin from
 `examples/known-fixes/offset-keyset/manifest.json`, following
 [the setup instructions](../../README.md). For the counterexample use `skip.json`
 and inspect the corresponding rule's explicit `skipped: ...` reason.

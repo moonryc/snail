@@ -20,7 +20,7 @@ correctness check, every timed output check and post-timing checks before select
 
 `snail init --lang ts` (or `sql`) prints a strict manifest scaffold. Add
 `--code-file source.ts --lines 10-16` for an existing function, or
-`--workdir ./run init --lang ts --out manifest.json` to write inside the workdir.
+`--workdir ./.snail-work/run init --lang ts --out manifest.json` to write inside the workdir.
 See [init scaffolds](docs/init.md).
 
 Manifests can reference read-only `code_file` line ranges; use `--manifest FILE`
@@ -33,6 +33,8 @@ changing databases. A local metadata-only usage journal is enabled; disable with
 
 ## Quick start
 
+Run these commands from the repository root.
+
 Requires Rust's populated dependency cache; TS/JS also requires macOS and official
 Node 24+. No runtime installs or downloads.
 
@@ -40,18 +42,18 @@ Node 24+. No runtime installs or downloads.
 cargo fetch --locked             # once, build-time only
 cargo build --locked --offline
 # TypeScript (function entry, deterministic typed inputs):
-./target/debug/snail --workdir ./run-ts --mode quick < tests/fixtures/full.json
+./target/debug/snail --workdir ./.snail-work/run-ts --mode quick < tests/fixtures/full.json
 # PostgreSQL: use your own dedicated local throwaway server; see docs/sql.md.
-export PG_URL=postgres://postgres:snail_fixture_only@localhost:55432/postgres
-./target/debug/snail --workdir ./run-sql --pg-url "$PG_URL" pg-template \
+export PG_URL=postgres://postgres:snail_fixture_only@127.0.0.1:55440/postgres
+./target/debug/snail --workdir ./.snail-work/run-sql --pg-url "$PG_URL" pg-template \
   --template snail_tpl_known_fixes \
   --from examples/known-fixes/offset-keyset/fixture.sql
-./target/debug/snail --workdir ./run-sql --mode quick --pg-url "$PG_URL" \
+./target/debug/snail --workdir ./.snail-work/run-sql --mode quick --pg-url "$PG_URL" \
   < examples/known-fixes/in-any/manifest.json
 ```
 
 Stdout is winning code only (or the unchanged original). Reports go to
-`run-ts/report.json` and `run-sql/report.json`; `--report nested/result.json`
+`.snail-work/run-ts/report.json` and `.snail-work/run-sql/report.json`; `--report nested/result.json`
 is relative to the workdir. Exit codes: **0** success (including original retained),
 **2** usage, **3** invalid manifest, **4** unsupported, **5** reserved/no candidate,
 **6** runtime unavailable, **70** internal/report failure; signals use 130/143.
@@ -66,8 +68,8 @@ limits and empirical-correctness caveats before submitting untrusted code.
 # Once, populate Cargo's dependency cache (build-time only):
 cargo fetch --locked
 cargo build --locked --offline
-./target/debug/snail --workdir ./run --report report.json --mode quick < tests/fixtures/full.json
-# stdout: winning code only; details: ./run/report.json (NOT ./run/run/report.json)
+./target/debug/snail --workdir ./.snail-work/run --report report.json --mode quick < tests/fixtures/full.json
+# stdout: winning code only; details: ./.snail-work/run/report.json (NOT ./.snail-work/run/run/report.json)
 ```
 
 For JS/TS, `--mode quick` has a ten-second total wall budget (eight seconds for evaluation,
@@ -76,9 +78,9 @@ two reserved for cleanup/report/output) and three exploratory samples targeting
 complete measurements retained. Incomplete correctness checks always retain the
 original; checks are never reduced to fit. Default `precise` uses adaptive 8–128
 samples targeting 20 ms and a sixty-second cap. See [cache policy](docs/cache.md).
-`--report <FILE>` is relative to workdir, not cwd: use `--workdir ./run
---report report.json` for `./run/report.json` (not `--report ./run/report.json`,
-which would write `./run/run/report.json`). It must stay inside workdir. No code is emitted until the atomic
+`--report <FILE>` is relative to workdir, not cwd: use `--workdir ./.snail-work/run
+--report report.json` for `./.snail-work/run/report.json` (not `--report ./.snail-work/run/report.json`,
+which would write `./.snail-work/run/.snail-work/run/report.json`). It must stay inside workdir. No code is emitted until the atomic
 report is complete. Retaining the original is exit 0, including failed candidates;
 the report explains what was checked, failed, skipped, or incomplete.
 SQL uses the same quick evaluation budget, but separately bounded scratch DROP
@@ -98,6 +100,7 @@ see the [type grammar](docs/manifest.md#type-description-grammar).
 
 - [Known-fix proposals and readable mismatch diagnostics](docs/known-fixes.md)
 - [Public examples](examples/README.md)
+- [Agent guide](docs/agent-guide.md)
 - [Manifest/schema, examples, selection rule](docs/manifest.md)
 - [Execution, sandbox, tests, equality, timing, repository checks, limitations](docs/execution.md)
 - [PostgreSQL setup, manifest, safety, equality and timing](docs/sql.md)
