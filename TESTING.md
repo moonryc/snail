@@ -253,3 +253,19 @@ assertion includes the new check. The other failure was the existing explicit
 mismatch. Dedicated immutable test servers disable autovacuum at startup; no
 production idleness checks, timeouts or connection guards are relaxed. The CI
 query-count server uses the same fixture-only startup setting.
+
+Final full gate: **282 discovered, 282 passed, 0 failed, 0 ignored, 0 skipped**
+in **270.942 s** (7 Python accounting contracts, 113 Rust unit tests, 162 Rust
+integration contracts; doctests also pass). The query-count group passed 4/4 in
+8.280 s. `cargo fmt --check`, `cargo clippy --locked --offline --all-targets --
+-D warnings`, and `cargo build --locked --offline` pass. Both dedicated
+PostgreSQL containers were stopped after an independent fixture replay.
+
+| Variant | Test exits (two repeats) | Calls | Rows | Distinct statements | Selection |
+|---|---|---|---|---|---|
+| original | 0, 0 | 6, 6 | 10, 10 | 2, 2 | baseline |
+| batch | 0, 0 | 2, 2 | 10, 10 | 2, 2 | winner |
+| tie | 0, 0 | 2, 2 | 10, 10 | 2, 2 | later manifest tie |
+| broken | 1, 1 | 0, 0 | 0, 0 | 0, 0 | test failed |
+| rows | 0, 0 | 3, 3 | 110, 110 | 3, 3 | row-growth guard |
+| unstable | 0, 0 | 2, 3 | 10, 11 | 2, 3 | nondeterministic query count |
