@@ -69,7 +69,7 @@ fn doctor_reports_bad_storage_and_optional_database_without_secrets() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(!text.contains("SECRET_URL_SENTINEL"));
     let checks: Vec<Value> = serde_json::from_str(&text).unwrap();
-    assert_eq!(checks.len(), 7);
+    assert_eq!(checks.len(), 8);
     for name in ["workdir_write", "postgres_reach", "postgres_createdb"] {
         assert_eq!(
             checks.iter().find(|v| v["check"] == name).unwrap()["status"],
@@ -160,6 +160,13 @@ fn doctor_postgres_catalog_rights_on_explicit_throwaway_server() {
     client.batch_execute(&format!("DROP ROLE {role}")).unwrap();
     assert_eq!(out.status.code(), Some(7));
     let checks: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        checks
+            .iter()
+            .find(|v| v["check"] == "pg_stat_statements")
+            .unwrap()["status"],
+        "ok"
+    );
     assert_eq!(
         checks
             .iter()

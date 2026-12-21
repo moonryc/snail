@@ -242,3 +242,14 @@ real-server contracts pass in 8.88 s, including a child process killed with its
 test group, whole-file lexical refusal and copy-confined npm executable links.
 Statistics observation now refuses evictions/global resets and leftover sessions;
 setup-error cleanup uses the ordinary explicit cleanup path.
+
+First complete query-count gate: **282 discovered, 279 passed, 3 failed, 0
+ignored/skipped**, 266.724 s. The query-count group itself passed 4/4 in 8.239 s.
+Two doctor contracts exposed the added structured check and ordinary-role
+visibility of `shared_preload_libraries`; doctor now checks the extension's
+registered GUC without requiring settings-read privileges, and the structure
+assertion includes the new check. The other failure was the existing explicit
+`template has open connections` refusal during fixture import, not a candidate
+mismatch. Dedicated immutable test servers disable autovacuum at startup; no
+production idleness checks, timeouts or connection guards are relaxed. The CI
+query-count server uses the same fixture-only startup setting.

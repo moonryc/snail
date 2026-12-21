@@ -21,13 +21,17 @@ pub fn statements_loaded(url: &str, allow_remote_plaintext: bool) -> Result<bool
     loaded(&mut client)
 }
 fn loaded(client: &mut Client) -> Result<bool, Error> {
-    let text: String = client
-        .query_one("SHOW shared_preload_libraries", &[])
+    // The shared_preload_libraries value itself is hidden from ordinary roles.
+    // The extension registers this GUC in every backend when preloaded; checking
+    // for it works without granting doctor pg_read_all_settings privileges.
+    let present: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name='pg_stat_statements.track')",
+            &[],
+        )
         .map_err(|_| runtime("cannot inspect pg_stat_statements preload"))?
         .get(0);
-    Ok(text
-        .split(',')
-        .any(|s| s.trim().trim_matches('"') == "pg_stat_statements"))
+    Ok(present)
 }
 
 pub(crate) struct CountDatabase {
