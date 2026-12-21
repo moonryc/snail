@@ -762,3 +762,42 @@ fn method_receivers_are_refused_in_sources_and_candidates() {
         );
     }
 }
+
+#[test]
+fn method_context_references_include_interpolation_code_and_class_names() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/method-context");
+    for (name, reason) in [("template", "method uses this/super: not supported yet"), ("class", "method references its class: not supported yet")] {
+        let input = fs::read(fixture.join(format!("{name}.json"))).unwrap();
+        let parsed = snail::manifest::parse_with_base(&input, &fixture);
+        assert!(parsed.is_err(), "{name} context must not be lost by extraction");
+        assert!(parsed.err().unwrap().to_string().contains(reason));
+    }
+    let root = tempfile::tempdir().unwrap();
+    for (source, reason) in [
+        (r#"f(x) { return `outer${`inner${this.x}`}`; }"#, "method uses this/super: not supported yet"),
+        (r#"f(x) { return `${super.f(x)}`; }"#, "method uses this/super: not supported yet"),
+        (r#"static f(x) { return `outer${`inner${Pricing.rate}`}`; }"#, "method references its class: not supported yet"),
+        (r#"static f(x) { return Pr\u0069cing.rate; }"#, "method references its class: not supported yet"),
+        ("static f(x) { return \u{00a0}Pricing.rate; }", "method references its class: not supported yet"),
+    ] {
+        fs::write(root.path().join("svc.js"), format!("class Pricing extends Base {{\n {source}\n}}\n")).unwrap();
+        let m = manifest("svc.js", 2, 2);
+        let parsed = snail::manifest::parse_with_base(m.to_string().as_bytes(), root.path());
+        assert!(parsed.is_err(), "{source}");
+        assert!(parsed.err().unwrap().to_string().contains(reason), "{source}");
+    }
+    for source in [r#"f(x) { return `this super Pricing ${x}`; }"#, r#"f(x) { return `\${this.x}`; }"#] {
+        fs::write(root.path().join("svc.js"), format!("class Pricing {{\n {source}\n}}\n")).unwrap();
+        let mut m = manifest("svc.js", 2, 2);
+        assert!(snail::manifest::parse_with_base(m.to_string().as_bytes(), root.path()).is_ok());
+        for (candidate, reason) in [
+            (r#"function f(x) { return `${this.x}`; }"#, "method uses this/super: not supported yet"),
+            (r#"function f(x) { return `outer${`inner${Pricing.rate}`}`; }"#, "method references its class: not supported yet"),
+        ] {
+            m["candidates"] = json!([{"id":"context","source":"agent","code":candidate}]);
+            let parsed = snail::manifest::parse_with_base(m.to_string().as_bytes(), root.path());
+            assert!(parsed.is_err());
+            assert!(parsed.err().unwrap().to_string().contains(reason));
+        }
+    }
+}

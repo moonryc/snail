@@ -1184,3 +1184,20 @@ fn originals_that_fail_every_checked_input_never_admit_a_winner() {
         );
     }
 }
+
+#[test]
+fn any_unresolved_original_name_refuses_comparison() {
+    for code in [
+        "function f(x) { if(x < 0) return missingRate; return x; }",
+        "async function f(x) { if(x < 0) return missingRate; return x; }",
+        "function f(x) { if(x < 0) throw new ReferenceError('x'.repeat(5000)); return x; }",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut input = manifest(code, &[code], json!([{"type":"number"}]));
+        input["inputs"]["cases"] = json!([{"args":[-1]},{"args":[1]}]);
+        let (_, report) = run(root.path(), &input);
+        assert_eq!(report["decision"]["winner"], "original");
+        assert_eq!(report["decision"]["reason"], "original has an unresolved name: the measured context is incomplete");
+        assert_eq!(report["candidates"][0]["measurements"]["timed_calls_checked"], 0);
+    }
+}
