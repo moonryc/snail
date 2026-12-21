@@ -6,7 +6,7 @@ Expected winner: `kf:batch-mock` (measured, not hard-coded). The declared batch 
 
 Counterexample: skip.json removes the batch declaration: no implicit batch implementation is invented.
 
-Run with `--workdir /tmp/snail-batch-mock --mode quick` and stdin from
+Run with `--workdir ./.snail-work/batch-mock --mode quick` and stdin from
 `examples/known-fixes/batch-mock/manifest.json`, following
 [the setup instructions](../../README.md). For the counterexample use `skip.json`
 and inspect the corresponding rule's explicit `skipped: ...` reason.

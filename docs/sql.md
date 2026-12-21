@@ -8,6 +8,8 @@ server(s) explicitly named in `--pg-url`.
 
 ## Template provisioning and lifecycle
 
+Run these commands from the repository root.
+
 Use a **dedicated LOGIN CREATEDB role without superuser** for both import and
 execution, owning only its tool-only templates/clones. For example, an
 administrator can provision `CREATE ROLE snail LOGIN CREATEDB NOSUPERUSER
@@ -28,24 +30,35 @@ TLS support is deferred. URLs/passwords are
 not included in reports or connection errors. Command-line arguments may still
 be visible to other local processes; protect your host and credentials.
 
+Port 55440 must be free; for parallel runs use another host port and the matching URL.
+
 ```sh
+(
 # Only if YOU want a local throwaway test server (not done by snail):
-docker run --rm -d --name snail-pg-test -p 55432:5432 \
+CONTAINER_NAME="snail-example-$$"
+docker inspect "$CONTAINER_NAME" >/dev/null 2>&1 && { echo "$CONTAINER_NAME already exists; pick another name/port" >&2; exit 1; }
+docker run --rm -d --name "$CONTAINER_NAME" -p 127.0.0.1:55440:5432 \
   -e POSTGRES_PASSWORD=snail_fixture_only postgres:18-bookworm \
-  -c shared_preload_libraries=pg_stat_statements
-export PG_URL=postgres://postgres:snail_fixture_only@localhost:55432/postgres
+  -c shared_preload_libraries=pg_stat_statements || exit 1
+trap 'docker stop "$CONTAINER_NAME" >/dev/null 2>&1' EXIT
+for attempt in $(seq 1 60); do
+  if docker exec "$CONTAINER_NAME" pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then break; fi
+  if [ "$attempt" -eq 60 ]; then echo "PostgreSQL did not become ready after 60 attempts" >&2; exit 1; fi
+  sleep 1
+done
+export PG_URL=postgres://postgres:snail_fixture_only@127.0.0.1:55440/postgres
 
 # Explicit, once per data revision. Only trusted, transaction-compatible plain
 # SQL is accepted: CREATE TABLE / INSERT / COPY-less SQL data scripts, optional
 # DROP TABLE IF EXISTS for refresh. Not psql \commands or pg_restore archives.
-snail --workdir ./run --pg-url "$PG_URL" pg-template \
-  --template snail_tpl_orders --from ./public-fixture.sql
+snail --workdir ./.snail-work/run --pg-url "$PG_URL" pg-template \
+  --template snail_tpl_known_fixes --from examples/known-fixes/offset-keyset/fixture.sql
 
-snail --workdir ./run --report report.json --mode quick \
-  --pg-url "$PG_URL" < orders-candidates.json
-# stdout: SQL only; report: ./run/report.json
-# When you are finished with your throwaway test server:
-docker stop snail-pg-test
+snail --workdir ./.snail-work/run --report report.json --mode quick \
+  --pg-url "$PG_URL" < examples/known-fixes/offset-keyset/manifest.json
+# stdout: SQL only; report: ./.snail-work/run/report.json
+
+)
 ```
 
 The import subcommand creates only `snail_tpl_<name>` (lowercase ASCII letters,
@@ -366,7 +379,7 @@ Increasing the ceiling does not change row/byte/time or candidate-count bounds.
 ## Explicit adoption of existing templates
 
 ```sh
-snail --workdir ./run --pg-url "$PG_URL" pg-template --adopt archive_fixture
+snail --workdir ./.snail-work/run --pg-url "$PG_URL" pg-template --adopt archive_fixture
 ```
 
 `--adopt NAME` is an alternative to `--template NAME --from FILE`, never combined

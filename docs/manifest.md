@@ -16,15 +16,15 @@ fallback type inference need no migration. Execution has separate safety limits
 (exit 4). Step 3 adds the strict optional `postgres` section and SQL execution;
 SQL now requires that section at evaluation plus `--pg-url`. See [SQL](sql.md).
 
-Report paths are relative to workdir: `snail --workdir ./run --report report.json`
-writes `./run/report.json`. Passing `--report ./run/report.json` instead writes
-`./run/run/report.json`. The report's `report_path` records the resolved location.
+Report paths are relative to workdir: `snail --workdir ./.snail-work/run --report report.json`
+writes `./.snail-work/run/report.json`. Passing `--report ./.snail-work/run/report.json` instead writes
+`./.snail-work/run/.snail-work/run/report.json`. The report's `report_path` records the resolved location.
 
 ## Example
 
 ```sh
-snail --workdir ./run --report report.json --mode quick < manifest.json
-# Report: ./run/report.json. --report is relative to --workdir, not cwd;
+snail --workdir ./.snail-work/run --report report.json --mode quick < manifest.json
+# Report: ./.snail-work/run/report.json. --report is relative to --workdir, not cwd;
 # do not repeat the workdir as --report run/report.json.
 ```
 

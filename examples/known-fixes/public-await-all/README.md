@@ -6,9 +6,9 @@ Self-written public example about independent asynchronous score calculations; n
 
 ```sh
 cargo build --release --locked --offline
-./target/release/snail --workdir /tmp/snail-public-await-all --mode quick \
+./target/release/snail --workdir ./.snail-work/public-await-all --mode quick \
   < examples/known-fixes/public-await-all/manifest.json
-rm -rf /tmp/snail-public-await-all
+rm -rf ./.snail-work/public-await-all
 ```
 
 Expected winner: `rewrite`, when measured. The sequential loop waits on every independent score calculation before starting the next; `Promise.all` overlaps their simulated latency while retaining the ordered result array. `looks-equivalent` returns that array rather than the required aggregate and must fail correctness checks.

@@ -6,9 +6,9 @@ Self-written public toy showing repeated local query setup versus one batch over
 
 ```sh
 cargo build --release --locked --offline
-./target/release/snail --workdir /tmp/snail-public-n-plus-one --mode quick \
+./target/release/snail --workdir ./.snail-work/public-n-plus-one-batched-query --mode quick \
   < examples/known-fixes/public-n-plus-one-batched-query/manifest.json
-rm -rf /tmp/snail-public-n-plus-one
+rm -rf ./.snail-work/public-n-plus-one-batched-query
 ```
 
 Expected winner: `rewrite`, when measured. The baseline repeats a deliberately nontrivial setup loop for each ID; one call amortizes that overhead. The fixture includes duplicates, so `looks-equivalent` (which deduplicates with a `Set`) is semantically wrong and must be rejected.

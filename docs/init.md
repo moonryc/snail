@@ -3,7 +3,7 @@
 ```sh
 snail init --lang ts > manifest.json
 snail init --lang sql > query.json
-snail --workdir ./run init --lang ts --out manifest.json
+snail --workdir ./.snail-work/run init --lang ts --out manifest.json
 snail init --lang ts --code-file src/math.ts --lines 10-16
 ```
 
