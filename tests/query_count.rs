@@ -6,6 +6,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+static SERVER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn server_lock() -> std::sync::MutexGuard<'static, ()> {
+    SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 const BATCH: &str = "async function load(client) { const parents = (await client.query('SELECT id FROM parents ORDER BY id')).rows; return (await client.query('SELECT id, parent_id FROM children WHERE parent_id = ANY($1) ORDER BY id', [parents.map(p => p.id)])).rows; }";
 fn copy_tree(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
@@ -137,6 +141,7 @@ fn digest(root: &Path) -> Vec<u8> {
 
 #[test]
 fn query_count_n_plus_one_contract_and_environment_scrub() {
+    let _lock = server_lock();
     let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
         eprintln!("SKIP: needs explicit throwaway SNAIL_TEST_PG_URL");
         return;
@@ -277,6 +282,7 @@ fn query_count_manifest_safety_refusals_before_connecting() {
 
 #[test]
 fn query_count_missing_preload_is_runtime_unavailable() {
+    let _lock = server_lock();
     let Ok(url) = std::env::var("SNAIL_TEST_PG_OTHER_URL") else {
         eprintln!(
             "SKIP: needs explicit throwaway SNAIL_TEST_PG_OTHER_URL without pg_stat_statements"
@@ -316,6 +322,7 @@ fn query_count_missing_preload_is_runtime_unavailable() {
 
 #[test]
 fn query_count_wall_timeout_retains_original_and_cleans_clones() {
+    let _lock = server_lock();
     let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
         eprintln!("SKIP: needs explicit throwaway SNAIL_TEST_PG_URL");
         return;
@@ -367,4 +374,41 @@ fn query_count_wall_timeout_retains_original_and_cleans_clones() {
             );
         }
     }
+}
+
+#[test]
+fn query_count_refuses_non_disposable_server_before_test_execution() {
+    let _lock = server_lock();
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!("SKIP: explicit disposable SNAIL_TEST_PG_URL required");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let repo = fixture(root.path());
+    let template = format!("snail_tpl_query_guard_{}", std::process::id());
+    import(&root.path().join("setup"), &url, &template);
+    let other = format!("unrelated_fixture_{}", std::process::id());
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .batch_execute(&format!("CREATE DATABASE {other}"))
+        .unwrap();
+    let mut m = manifest(&repo, &template);
+    m["candidates"] = json!([]);
+    let out = run(&root.path().join("run"), Some(&url), &m);
+    admin
+        .batch_execute(&format!("DROP DATABASE {other}"))
+        .unwrap();
+    drop(admin);
+    drop_template(&url, &template);
+    assert_eq!(
+        out.status.code(),
+        Some(6),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not a disposable server: 1 other databases")
+    );
+    assert!(!root.path().join("run/report.json").exists());
 }

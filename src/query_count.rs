@@ -182,6 +182,7 @@ pub fn run(
     let prefix = lines[..manifest.code_file.start_line - 1].concat();
     let suffix = lines[manifest.code_file.end_line..].concat();
     let url = pg_url.ok_or_else(|| Error::new(ExitCode::Usage, "query_count requires --pg-url"))?;
+    crate::sql::CountDatabase::check_server(url, &manifest.postgres.template, options)?;
     let mut variants = Vec::new();
     let codes = std::iter::once(("original", original.as_str())).chain(
         manifest

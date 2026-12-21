@@ -43,7 +43,14 @@ pub(crate) struct CountDatabase {
     pub port: u16,
 }
 impl CountDatabase {
-    pub fn create(url: &str, template: &str, options: RunOptions) -> Result<Self, Error> {
+    pub fn check_server(url: &str, template: &str, options: RunOptions) -> Result<(), Error> {
+        Self::checked_config(url, template, options).map(|_| ())
+    }
+    fn checked_config(
+        url: &str,
+        template: &str,
+        options: RunOptions,
+    ) -> Result<(Config, String), Error> {
         template_reference_name(template)?;
         let config = config_with_options(url, options)?;
         // Unlike ordinary SQL evaluation, trusted tests need a single, literal TCP
@@ -76,7 +83,12 @@ impl CountDatabase {
         if !loaded(&mut admin)? {
             return Err(runtime(PRELOAD_REQUIRED));
         }
+        disposable_server(&mut admin)?;
         drop(admin);
+        Ok((config, host))
+    }
+    pub fn create(url: &str, template: &str, options: RunOptions) -> Result<Self, Error> {
+        let (config, host) = Self::checked_config(url, template, options)?;
         let scratch = Scratch::create(config, template, None)?;
         let port = scratch.config.get_ports().first().copied().unwrap_or(5432);
         let mut result = Self {
@@ -213,6 +225,46 @@ impl CountDatabase {
         drop(self.monitor.take());
         self.scratch.cleanup()
     }
+}
+fn tool_clone(name: &str) -> bool {
+    let Some(tail) = name
+        .strip_prefix("snail_run_")
+        .or_else(|| name.strip_prefix("codeopt_run_"))
+    else {
+        return false;
+    };
+    let Some((pid, stamp)) = tail.split_once('_') else {
+        return false;
+    };
+    identifier(name)
+        && !pid.is_empty()
+        && !stamp.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && stamp.bytes().all(|b| b.is_ascii_digit())
+        && pid.parse::<u32>().is_ok()
+        && stamp.parse::<u128>().is_ok()
+}
+fn disposable_server(admin: &mut Client) -> Result<(), Error> {
+    let rows=admin.query("SELECT datname,datdba=current_user::regrole,shobj_description(oid,'pg_database') FROM pg_database WHERE datname NOT IN ('postgres','template0','template1')",&[])
+        .map_err(|_|runtime("cannot inspect disposable server databases"))?;
+    let other = rows
+        .iter()
+        .filter(|row| {
+            let name: String = row.get(0);
+            let owned: bool = row.get(1);
+            let marker: Option<String> = row.get(2);
+            !(owned
+                && (tool_clone(&name)
+                    || (marker.as_deref() == Some(MARKER)
+                        && template_reference_name(&name).is_ok())))
+        })
+        .count();
+    if other != 0 {
+        return Err(runtime(format!(
+            "not a disposable server: {other} other databases"
+        )));
+    }
+    Ok(())
 }
 fn epoch(monitor: &mut Client) -> Result<(i64, String), Error> {
     let row = monitor
