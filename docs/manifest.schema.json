@@ -327,8 +327,9 @@
           "properties": {
             "template": {
               "type": "string",
-              "pattern": "^snail_tpl_[a-z0-9_]*$",
-              "maxLength": 63
+              "pattern": "^[a-z_][a-z0-9_]*$",
+              "maxLength": 63,
+              "description": "Explicitly imported or adopted, marked role-owned template; system/scratch names refused by CLI."
             },
             "writing": {
               "type": "boolean",

@@ -7,3 +7,5 @@
 /tests/tools/node_modules/
 
 /tests/package-fixture/node_modules/
+
+__pycache__/

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline full gate: parallel isolated correctness tests, serial timing/DB groups.
 
-Discover every test from Cargo artifacts; reconcile discovered/executed counts.
+Discover Cargo tests plus runner contracts; reconcile executed/skipped counts.
 Never classify an unknown test as parallel-safe. Logs stay under target/.
 """
 import argparse
@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
+import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SAFE = {
@@ -75,6 +76,18 @@ def failure_diagnostics(text):
                            for c in report.get("candidates", [])]}, separators=(",", ":")))
     return lines
 
+def test_counts(text):
+    """Passed/failed/ignored/self-skipped counts from captured libtest output."""
+    matches = re.findall(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored", text)
+    counts = tuple(map(int, matches[-1])) if matches else (0, 0, 0)
+    passed_names = set(re.findall(r"(?m)^test (.+) \.\.\. ok$", text))
+    skipped = set()
+    for name, body in re.findall(r"(?ms)^---- ([^\n]+) stdout ----\n(.*?)(?=^---- |^test result:|\Z)", text):
+        if name in passed_names and re.search(r"(?m)^SKIP(?:\s|:)", body):
+            skipped.add(name)
+    skipped_count = min(len(skipped), counts[0])
+    return counts[0] - skipped_count, counts[1], counts[2], skipped_count
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--group", help="only this Cargo test target (development)")
@@ -85,6 +98,11 @@ def main():
           + "; NODE_OPTIONS=" + os.environ.get("NODE_OPTIONS", "<unset>")
           + "; PostgreSQL=" + ("explicit test URL (redacted)" if os.environ.get("SNAIL_TEST_PG_URL") else "not configured: SQL fixtures self-skip"), flush=True)
     started = time.monotonic()
+    runner_suite = unittest.defaultTestLoader.discover("tests", pattern="test_test_runner.py")
+    runner_result = unittest.TextTestRunner(verbosity=0).run(runner_suite)
+    if not runner_result.wasSuccessful():
+        return 1
+    print(f"runner contracts: {runner_result.testsRun} tests; skipped={len(runner_result.skipped)}", flush=True)
     build = subprocess.run(["cargo", "test", "--locked", "--offline", "--no-run", "--message-format=json"], capture_output=True, text=True)
     if build.returncode:
         print(build.stderr)
@@ -110,14 +128,13 @@ def main():
         start = time.monotonic()
         path = logdir / (re.sub(r"[^A-Za-z0-9_-]", "_", label) + ".log")
         with path.open("w") as log:
-            result = subprocess.run([executable, *names, "--exact", "--test-threads", str(threads)], stdout=log, stderr=subprocess.STDOUT)
+            result = subprocess.run([executable, *names, "--exact", "--test-threads", str(threads), "--show-output"], stdout=log, stderr=subprocess.STDOUT)
         text = path.read_text()
-        matches = re.findall(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored", text)
-        counts = tuple(map(int, matches[-1])) if matches else (0, 0, 0)
+        counts = test_counts(text)
         return label, time.monotonic()-start, result.returncode, counts, len(names), path
     safe = []
     serial = []
-    discovered = 0
+    discovered = runner_result.testsRun
     for target, executable, tests in artifacts:
         discovered += len(tests)
         rest = []
@@ -144,18 +161,19 @@ def main():
         rows.extend(pool.map(lambda spec: run(*spec), safe))
     parallel_wall = time.monotonic()-parallel_start
     for row in rows:
-        print(f"group {row[0]:24} {row[1]:7.3f}s passed/failed/ignored={row[3]}", flush=True)
+        print(f"group {row[0]:24} {row[1]:7.3f}s passed/failed/ignored/skipped={row[3]}", flush=True)
     # Nothing timed overlaps any other group or database work.
     for spec in serial:
         row = run(*spec)
         rows.append(row)
-        print(f"group {row[0]:24} {row[1]:7.3f}s passed/failed/ignored={row[3]}", flush=True)
+        print(f"group {row[0]:24} {row[1]:7.3f}s passed/failed/ignored/skipped={row[3]}", flush=True)
     doc_start = time.monotonic()
     docs = subprocess.run(["cargo", "test", "--locked", "--offline", "--doc"], capture_output=True, text=True) if not args.group else None
-    totals = tuple(sum(row[3][i] for row in rows) for i in range(3))
+    totals = tuple(sum(row[3][i] for row in rows) for i in range(4))
+    totals = (totals[0] + runner_result.testsRun - len(runner_result.skipped), totals[1], totals[2], totals[3] + len(runner_result.skipped))
     failed = [r for r in rows if r[2] or r[3][1] or sum(r[3]) != r[4]]
     print(f"setup/build {setup:.3f}s; parallel isolated ({len(safe)} groups) {parallel_wall:.3f}s; doctests {time.monotonic()-doc_start:.3f}s")
-    print(f"TOTAL {time.monotonic()-started:.3f}s: discovered={discovered}; passed/failed/ignored={totals}")
+    print(f"TOTAL {time.monotonic()-started:.3f}s: discovered={discovered}; passed/failed/ignored/skipped={totals}")
     for row in failed:
         print(f"FAILED {row[0]}: see {row[5]}")
         for line in failure_diagnostics(row[5].read_text()):

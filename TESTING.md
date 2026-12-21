@@ -148,6 +148,24 @@ JSON set functions/aggregates and temporal values, INSERT final-state difference
 with identical RETURNING rows, data-modifying CTEs, 64 real typed parameters, and
 unchanged template contents. SQL setup, scratch cloning and rollback dominate.
 
+## Explicit template adoption contracts
+
+`tests/pg_adopt.rs` checks CLI alternatives, own-role/idleness requirements,
+connection preservation, missing names on the supplied server, an existing name
+outside the new-import prefix, unchanged OID/data/settings, no stale sweep, and
+use of the adopted template. A second disposable server proves that a database
+existing only there is never discovered or marked through the first server URL.
+Set both `SNAIL_TEST_PG_URL` and `SNAIL_TEST_PG_OTHER_URL` to exercise that check;
+the PostgreSQL CI job provisions both services. CLI regression failed before
+`--adopt` existed (exit 2), then passed in 0.79 s with the ordinary unavailable
+server exit 6. Real-server timing is recorded after validation below.
+
+Real-server adoption matrix: 3 functions passed, 19.86 s with both disposable
+servers configured. The ownership contract additionally executes under an
+effective dedicated non-superuser role, refusing missing CREATEDB and succeeding
+after granting it. Slowest step is ordinary precise evaluation of the newly
+adopted fixture; the marking operation itself performs no query timing.
+
 Review regressions: 10 string samples must not hide the empty edge; finite
 31/37/62-member enum, pattern and sample domains reject member-zero bugs both
 before and during timing; unique sample-key arrays must not collapse to one
@@ -186,3 +204,20 @@ subject to the unchanged input-memory and slowest-variant wall caps. Two
 calibration batches are excluded from measured samples. Fresh cached-winner
 confirmation likewise calibrates two checked batches before 8–128 fresh measured pairs in precise (until a bound decision or
 budget/sample cap), or 3 in quick. Tiny helpers are not exempt from timing qualification.
+
+## Adoption-state and test-accounting contracts
+
+Three CLI restrictions and one same-object-lock catalog recheck fail before
+rejecting native PostgreSQL templates, disabled connections and foreign comments.
+They pass afterward; the full two-server adoption target is 6/6 (7.52 s), with
+identity/data/flags and unrelated databases preserved. The locked check is 0.15 s.
+
+Seven pure Python result-accounting contracts run before Cargo in
+`scripts/test.py`; two fail before the skip fix and all pass afterward (0.001 s).
+Successful captured tests with an explicit `SKIP` line count as skipped, not
+passed. Failed/ignored tests are never hidden, duplicate markers count once,
+and counts still reconcile with discovery. A one-server adoption target proves
+the two-server self-skip: 13 discovered,12 passed,1 skipped (17.624 s including build).
+`TOTAL` includes the Python contracts, and every count tuple now has
+passed/failed/ignored/skipped columns. The full gate supplies both independent
+throwaway servers, so none of those contracts is skipped.

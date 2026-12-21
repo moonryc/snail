@@ -7,7 +7,7 @@
 | 3 | Invalid JSON/manifest/schema/version/value (including unknown fields or duplicate candidate IDs). |
 | 4 | Unsupported language or feature, including React/JSX/TSX UI, non-erasable TS syntax, execution safety limits, disallowed SQL/unsafe template objects, empty referenced SQL tables. |
 | 5 | Reserved: no candidate passed checks. **Not emitted** by normal selection: retaining the original is success, even if every candidate fails. Retaining an unverified original is not a correctness certificate. |
-| 6 | Runtime unavailable: missing/incompatible Node 24+, missing macOS sandbox-exec, failed sandbox startup probe, PostgreSQL unavailable, unmarked/busy/missing template or failed scratch cleanup. Never runs TS/JS unsandboxed. |
+| 6 | Runtime unavailable: missing/incompatible Node 24+, missing macOS sandbox-exec, failed sandbox startup probe, PostgreSQL unavailable, unmarked/busy/missing template, adoption ownership/idleness/server mismatch, or failed scratch cleanup. Never runs TS/JS unsandboxed. |
 | 130 / 143 | SQL SIGINT / SIGTERM: rollback/close/drop owned scratch, then exit without winner code. Cleanup failure takes precedence as exit 6. |
 | 7 | `doctor`: at least one enabled readiness check failed (structured results still printed). |
 | 70 | Internal/environment I/O error, including inability to read stdin, create/write/rename a report, or write stdout. |

@@ -439,6 +439,10 @@ SQL supports `postgres.max_parameters` (default 16, hard max 64), nonrecursive
 CTEs, explicit writing INSERT and deterministic date/time/JSON expressions;
 see [the SQL contract](sql.md#deterministic-date-time-and-json-expressions).
 
+`postgres.template` may reference a safe existing name after explicit
+[`pg-template --adopt NAME`](sql.md#explicit-adoption-of-existing-templates).
+Unmarked, system and scratch databases are never accepted as templates.
+
 String samples are **additional** literal checks: they never replace the default
 empty/Unicode edges on strings without a pattern. Patterned strings keep every
 generated value inside the pattern. Every enum member, sample and alternation
@@ -459,3 +463,7 @@ exploratory. Bounds that cannot clear the floors report
 reports `budget reached`. Smaller-size regression allowances are unchanged.
 Failure logs from CI are retained as artifacts; missing log files make the
 upload step fail explicitly.
+
+For equal 2–5% relative interval half-widths, the conservative 10% floor means
+roughly 13–19% median gain (about 13.5–18.6%), in addition to the absolute floor.
+This is not a separate raised threshold; it follows from comparing bounds.

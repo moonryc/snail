@@ -73,7 +73,7 @@ pub struct Scale {
 }
 impl PostgresOptions {
     pub fn validate(&self, inputs: &Inputs) -> Result<(), Error> {
-        template_name(&self.template)?;
+        template_reference_name(&self.template)?;
         if !(1..=2000).contains(&self.statement_timeout_ms)
             || !(1..=64).contains(&self.max_parameters)
             || self.parameters.len() > self.max_parameters
@@ -328,6 +328,21 @@ impl ParameterType {
     }
 }
 
+// Imports create only the tool namespace. Explicitly adopted templates may keep
+// an existing safe name; the marker and lifecycle checks still gate every clone.
+fn template_reference_name(name: &str) -> Result<(), Error> {
+    if !identifier(name)
+        || name.as_bytes()[0].is_ascii_digit()
+        || ["postgres", "template0", "template1"].contains(&name)
+        || name.starts_with("snail_run_")
+        || name.starts_with("codeopt_run_")
+    {
+        return Err(Error::invalid(
+            "template reference must be a non-system lowercase identifier (<=63 bytes), not a scratch database",
+        ));
+    }
+    Ok(())
+}
 fn template_name(name: &str) -> Result<(), Error> {
     if !name.starts_with("snail_tpl_") || !identifier(name) {
         return Err(Error::invalid(
@@ -743,6 +758,110 @@ pub fn refresh_template_with_options(
     result
 }
 
+// Initial preflight and same-OID locked recheck use this complete validator.
+fn adoption_state(client: &mut impl postgres::GenericClient, name: &str) -> Result<u32, Error> {
+    let row=client.query_opt("SELECT d.oid, d.datdba=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user), EXISTS(SELECT 1 FROM pg_catalog.pg_stat_activity WHERE datid=d.oid), (SELECT rolcreatedb OR rolsuper FROM pg_catalog.pg_roles WHERE rolname=current_user), d.datistemplate, d.datallowconn, pg_catalog.shobj_description(d.oid,'pg_database') FROM pg_catalog.pg_database d WHERE datname=$1",&[&name]).map_err(|e|runtime(pg_error(e)))?
+        .ok_or_else(||runtime("cannot adopt: database does not exist on the --pg-url server"))?;
+    if !row.get::<_, bool>(1) {
+        return Err(runtime(
+            "cannot adopt: database is not owned by the connected role",
+        ));
+    }
+    if row.get::<_, bool>(2) {
+        return Err(runtime(
+            "cannot adopt: database has open connections; close them yourself; no sessions were terminated",
+        ));
+    }
+    if !row.get::<_, bool>(3) {
+        return Err(runtime(
+            "cannot adopt: connected role requires CREATEDB permission",
+        ));
+    }
+    if row.get::<_, bool>(4) {
+        return Err(runtime(
+            "cannot adopt: database is already a PostgreSQL template (datistemplate=true)",
+        ));
+    }
+    if !row.get::<_, bool>(5) {
+        return Err(runtime(
+            "cannot adopt: database disallows connections (datallowconn=false)",
+        ));
+    }
+    if row
+        .get::<_, Option<String>>(6)
+        .as_deref()
+        .is_some_and(|comment| comment != MARKER)
+    {
+        return Err(runtime(
+            "cannot adopt: database has an existing comment other than the tool marker; it was not overwritten",
+        ));
+    }
+    Ok(row.get(0))
+}
+/// Mark exactly one existing, idle, role-owned database on the supplied server.
+/// No discovery, scratch sweep, target connection, import, creation or DROP.
+pub fn adopt_template(url: &str, name: &str) -> Result<(), Error> {
+    adopt_template_with_options(url, name, RunOptions::default())
+}
+pub fn adopt_template_with_options(
+    url: &str,
+    name: &str,
+    options: RunOptions,
+) -> Result<(), Error> {
+    template_reference_name(name)?;
+    let c = config_with_options(url, options)?;
+    install_interrupts()?;
+    let mut a = admin(&c, name)?;
+    let _cancel = CancelTarget::set(&a);
+    let oid = adoption_state(&mut a, name)?;
+    check_interrupted()?;
+    let clock = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| Error::internal("clock", e))?
+        .as_nanos()
+        .try_into()
+        .map_err(|_| runtime("adoption name clock exhausted"))?;
+    let nonce = next_scratch_nonce(&SCRATCH_NONCE, clock)?;
+    let temporary = format!("snail_adopt_{}_{nonce}", std::process::id());
+    let mut tx = a.transaction().map_err(|e| runtime(pg_error(e)))?;
+    // PostgreSQL RENAME obtains the database object's AccessExclusiveLock and
+    // retains it until commit, excluding startup's RowExclusiveLock. A catalog
+    // check followed by COMMENT alone would race new connections. Both renames
+    // affect the same OID inside this one transaction; name/properties/data are
+    // unchanged at commit, and any error rolls the entire operation back.
+    tx.batch_execute(&format!(
+        "ALTER DATABASE {} RENAME TO {}; ALTER DATABASE {} RENAME TO {}",
+        quote(name),
+        quote(&temporary),
+        quote(&temporary),
+        quote(name)
+    ))
+    .map_err(|e| {
+        if e.code() == Some(&postgres::error::SqlState::OBJECT_IN_USE) {
+            runtime("cannot adopt: database has open connections or prepared transactions")
+        } else if e.code() == Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE) {
+            runtime(
+                "cannot adopt: database is busy with a connection or concurrent database operation",
+            )
+        } else {
+            runtime(format!("cannot lock adoption target: {}", pg_error(e)))
+        }
+    })?;
+    if adoption_state(&mut tx, name)? != oid {
+        return Err(runtime(
+            "cannot adopt: database identity changed during adoption",
+        ));
+    }
+    tx.batch_execute(&format!(
+        "COMMENT ON DATABASE {} IS '{}'",
+        quote(name),
+        MARKER
+    ))
+    .map_err(|e| runtime(pg_error(e)))?;
+    check_interrupted()?;
+    tx.commit().map_err(|e| runtime(pg_error(e)))
+}
+
 // Same-process clones may observe the same wall-clock tick (macOS clocks
 // commonly resolve to microseconds). Preserve the pid_epoch-nanos namespace,
 // but never reuse a timestamp within this process, even after clock rollback.
@@ -990,8 +1109,13 @@ fn relative_keyword(v: &ast::Value) -> bool {
             .any(|k| s.trim().eq_ignore_ascii_case(k))
     })
 }
+fn fixed_temporal_special(s: &str) -> bool {
+    ["epoch", "infinity", "-infinity", "allballs"]
+        .iter()
+        .any(|v| s.trim().eq_ignore_ascii_case(v))
+}
 fn fixed_temporal_literal(s: &str) -> bool {
-    if s.eq_ignore_ascii_case("infinity") || s.eq_ignore_ascii_case("-infinity") {
+    if fixed_temporal_special(s) {
         return true;
     }
     let bytes = s.as_bytes();
@@ -1007,6 +1131,9 @@ fn fixed_temporal_literal(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || b"-+:/ .TZtz".contains(b))
 }
 fn fixed_temporal_for_type(s: &str, t: &str) -> bool {
+    if fixed_temporal_special(s) {
+        return true;
+    }
     let t = t.to_ascii_uppercase();
     if t.starts_with("TIME") && !t.starts_with("TIMESTAMP") {
         let b = s.as_bytes();
@@ -3162,6 +3289,56 @@ fn evaluate_queries(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn adoption_state_rechecks_restrictions_while_locked() {
+        let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+            eprintln!("SKIP locked adoption contract: disposable server URL unset");
+            return;
+        };
+        let name = format!("adopt_recheck_{}", std::process::id());
+        let locked = format!("{name}_lock");
+        let mut a = Client::connect(&url, NoTls).unwrap();
+        a.batch_execute(&format!("CREATE DATABASE {name} TEMPLATE template0"))
+            .unwrap();
+        struct Cleanup {
+            url: String,
+            name: String,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Ok(mut a) = Client::connect(&self.url, NoTls) {
+                    let _ = a.batch_execute(&format!("DROP DATABASE {}", self.name));
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            url,
+            name: name.clone(),
+        };
+        assert!(adoption_state(&mut a, &name).is_ok());
+        for (setting, reason) in [
+            ("IS_TEMPLATE true", "datistemplate=true"),
+            ("ALLOW_CONNECTIONS false", "datallowconn=false"),
+            ("COMMENT", "existing comment"),
+        ] {
+            let mut tx = a.transaction().unwrap();
+            tx.batch_execute(&format!(
+                "ALTER DATABASE {name} RENAME TO {locked}; ALTER DATABASE {locked} RENAME TO {name}"
+            ))
+            .unwrap();
+            let sql = if setting == "COMMENT" {
+                format!("COMMENT ON DATABASE {name} IS 'existing fixture description'")
+            } else {
+                format!("ALTER DATABASE {name} {setting}")
+            };
+            tx.batch_execute(&sql).unwrap();
+            let e = adoption_state(&mut tx, &name).unwrap_err();
+            assert!(e.to_string().contains(reason), "{e}");
+            tx.rollback().unwrap();
+        }
+        assert!(adoption_state(&mut a, &name).is_ok());
+    }
+
+    #[test]
     fn final_sql_interval_matches_the_sampling_interval() {
         let mut data: Vec<f64> = (0..28).map(|i| 1000.0 + f64::from(i)).collect();
         data[27] = 2000.0;
@@ -3389,6 +3566,18 @@ mod tests {
             "SELECT to_char($1, $2)",
         ] {
             assert!(check_sql(code, false).is_err(), "{code}");
+        }
+    }
+    #[test]
+    fn fixed_special_temporal_values_remain_allowed() {
+        for code in [
+            "SELECT 'epoch'::timestamptz",
+            "SELECT 'infinity'::date, '-infinity'::timestamp",
+            "SELECT 'allballs'::time",
+            "SELECT TIME 'allballs', TIMESTAMP 'epoch'",
+            "SELECT (' EPOCH ')::timestamptz, $$allballs$$::time",
+        ] {
+            assert!(check_sql(code, false).is_ok(), "{code}");
         }
     }
     #[test]

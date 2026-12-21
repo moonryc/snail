@@ -322,8 +322,9 @@ requirements are unchanged. Readable failures name paths such as
 ## 1.2 migration cleanup
 
 New databases use `snail_tpl_` (tool-only templates) and `snail_run_` (scratch
-clones). Recreate templates with `snail pg-template`; old templates are not
-adopted or deleted automatically. For this release only, the stale-clone sweep
+clones). Recreate templates with `snail pg-template`, or explicitly adopt an idle,
+role-owned existing template as described below; old templates are never adopted
+or deleted automatically. For this release only, the stale-clone sweep
 also recognizes `codeopt_run_`. Both scratch namespaces require the exact
 `<pid>_<epoch-nanoseconds>` suffix, an age strictly greater than one hour,
 ownership by the connected role and no open connections. DROP never uses FORCE
@@ -361,6 +362,57 @@ otherwise its length must not exceed that configured ceiling. All explicit args,
 scale args and jitter arrays must still match the actual parameter count.
 Increasing the ceiling does not change row/byte/time or candidate-count bounds.
 
+## Explicit adoption of existing templates
+
+```sh
+snail --workdir ./run --pg-url "$PG_URL" pg-template --adopt archive_fixture
+```
+
+`--adopt NAME` is an alternative to `--template NAME --from FILE`, never combined
+with either flag. The existing database must be on the **same server selected by
+`--pg-url`**, owned exactly by its connected role, and have **zero connections**.
+The role also needs CREATEDB, as for ordinary template cloning. The database
+must have `datistemplate=false` and `datallowconn=true`; an existing comment is
+refused unless it is exactly the tool marker `snail tool-only template v1`.
+An already marked eligible fixture may be adopted again without losing data. Adoption does not
+connect to or import into the target, create it if missing, inspect another
+server, sweep stale clones, drop databases, or terminate sessions. It changes
+only that database's tool-only marker comment. Its OID, final name, data, owner,
+connection flags/limits and template flag remain unchanged. A safe existing name
+may be kept (including a previous template namespace); imported new templates
+still require `snail_tpl_`. System/maintenance and scratch names are refused.
+
+To exclude a check/mark race, adoption transactionally renames the **same database
+OID** to a unique temporary name and immediately back, taking PostgreSQL's
+exclusive database-object lock until commit. The temporary name is never
+committed. PostgreSQL itself checks active/prepared sessions while holding that
+lock; snail rechecks exact ownership, idleness, template/connection flags,
+existing comment and OID before marking. Errors or
+interruptions roll back the complete operation, including both renames. New
+connections can resume after commit; later evaluations still require idleness.
+No other database is altered, even if owned stale clones exist.
+
+Refusals explain the specific condition: missing on the supplied server, not
+owned by the connected role (even when running as a superuser), open connections,
+lacking CREATEDB, `datistemplate=true`, `datallowconn=false`, an existing foreign
+comment, prepared transactions, concurrent busy database operation, or identity
+change. Database/runtime refusals return exit 6, invalid names exit 3,
+and incompatible flags/maintenance URL usage exit 2. No URL/password is echoed.
+Once adopted, use that exact `postgres.template` name in the manifest. Adoption
+is an explicit assertion that the existing database is trusted fixture data;
+the usual schema and candidate safety checks still run on every scratch clone.
+
+### Undo an adoption
+
+As the database owner, remove only its marker on the same server:
+
+```sh
+psql "$PG_URL" -c 'COMMENT ON DATABASE archive_fixture IS NULL;'
+```
+
+This does not drop the database, disconnect sessions, or change its data/settings.
+It is no longer eligible as `postgres.template` until explicitly adopted again.
+
 Temporal casts unwrap parentheses and accept only complete fixed ISO-style
 literals (or infinity), or syntactically known temporal values: temporal typed
 literals/casts, supported temporal functions and manifest-typed date/timestamptz
@@ -379,3 +431,7 @@ the parser decodes escapes before the policy check. For text-only values write
 `'today'::text` or `TEXT 'today'` (also with those literal forms), or use a typed
 text parameter. Explicit-format `to_date`/`to_timestamp` parse text under their
 literal format and remain allowed. `allballs` is not a relative keyword.
+
+Fixed special temporal values `epoch`, `infinity`, `-infinity` and `allballs`
+remain allowed (case-insensitive, ignoring surrounding whitespace); they do not
+read the clock. PostgreSQL still enforces which temporal target accepts each.

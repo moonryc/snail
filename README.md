@@ -147,9 +147,13 @@ Precise winners need **at least eight fresh samples per deciding variant**,
 including cached confirmation. Quick uses three and remains exploratory.
 The 10% floor is applied to conservative interval bounds, not just medians:
 with equal 2–5% relative interval half-widths, the median gain in practice needs
-about **14–19%**, plus the 1 µs absolute floor (or stricter manifest floors).
+roughly **13–19%** (about 13.5–18.6%), plus the 1 µs absolute floor (or stricter manifest floors).
 
 
 Generated input contracts include unique object-key tuples, string samples/simple
 patterns and enum values with virtual named enum imports; see
 [the contract reference](docs/manifest.md#generated-input-contracts).
+
+Existing idle, role-owned PostgreSQL fixture databases can be explicitly adopted
+with [`pg-template --adopt NAME`](docs/sql.md#explicit-adoption-of-existing-templates),
+without import or changes to any other database.

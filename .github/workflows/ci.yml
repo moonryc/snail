@@ -51,9 +51,21 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 20
+      postgres_other:
+        image: postgres:18-bookworm
+        env:
+          POSTGRES_PASSWORD: snail_ci_fixture_only
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
     env:
       SNAIL_TEST_PG_DIAGNOSTICS: '1'
       SNAIL_TEST_PG_URL: postgres://postgres:snail_ci_fixture_only@localhost:5432/postgres
+      SNAIL_TEST_PG_OTHER_URL: postgres://postgres:snail_ci_fixture_only@localhost:5433/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -64,5 +76,5 @@ jobs:
       - run: cargo clippy --locked --offline --all-targets -- -D warnings
       # Seatbelt unit tests belong to the macOS job; Linux exercises SQL here.
       - run: cargo test --locked --offline --lib sql::tests
-      - run: cargo test --locked --offline --test postgres --test postgres_review --test known_fixes --test cache -- --nocapture
+      - run: cargo test --locked --offline --test postgres --test postgres_review --test pg_adopt --test known_fixes --test cache -- --nocapture
       - run: cargo build --locked --offline
