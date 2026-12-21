@@ -14,6 +14,7 @@ struct Method {
     name: String,
     modifiers: String,
     asynchronous: bool,
+    class_name: String,
 }
 fn invalid() -> Error {
     Error::invalid(
@@ -82,10 +83,13 @@ impl Fragment {
                 method: None,
             });
         }
-        if !export.is_empty() || !class_member_prefix(prefix) {
+        if !export.is_empty() {
             return Err(invalid());
         }
-        let (method, code) = method(source)?;
+        let class_name = enclosing_class(prefix).ok_or_else(invalid)?;
+        no_method_context(source, &class_name)?;
+        let (mut method, code) = method(source)?;
+        method.class_name = class_name;
         Ok(Self {
             code,
             source: source.into(),
@@ -102,7 +106,7 @@ impl Fragment {
     }
     pub fn replacement(&self, candidate: &str) -> Result<String, Error> {
         if let Some(method) = &self.method {
-            no_receiver(candidate)?;
+            no_method_context(candidate, &method.class_name)?;
             let code = if function_shape(candidate) {
                 candidate.to_owned()
             } else {
@@ -144,18 +148,20 @@ impl Fragment {
 fn method_fn(source: &str) -> Result<String, Error> {
     method(source).map(|(_, code)| code)
 }
-fn no_receiver(code: &str) -> Result<(), Error> {
-    let mask = mask_js(code).ok_or_else(invalid)?;
-    if mask
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
-        .any(|token| matches!(token, "this" | "super"))
-    {
+fn no_method_context(code: &str, class: &str) -> Result<(), Error> {
+    let uses =
+        crate::source_lex::identifier_uses(code, &["this", "super", class]).ok_or_else(invalid)?;
+    if uses[0] || uses[1] {
         return Err(Error::invalid("method uses this/super: not supported yet"));
+    }
+    if uses[2] {
+        return Err(Error::invalid(
+            "method references its class: not supported yet",
+        ));
     }
     Ok(())
 }
 fn method(source: &str) -> Result<(Method, String), Error> {
-    no_receiver(source)?;
     let mask = mask_js(source).ok_or_else(invalid)?;
     let paren = mask.find('(').ok_or_else(invalid)?;
     let tokens = mask[..paren].split_whitespace().collect::<Vec<_>>();
@@ -199,6 +205,7 @@ fn method(source: &str) -> Result<(Method, String), Error> {
             name: name.into(),
             modifiers,
             asynchronous,
+            class_name: String::new(),
         },
         code,
     ))
@@ -207,13 +214,14 @@ fn method(source: &str) -> Result<(Method, String), Error> {
 // Only a direct member of a simple top-level named class. Protected text is
 // masked, so braces in comments/literals cannot manufacture a class context.
 pub(super) fn class_member_prefix(prefix: &str) -> bool {
-    let Some(mask) = mask_js(prefix) else {
-        return false;
-    };
+    enclosing_class(prefix).is_some()
+}
+fn enclosing_class(prefix: &str) -> Option<String> {
+    let mask = mask_js(prefix)?;
     let mut stack = Vec::new();
     let mut boundary = 0;
     let mut member = 0;
-    let mut class = false;
+    let mut class = None;
     for (i, b) in mask.bytes().enumerate() {
         match b {
             b'{' => {
@@ -223,8 +231,15 @@ pub(super) fn class_member_prefix(prefix: &str) -> bool {
                         .iter()
                         .rposition(|w| *w == "class")
                         .map_or(&[][..], |i| &words[i..]);
-                    class = matches!(words, ["class", name] if is_identifier(name))
-                        || matches!(words, ["class", name, "extends", base] if is_identifier(name) && is_identifier(base));
+                    class = match words {
+                        ["class", name] if is_identifier(name) => Some((*name).to_owned()),
+                        ["class", name, "extends", base]
+                            if is_identifier(name) && is_identifier(base) =>
+                        {
+                            Some((*name).to_owned())
+                        }
+                        _ => None,
+                    };
                     member = i + 1;
                 }
                 stack.push(b);
@@ -237,7 +252,7 @@ pub(super) fn class_member_prefix(prefix: &str) -> bool {
                     _ => b'[',
                 };
                 if stack.pop() != Some(expected) {
-                    return false;
+                    return None;
                 }
                 if stack.is_empty() {
                     boundary = i + 1;
@@ -251,7 +266,11 @@ pub(super) fn class_member_prefix(prefix: &str) -> bool {
             _ => (),
         }
     }
-    class && stack == *b"{" && mask[member..].trim().is_empty()
+    if stack == *b"{" && mask[member..].trim().is_empty() {
+        class
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

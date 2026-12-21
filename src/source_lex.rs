@@ -597,3 +597,182 @@ mod tests {
         assert!(boundaries("/* missing end", "js", 0, 2).is_err());
     }
 }
+
+/// Inspect identifier tokens in code, including recursively nested template
+/// interpolations. Whole-template masking remains unchanged for range checks.
+pub(crate) fn identifier_uses(text: &str, names: &[&str]) -> Option<Vec<bool>> {
+    if text.len() > 256 * 1024 {
+        return None;
+    }
+    let initial = Js {
+        bytes: text.as_bytes(),
+        position: 0,
+        frames: vec![Frame::code(0)],
+        protected: Vec::new(),
+        depth: 0,
+    };
+    let mut pending = vec![(initial, vec![false; names.len()], 0)];
+    let mut found = vec![false; names.len()];
+    let mut valid = false;
+    let mut branches = 0;
+    let mut scanned = 0usize;
+    while let Some((mut state, mut used, mut covered_to)) = pending.pop() {
+        let mut succeeded = true;
+        while state.position < state.bytes.len() {
+            if pending.len() > 8 || state.protected.len() > 262_144 || scanned > 64 * 1024 * 1024 {
+                return None;
+            }
+            let before = state.position;
+            let code = matches!(state.frames.last(), Some(Frame::Code { .. }));
+            let next = state.step();
+            scanned += state.position.saturating_sub(before);
+            // Escaped identifiers may span several boundary-lexer steps;
+            // Unicode whitespace may also join a later token to that step.
+            if code && state.position > covered_to {
+                covered_to = inspect_word_step(
+                    text,
+                    before.max(covered_to),
+                    state.position,
+                    names,
+                    &mut used,
+                )?;
+            }
+            match next {
+                Some(Some(other)) => {
+                    branches += 1;
+                    if branches > 256 {
+                        return None;
+                    }
+                    pending.push((other, used.clone(), covered_to));
+                }
+                Some(None) => (),
+                None => {
+                    succeeded = false;
+                    break;
+                }
+            }
+        }
+        if succeeded && state.position == text.len() && state.frames.len() == 1 {
+            valid = true;
+            for (found, used) in found.iter_mut().zip(used) {
+                *found |= used;
+            }
+        }
+    }
+    valid.then_some(found)
+}
+fn identifier_char(text: &str, start: usize) -> Option<(char, usize)> {
+    let rest = text.get(start..)?;
+    if let Some(rest) = rest.strip_prefix("\\u") {
+        let (digits, consumed) = if let Some(rest) = rest.strip_prefix('{') {
+            let end = rest.find('}')?;
+            if !(1..=6).contains(&end) {
+                return None;
+            }
+            (&rest[..end], 4 + end)
+        } else {
+            (rest.get(..4)?, 6)
+        };
+        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some((
+            char::from_u32(u32::from_str_radix(digits, 16).ok()?)?,
+            start + consumed,
+        ))
+    } else {
+        let c = rest.chars().next()?;
+        (c != '\\').then_some((c, start + c.len_utf8()))
+    }
+}
+fn word_character(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '_' | '$')
+        || (!c.is_ascii() && !c.is_whitespace() && c != '\u{feff}')
+}
+fn inspect_word_step(
+    text: &str,
+    start: usize,
+    end: usize,
+    names: &[&str],
+    used: &mut [bool],
+) -> Option<usize> {
+    let b = *text.as_bytes().get(start)?;
+    if !(b.is_ascii_alphabetic() || matches!(b, b'_' | b'$' | b'\\') || b >= 128) {
+        return Some(start);
+    }
+    let mut cursor = start;
+    while cursor < end {
+        let (c, next) = identifier_char(text, cursor)?;
+        if !word_character(c) {
+            cursor = next;
+            continue;
+        }
+        let mut word = String::new();
+        while cursor < text.len() {
+            let (c, next) = identifier_char(text, cursor)?;
+            if !word_character(c) {
+                break;
+            }
+            word.push(c);
+            cursor = next;
+        }
+        for (name, used) in names.iter().zip(used.iter_mut()) {
+            *used |= word == *name;
+        }
+    }
+    Some(cursor)
+}
+
+#[cfg(test)]
+mod identifier_inspection_tests {
+    use super::*;
+    #[test]
+    fn interpolation_identifiers_are_code_but_literal_text_is_not() {
+        let names = ["this", "super", "Pricing"];
+        for (code, expected) in [
+            (
+                r#"f(x) { return `this super Pricing ${x}`; }"#,
+                vec![false, false, false],
+            ),
+            (
+                r#"f(x) { return `\${this.x}`; }"#,
+                vec![false, false, false],
+            ),
+            (
+                r#"f(x) { return `${`nested${this.x}`}`; }"#,
+                vec![true, false, false],
+            ),
+            (
+                r#"f(x) { return `${super.f(x)}`; }"#,
+                vec![false, true, false],
+            ),
+            (
+                r#"f(x) { return `${`nested${Pricing.rate}`}`; }"#,
+                vec![false, false, true],
+            ),
+            (
+                r#"f(x) { return Pr\u0069cing.rate; }"#,
+                vec![false, false, true],
+            ),
+            (
+                r#"f(x) { return \u{50}ricing.rate; }"#,
+                vec![false, false, true],
+            ),
+            (
+                "f(x) { return \u{a0}Pricing.rate; }",
+                vec![false, false, true],
+            ),
+            (
+                r#"f(x) { return `${'this Pricing'}${/super/.test(x)}`; }"#,
+                vec![false, false, false],
+            ),
+            (
+                "f(x) { const Pricing={}; return Pr\\u0069cing\u{a0}in\u{a0}this; }",
+                vec![true, false, true],
+            ),
+        ] {
+            assert_eq!(identifier_uses(code, &names), Some(expected), "{code}");
+        }
+    }
+}

@@ -158,6 +158,7 @@ struct Worker {
     protocol_bad: Arc<AtomicBool>,
     reader: Option<thread::JoinHandle<()>>,
     request_cap: Duration,
+    unresolved_name: Arc<AtomicBool>,
     // One bounded, nonce-authenticated progress slot, never an expanding queue.
     last_progress: Arc<Mutex<Option<String>>>,
 }
@@ -257,6 +258,7 @@ impl Worker {
             protocol_bad,
             reader: Some(reader),
             request_cap: REQUEST_CAP,
+            unresolved_name: Arc::new(AtomicBool::new(false)),
             last_progress,
         })
     }
@@ -322,6 +324,7 @@ impl Worker {
         if response["nonce"] != nonce
             || response["op"] != op
             || !response.is_object()
+            || !response["unresolved_name"].is_boolean()
             || !response
                 .get("violation")
                 .is_some_and(|v| v.is_null() || v.is_string())
@@ -329,7 +332,7 @@ impl Worker {
             return Err("protocol integrity: malformed reply envelope".to_owned());
         }
         let allowed: &[&str] = if response.get("error").is_some() {
-            &["nonce", "op", "error", "violation"]
+            &["nonce", "op", "error", "violation", "unresolved_name"]
         } else {
             match op {
                 "check" => &[
@@ -339,20 +342,39 @@ impl Worker {
                     "input_types",
                     "scaling",
                     "violation",
+                    "unresolved_name",
                 ],
-                "diagnose" => &["nonce", "op", "length", "violation"],
-                "inspect" => &["nonce", "op", "hash", "leaf", "violation"],
-                "prepare" => &["nonce", "op", "prepared", "violation"],
-                "oracle" => &["nonce", "op", "hashes", "violation"],
-                "call" => &["nonce", "op", "us", "violation"],
-                "sample" => &["nonce", "op", "us", "total_us", "hashes", "violation"],
-                "result" => &["nonce", "op", "hash", "violation"],
+                "diagnose" => &["nonce", "op", "length", "violation", "unresolved_name"],
+                "inspect" => &[
+                    "nonce",
+                    "op",
+                    "hash",
+                    "leaf",
+                    "violation",
+                    "unresolved_name",
+                ],
+                "prepare" => &["nonce", "op", "prepared", "violation", "unresolved_name"],
+                "oracle" => &["nonce", "op", "hashes", "violation", "unresolved_name"],
+                "call" => &["nonce", "op", "us", "violation", "unresolved_name"],
+                "sample" => &[
+                    "nonce",
+                    "op",
+                    "us",
+                    "total_us",
+                    "hashes",
+                    "violation",
+                    "unresolved_name",
+                ],
+                "result" => &["nonce", "op", "hash", "violation", "unresolved_name"],
                 _ => return Err("protocol integrity: unknown request op".to_owned()),
             }
         };
         let object = response.as_object().unwrap();
         if object.len() != allowed.len() || allowed.iter().any(|key| !object.contains_key(*key)) {
             return Err("protocol integrity: unexpected reply fields".to_owned());
+        }
+        if response["unresolved_name"].as_bool().unwrap() {
+            self.unresolved_name.store(true, Ordering::Relaxed);
         }
         if let Some(error) = response.get("error") {
             return Err(error
@@ -899,6 +921,7 @@ pub fn evaluate_cached<'a>(
     report.runtime_versions.status = "detected; requested versions are advisory, not constraints";
     report.decision = selection::Decision::original("no_qualifying_candidate");
     let mut workers: Vec<Option<Worker>> = Vec::new();
+    let original_unresolved = Arc::new(AtomicBool::new(false));
     let mut checks: Vec<Option<Vec<Value>>> = Vec::new();
     // Formatting is trusted but admission is repeated on the measured bytes.
     let codes = stripped
@@ -974,6 +997,9 @@ pub fn evaluate_cached<'a>(
                 )
             };
             let mut worker = Worker::spawn(c).map_err(startup_reason)?;
+            if index == 0 {
+                worker.unresolved_name = Arc::clone(&original_unresolved);
+            }
             worker.request_cap = request_cap;
             let ready = worker.receive(deadline).map_err(startup_reason)?;
             if ready["unsupported"] == true {
@@ -1052,11 +1078,14 @@ pub fn evaluate_cached<'a>(
                 }
                 report.quick_budget_reached =
                     matches!(mode, Mode::Quick) && Instant::now() >= deadline;
-                report.decision = selection::Decision::original(if report.quick_budget_reached {
-                    "quick budget reached: correctness checks incomplete; original retained"
-                } else {
-                    "baseline_execution_failed"
-                });
+                report.decision =
+                    selection::Decision::original(if original_unresolved.load(Ordering::Relaxed) {
+                        "original has an unresolved name: the measured context is incomplete"
+                    } else if report.quick_budget_reached {
+                        "quick budget reached: correctness checks incomplete; original retained"
+                    } else {
+                        "baseline_execution_failed"
+                    });
                 report.original_measurements.edge_cases_failed.push(reason);
                 for c in &mut report.candidates {
                     c.status = "not evaluated";
@@ -1085,12 +1114,18 @@ pub fn evaluate_cached<'a>(
     report.original_measurements.check_digest = Some(crate::diagnostics::digest(
         &serde_json::to_string(baseline).unwrap(),
     ));
-    if baseline.is_empty()
+    let original_refusal = if original_unresolved.load(Ordering::Relaxed) {
+        Some("original has an unresolved name: the measured context is incomplete")
+    } else if baseline.is_empty()
         || baseline
             .iter()
             .all(|check| matches!(check["kind"].as_str(), Some("throw" | "reject")))
     {
-        let reason = "original fails on all inputs: nothing to compare";
+        Some("original fails on all inputs: nothing to compare")
+    } else {
+        None
+    };
+    if let Some(reason) = original_refusal {
         report.decision = selection::Decision::original(reason);
         report
             .original_measurements
@@ -1599,6 +1634,7 @@ pub fn evaluate_cached<'a>(
             }
         }
     }
+    let unresolved_name = original_unresolved.load(Ordering::Relaxed);
     // Join the bounded reader after killing the worker, so trailing unsolicited
     // frames are checked too, not ignored after the final useful response.
     for index in 0..workers.len() {
@@ -1613,6 +1649,25 @@ pub fn evaluate_cached<'a>(
                 }
             }
         }
+    }
+    if unresolved_name {
+        let reason = "original has an unresolved name: the measured context is incomplete";
+        report.decision = selection::Decision::original(reason);
+        report
+            .original_measurements
+            .edge_cases_failed
+            .push(reason.to_owned());
+        report.original_measurements.post_timing_checks_passed = false;
+        report.original_measurements.sampling_status = Some(reason.to_owned());
+        for candidate in &mut report.candidates {
+            candidate.status = "failed";
+            candidate.reason = Some(reason.to_owned());
+            candidate.not_selected_reason = candidate.reason.clone();
+        }
+        if let Some(details) = &mut report.execution {
+            details.total_wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+        }
+        return Ok(report);
     }
     fn measurements(
         target: &mut Measurements,
@@ -3019,27 +3074,27 @@ mod tests {
         put(&policy, profile(&node, &[], None)).unwrap();
         for (body, op) in [
             (
-                "console.log(JSON.stringify({nonce:'wrong',op:'progress',case:'edge:0',size_index:null}));console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,prepared:true}))",
+                "console.log(JSON.stringify({nonce:'wrong',op:'progress',case:'edge:0',size_index:null}));console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,unresolved_name:false,prepared:true}))",
                 "prepare",
             ),
             (
-                "console.log(JSON.stringify({nonce:r.nonce,op:'progress',case:'edge:0',size_index:4}));console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,prepared:true}))",
+                "console.log(JSON.stringify({nonce:r.nonce,op:'progress',case:'edge:0',size_index:4}));console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,unresolved_name:false,prepared:true}))",
                 "prepare",
             ),
             (
-                "console.log(JSON.stringify({nonce:'wrong',op:r.op,violation:null,prepared:true}))",
+                "console.log(JSON.stringify({nonce:'wrong',op:r.op,violation:null,unresolved_name:false,prepared:true}))",
                 "prepare",
             ),
             (
-                "const a=JSON.stringify({nonce:r.nonce,op:r.op,violation:null,prepared:true});process.stdout.write(a+'\\n'+a+'\\n')",
+                "const a=JSON.stringify({nonce:r.nonce,op:r.op,violation:null,unresolved_name:false,prepared:true});process.stdout.write(a+'\\n'+a+'\\n')",
                 "prepare",
             ),
             (
-                "console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,prepared:true,extra:1}))",
+                "console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,unresolved_name:false,prepared:true,extra:1}))",
                 "prepare",
             ),
             (
-                "setTimeout(()=>console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,us:0.0001})),30)",
+                "setTimeout(()=>console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,unresolved_name:false,us:0.0001})),30)",
                 "call",
             ),
         ] {
@@ -3068,7 +3123,7 @@ mod tests {
         let policy = dir.path().join("pause.sb");
         put(&policy, profile(&node, &[], None)).unwrap();
         let mut c = command(&node, &policy, dir.path());
-        c.args(["-e","setInterval(()=>{},1);require('node:readline').createInterface({input:process.stdin}).on('line',s=>{const r=JSON.parse(s);console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,prepared:true}))})"]);
+        c.args(["-e","setInterval(()=>{},1);require('node:readline').createInterface({input:process.stdin}).on('line',s=>{const r=JSON.parse(s);console.log(JSON.stringify({nonce:r.nonce,op:r.op,violation:null,unresolved_name:false,prepared:true}))})"]);
         let mut worker = Worker::spawn(c).unwrap();
         for _ in 0..2 {
             worker
