@@ -91,7 +91,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked --offline --test postgres --test postgres_review --test pg_adopt --test adoption --test known_fixes --test cache --test query_count -- --show-output 2>&1 | tee target/ci-postgres-integration.log
+          cargo test --locked --offline --test postgres --test postgres_review --test pg_adopt --test adoption --test known_fixes --test cache --test query_count --test readonly_links_platform -- --show-output 2>&1 | tee target/ci-postgres-integration.log
           python3 scripts/test.py --check-log target/ci-postgres-integration.log
       - run: cargo build --locked --offline
       - name: Stop disposable query-count server
