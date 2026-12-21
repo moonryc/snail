@@ -451,8 +451,11 @@ identical literals once per type. Virtual enum export/member names `__proto__`,
 
 Both deciding-size intervals must also be resolved: neither endpoint may be
 more than five percent from its median. A median-only gain is insufficient.
-Unresolved or inconclusive bound-to-bound gains keep the original and report
-`timing not resolved (cap reached)`. This qualification applies in both modes;
+Unresolved intervals or insufficient bound-to-bound gains keep the original,
+reporting `interval unresolved` or `conservative gain below the floors`.
+Precise also requires 8 fresh samples per deciding variant (otherwise
+`too few samples (N<8)`); quick requires 3 and remains exploratory.
+An actual budget stop with missing timings reports `budget reached`. This qualification applies in both modes;
 quick results remain exploratory. Smaller-size regression allowances are
 unchanged. Failure logs from CI are retained as artifacts; missing log files
 now make the upload step fail explicitly.

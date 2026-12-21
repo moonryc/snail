@@ -104,6 +104,15 @@ fn qualification_failure(
     {
         return Some("incomplete, invalid, or mismatched timings".to_owned());
     }
+    let n = original
+        .last()
+        .unwrap()
+        .samples
+        .min(candidate.timings.last().unwrap().samples);
+    let minimum = minimum_samples(mode);
+    if n < minimum {
+        return Some(format!("too few samples ({n}<{minimum})"));
+    }
     for (base, measured) in original
         .iter()
         .zip(&candidate.timings)
@@ -159,16 +168,16 @@ fn qualification_failure(
             gain, thresholds.min_absolute_gain_us
         ));
     }
+    if !interval_resolved(base) || !interval_resolved(measured) {
+        return Some("interval unresolved".into());
+    }
     let conservative_gain = base.confidence_us.lower - measured.confidence_us.upper;
-    if !interval_resolved(base)
-        || !interval_resolved(measured)
-        || !at_least(
-            conservative_gain,
-            base.confidence_us.lower * thresholds.min_relative_gain,
-        )
-        || !at_least(conservative_gain, thresholds.min_absolute_gain_us)
+    if !at_least(
+        conservative_gain,
+        base.confidence_us.lower * thresholds.min_relative_gain,
+    ) || !at_least(conservative_gain, thresholds.min_absolute_gain_us)
     {
-        return Some("timing not resolved (cap reached)".to_owned());
+        return Some("conservative gain below the floors".into());
     }
     None
 }
@@ -238,8 +247,105 @@ pub fn minimum_samples(mode: Mode) -> usize {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn wide_but_separated_order_statistic_intervals_win() {
+        let base =
+            crate::execution::summarize(16, &[80.0, 90.0, 95.0, 100.0, 100.0, 105.0, 110.0, 120.0])
+                .unwrap();
+        let measured =
+            crate::execution::summarize(16, &[15.0, 18.0, 19.0, 20.0, 20.0, 21.0, 22.0, 25.0])
+                .unwrap();
+        assert!(!interval_resolved(&base));
+        assert!(!interval_resolved(&measured));
+        let candidate = Evaluation {
+            id: "rewrite".into(),
+            passed: true,
+            timings: vec![measured],
+        };
+        for mode in [Mode::Quick, Mode::Precise] {
+            assert_eq!(
+                select(
+                    std::slice::from_ref(&base),
+                    std::slice::from_ref(&candidate),
+                    Thresholds::default(),
+                    mode
+                )
+                .winner,
+                "rewrite"
+            );
+        }
+    }
+    #[test]
+    fn narrow_overlapping_order_statistic_intervals_lose() {
+        let base = crate::execution::summarize(
+            16,
+            &[99.0, 99.5, 100.0, 100.0, 100.0, 100.0, 100.5, 101.0],
+        )
+        .unwrap();
+        let measured =
+            crate::execution::summarize(16, &[98.5, 99.0, 99.5, 99.5, 99.5, 99.5, 100.0, 100.5])
+                .unwrap();
+        assert!(interval_resolved(&base));
+        assert!(interval_resolved(&measured));
+        assert!(base.confidence_us.lower < measured.confidence_us.upper);
+        let candidate = Evaluation {
+            id: "rewrite".into(),
+            passed: true,
+            timings: vec![measured],
+        };
+        for mode in [Mode::Quick, Mode::Precise] {
+            assert_eq!(
+                select(
+                    std::slice::from_ref(&base),
+                    std::slice::from_ref(&candidate),
+                    Thresholds::default(),
+                    mode
+                )
+                .winner,
+                "original"
+            );
+        }
+    }
+    #[test]
+    fn a_resolved_but_insufficient_conservative_gain_has_its_own_reason() {
+        let mut base = timings([100.0; 3]);
+        base.truncate(1);
+        base[0].confidence_us = ConfidenceRange {
+            lower: 95.0,
+            upper: 105.0,
+        };
+        let mut measured = timings([85.0; 3]);
+        measured.truncate(1);
+        measured[0].confidence_us = ConfidenceRange {
+            lower: 80.75,
+            upper: 89.25,
+        };
+        let candidate = Evaluation {
+            id: "rewrite".into(),
+            passed: true,
+            timings: measured,
+        };
+        let decision = select(
+            &base,
+            std::slice::from_ref(&candidate),
+            Thresholds::default(),
+            Mode::Precise,
+        );
+        assert_eq!(decision.winner, "original");
+        assert_eq!(
+            not_selected_reason(
+                &base,
+                &candidate,
+                Thresholds::default(),
+                &decision,
+                Mode::Precise
+            )
+            .as_deref(),
+            Some("conservative gain below the floors")
+        );
+    }
+    #[test]
     fn precise_requires_eight_samples_from_each_deciding_variant() {
-        for (baseline_n, candidate_n) in [(3, 8), (7, 8), (8, 3), (8, 7), (8, 8)] {
+        for (baseline_n, candidate_n) in [(3, 3), (7, 7), (3, 8), (7, 8), (8, 3), (8, 7), (8, 8)] {
             let mut base = timings([100.0; 3]);
             base.truncate(1);
             base[0].samples = baseline_n;
@@ -348,9 +454,11 @@ mod tests {
     #[test]
     fn unresolved_synthetic_samples_cannot_win_on_medians() {
         let base =
-            crate::execution::summarize(16, &[732.0, 780.0, 810.0, 856.0, 880.0, 943.0]).unwrap();
+            crate::execution::summarize(16, &[732.0, 780.0, 810.0, 856.0, 880.0, 943.0].repeat(4))
+                .unwrap();
         let measured =
-            crate::execution::summarize(16, &[695.0, 710.0, 725.0, 731.0, 790.0, 854.0]).unwrap();
+            crate::execution::summarize(16, &[695.0, 710.0, 725.0, 731.0, 790.0, 854.0].repeat(4))
+                .unwrap();
         assert!(base.median_us - measured.median_us >= base.median_us * 0.1);
         let candidate = Evaluation {
             id: "memo".into(),
@@ -373,7 +481,7 @@ mod tests {
                 Mode::Precise
             )
             .as_deref(),
-            Some("timing not resolved (cap reached)")
+            Some("interval unresolved")
         );
     }
     #[test]

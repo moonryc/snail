@@ -2907,7 +2907,7 @@ fn evaluate_queries(
         let result = (|| -> Result<crate::report::CacheConfirmation, (usize, String)> {
             let count = iterations[2];
             let mut fresh = [Vec::new(), Vec::new()];
-            for round in 0..3 {
+            for round in 0..selection::minimum_samples(mode) {
                 let mut args = Vec::new();
                 let mut oracle = Vec::new();
                 for call in 0..count {
@@ -3065,6 +3065,12 @@ fn evaluate_queries(
     }
     for (offset, (c, e)) in report.candidates.iter_mut().zip(&evaluations).enumerate() {
         c.not_selected_reason = c.reason.clone().or_else(|| {
+            if capped
+                && (e.timings.len() != 3
+                    || report.original_measurements.timings_per_size.len() != 3)
+            {
+                return Some("budget reached".into());
+            }
             if !cache.permits_selection(offset + 1, &c.measurements)
                 && selection::select(
                     &report.original_measurements.timings_per_size,
@@ -3133,6 +3139,25 @@ mod tests {
         assert!(super::selection::interval_resolved(&final_timing));
     }
 
+    #[test]
+    fn sql_outlier_pair_does_not_veto_a_resolved_fivefold_gain() {
+        let mut base = vec![100.0; 28];
+        base[0] = 80.0;
+        base[27] = 120.0;
+        let baseline = super::sql_timing(10, &base).unwrap();
+        let fast = super::sql_timing(10, &[20.0; 28]).unwrap();
+        let decision = super::selection::select(
+            &[baseline],
+            &[super::Evaluation {
+                id: "rewrite".into(),
+                passed: true,
+                timings: vec![fast],
+            }],
+            crate::manifest::Thresholds::default(),
+            crate::Mode::Precise,
+        );
+        assert_eq!(decision.winner, "rewrite");
+    }
     use super::*;
     #[test]
     fn scratch_names_are_unique_under_concurrent_equal_clock_ticks() {

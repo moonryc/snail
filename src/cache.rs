@@ -154,7 +154,7 @@ impl Session {
                 if bytes.len() > 32 * 1024 {
                     return None;
                 }
-                let entry: Entry = serde_json::from_slice(&bytes).ok()?;
+                let mut entry: Entry = serde_json::from_slice(&bytes).ok()?;
                 if entry.key != *key
                     || !entry.passed
                     || !valid_hash(&entry.check_digest)
@@ -162,6 +162,7 @@ impl Session {
                     || entry.timings.len() > 3
                     || entry.samples.len() != entry.timings.len()
                     || entry.samples.iter().any(|n| *n < 3)
+                    || entry.samples.last().copied().unwrap_or(0) < selection::minimum_samples(mode)
                     || entry.timings.iter().any(|t| {
                         !t.median_us.is_finite()
                             || t.median_us <= 0.
@@ -171,6 +172,11 @@ impl Session {
                     })
                 {
                     return None;
+                }
+                // Older entries keep counts separately; interval narrowness
+                // cannot substitute for measured evidence.
+                for (timing, n) in entry.timings.iter_mut().zip(&entry.samples) {
+                    timing.samples = *n;
                 }
                 // A touch implements LRU without adding arbitrary metadata to schema.
                 if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
@@ -194,7 +200,10 @@ impl Session {
         self.hit(0) || self.hit(i)
     }
     pub fn permits_selection(&self, i: usize, m: &Measurements) -> bool {
-        !self.needs_confirmation(i) || m.cache_confirmation.as_ref().is_some_and(|c| c.confirmed)
+        !self.needs_confirmation(i)
+            || m.cache_confirmation
+                .as_ref()
+                .is_some_and(|c| c.confirmed && c.samples >= selection::minimum_samples(self.mode))
     }
     /// Cached summaries may rank/prune work, never authorize a winner.
     pub fn confirmation_order(
@@ -261,7 +270,7 @@ impl Session {
             let median = if self.needs_confirmation(offset + 1) {
                 m.cache_confirmation
                     .as_ref()
-                    .filter(|c| c.confirmed)
+                    .filter(|c| c.confirmed && c.samples >= selection::minimum_samples(self.mode))
                     .and_then(|c| c.candidate.as_ref())
                     .map(|t| t.median_us)
             } else if selection::select(
@@ -381,6 +390,29 @@ fn keys_for_precise(parsed: &ParsedManifest, runtime: &str, data: Option<&str>) 
 mod tests {
     use super::*;
     use crate::report::CacheConfirmation;
+    #[test]
+    fn precise_cache_confirmation_needs_eight_fresh_samples() {
+        let thresholds = crate::manifest::Thresholds::default();
+        for n in 3..8 {
+            let result = CacheConfirmation::measured(
+                1,
+                &vec![100.0; n],
+                &vec![20.0; n],
+                thresholds,
+                Mode::Precise,
+            );
+            assert!(!result.confirmed);
+            assert_eq!(result.reason, Some(format!("too few samples ({n}<8)")));
+        }
+        assert!(
+            CacheConfirmation::measured(1, &[100.0; 8], &[20.0; 8], thresholds, Mode::Precise)
+                .confirmed
+        );
+        assert!(
+            CacheConfirmation::measured(1, &[100.0; 3], &[20.0; 3], thresholds, Mode::Quick)
+                .confirmed
+        );
+    }
     #[test]
     fn cached_finalists_require_complete_fresh_evidence_and_rank_by_it() {
         let timing = |median| Timing {

@@ -186,7 +186,8 @@ representative real-world cache behavior.
 One persistent process per variant, rotating measured
 order **A B C / B C A / C A B** with idle processes stopped.
 
-Two warmup rounds calibrate a **shared iteration count per size on the original**
+Two checked warmup rounds calibrate a **shared iteration count per size**
+on the original and the fastest observed body
 toward **2 ms quick / 20 ms precise** of measured calls. Initial count is at most eight, further
 bounded by size. Clamp to 1–65536 calls, a 100,000 size×count materialization
 budget, and the remaining wall budget using observed full checking cost. Very
@@ -319,7 +320,10 @@ The selector also requires both deciding-size intervals to have endpoint
 distances at most 5% of their medians. Candidate upper bound must be at least
 10% and 1 µs below baseline lower bound (or the manifest's stricter floors),
 inclusively. Median-only wins and unresolved deciding intervals retain the
-original with `timing not resolved (cap reached)`. Quick uses the same
+original with `interval unresolved` or `conservative gain below the floors`,
+according to the failed predicate. Precise needs at least 8 fresh observations
+for each deciding variant; fewer gives `too few samples (N<8)` even when the
+interval is narrow. Quick uses the same
 qualification while remaining exploratory. Sampling ranges remain heuristic,
 not sequential/significance proofs.
 
@@ -328,5 +332,4 @@ and fastest observed body now share the existing per-mode work target
 (20 ms precise, 2 ms quick),
 subject to the unchanged input-memory and slowest-variant wall caps. Two
 calibration batches are excluded from measured samples. Fresh cached-winner
-confirmation likewise calibrates two checked batches before its three fresh
-measured pairs. Tiny helpers are not exempt from timing qualification.
+confirmation likewise calibrates two checked batches before at least 8 fresh measured pairs in precise, or 3 in quick. Tiny helpers are not exempt from timing qualification.

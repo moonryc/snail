@@ -69,7 +69,7 @@ in a successful report with original retention if needed.
 - `runtime_versions`: `requested` original advisory object/null; actual
   `detected_node`; `detected_postgres` for SQL (null for TS/JS); explanatory status.
 - `original_measurements` and each candidate's `measurements`:
-  - `timings_per_size`: actual `{size, median_us, confidence_us:{lower,upper}}`.
+  - `timings_per_size`: actual `{size, samples, median_us, confidence_us:{lower,upper}}`.
     Empty/partial means no complete eligible timing set, never fabricated data.
   - `confidence_level`: quick three-sample exploratory **0.75**, precise nominal
     **0.95** when enough samples; partial sets lower the conservative level or
@@ -156,7 +156,9 @@ See [diagnostic limits and rules](known-fixes.md).
 Each candidate has `timings: measured`, `cached (confirmed)` or
 `cached (unconfirmed, not selected)`. For imported comparisons,
 `measurements.cache_confirmation` exposes the fresh alternating largest-size
-comparison (or incomplete reason). Imported timing summaries alone can never
+comparison (at least 8 measured pairs in precise, 3 in quick, or an incomplete
+reason). Each timing point carries its actual sample count; imported counts
+remain historical and do not substitute for fresh confirmation. Imported timing summaries alone can never
 select a winner, including when only the baseline was cached. A failed or
 budget-limited confirmation is labelled `not selected: unconfirmed cached timing`.
 See [cache policy](cache.md).

@@ -111,7 +111,7 @@ fn async_rules_win_and_dependency_loop_skips() {
     for name in ["await-loop", "batch-mock"] {
         let mut positive = example(name, false);
         if name == "await-loop" {
-            positive["mocks"][0]["delay_ms"] = json!(5);
+            positive["mocks"][0]["delay_ms"] = json!(2);
         }
         let r = run_mode(&positive, None, &[], "precise");
         assert_eq!(r["quick_budget_reached"], false);

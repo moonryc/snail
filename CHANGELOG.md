@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Require at least 8 fresh deciding samples for precise winners and precise
+  cached confirmation (quick stays exploratory at 3); report failed timing
+  predicates distinctly and count observations in each timing summary.
+
 - Require resolved deciding-size timing intervals and gain floors between
   conservative confidence bounds; unresolved timing cannot select a winner.
 - Amortize fast candidates and cached confirmation with shared calibrated input

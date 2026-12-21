@@ -495,4 +495,14 @@ fn cached_winner_report_distinguishes_fresh_confirmation() {
         let text = fs::read_to_string(entry.path()).unwrap();
         assert!(!text.contains("cache_confirmation"));
     }
+    let precise_hit = run(dir.path(), &m, "precise", &["--cache-timings"]);
+    assert_eq!(precise_hit["decision"]["winner"], "same", "{precise_hit:#}");
+    assert_eq!(
+        precise_hit["candidates"][0]["measurements"]["cache_confirmation"]["confirmed"], true,
+        "{precise_hit:#}"
+    );
+    assert_eq!(
+        precise_hit["candidates"][0]["measurements"]["cache_confirmation"]["samples"], 8,
+        "{precise_hit:#}"
+    );
 }

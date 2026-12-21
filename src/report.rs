@@ -82,32 +82,47 @@ impl CacheConfirmation {
     ) -> Self {
         let original = crate::execution::summarize(size, baseline);
         let measured = crate::execution::summarize(size, candidate);
-        let confirmed = match (&original, &measured) {
-            (Some(base), Some(value)) => {
-                crate::selection::select(
-                    std::slice::from_ref(base),
-                    &[crate::selection::Evaluation {
+        let samples = baseline.len().min(candidate.len());
+        let reason = if samples < crate::selection::minimum_samples(mode) {
+            Some(format!(
+                "too few samples ({}<{})",
+                samples,
+                crate::selection::minimum_samples(mode)
+            ))
+        } else {
+            match (&original, &measured) {
+                (Some(base), Some(value)) => {
+                    let evaluation = crate::selection::Evaluation {
                         id: "confirmation".into(),
                         passed: true,
                         timings: vec![value.clone()],
-                    }],
-                    thresholds,
-                    mode,
-                )
-                .winner
-                    == "confirmation"
+                    };
+                    let decision = crate::selection::select(
+                        std::slice::from_ref(base),
+                        std::slice::from_ref(&evaluation),
+                        thresholds,
+                        mode,
+                    );
+                    crate::selection::not_selected_reason(
+                        std::slice::from_ref(base),
+                        &evaluation,
+                        thresholds,
+                        &decision,
+                        mode,
+                    )
+                }
+                _ => Some("fresh samples invalid or incomplete".into()),
             }
-            _ => false,
         };
         Self {
             original,
             candidate: measured,
-            samples: baseline.len().min(candidate.len()),
-            confirmed,
-            reason: (!confirmed)
-                .then(|| "fresh largest-size gain floors not met or samples incomplete".into()),
+            samples,
+            confirmed: reason.is_none(),
+            reason,
         }
     }
+
     pub fn incomplete(reason: String) -> Self {
         Self {
             original: None,

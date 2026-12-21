@@ -472,7 +472,8 @@ fn put(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), Error> {
 
 /// Distribution-free order-statistic median interval (binomial sign interval).
 /// At n=3 the range is only 75% coverage; at n>=8 it is >=95% under IID samples.
-/// Runtime noise need not be IID, so this is descriptive, never a selection gate.
+/// Runtime noise need not be IID; bounds/counts are a conservative qualification
+/// heuristic, not a formal significance or adaptive-coverage guarantee.
 pub(crate) fn summarize(size: u64, samples: &[f64]) -> Option<Timing> {
     if samples.len() < 3 || samples.iter().any(|v| !v.is_finite() || *v <= 0.0) {
         return None;
@@ -1377,8 +1378,9 @@ pub fn evaluate_cached<'a>(
         let result = (|| -> Result<crate::report::CacheConfirmation, (usize, String)> {
             let size_index = size_count - 1;
             let mut fresh = [Vec::new(), Vec::new()];
-            for round in 0..5 {
-                let batch = 100_000 + index * 5 + round;
+            let rounds = 2 + selection::minimum_samples(mode);
+            for round in 0..rounds {
+                let batch = 100_000 + index * 10 + round;
                 let mut pair_times = [0.0_f64; 2];
                 let mut slowest_wall = 0.0_f64;
                 let expected=workers[0].as_mut().unwrap().request(json!({"op":"oracle","index":size_index,"batch":batch,"count":iterations[size_index]}),sampling_deadline).map_err(|e|(0,e))?["hashes"].as_array().unwrap().clone();
@@ -1413,7 +1415,7 @@ pub fn evaluate_cached<'a>(
                         .saturating_duration_since(Instant::now())
                         .as_secs_f64()
                         * 1e6
-                        / ((5 - round) * 3) as f64
+                        / ((rounds - round) * 3) as f64
                         * 0.6;
                     let calibrated = calibrate_iterations(
                         pair_times[0],
@@ -1629,6 +1631,12 @@ pub fn evaluate_cached<'a>(
             candidate.reason = Some(report.decision.reason.clone());
         } else {
             candidate.not_selected_reason = candidate.reason.clone().or_else(|| {
+                if budget_capped
+                    && (evaluation.timings.len() != size_count
+                        || report.original_measurements.timings_per_size.len() != size_count)
+                {
+                    return Some("budget reached".into());
+                }
                 if !cache.permits_selection(offset + 1, &candidate.measurements)
                     && selection::select(
                         &report.original_measurements.timings_per_size,

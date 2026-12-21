@@ -143,6 +143,13 @@ comparison needs a short fresh alternating confirmation at the largest size,
 inside the same budget and with unchanged gain floors. Reports distinguish
 `timings: measured`, `cached (confirmed)` and `cached (unconfirmed, not selected)`.
 
+Precise winners need **at least eight fresh samples per deciding variant**,
+including cached confirmation. Quick uses three and remains exploratory.
+The 10% floor is applied to conservative interval bounds, not just medians:
+with equal 2–5% relative interval half-widths, the median gain in practice needs
+about **14–19%**, plus the 1 µs absolute floor (or stricter manifest floors).
+
+
 Generated input contracts include unique object-key tuples, string samples/simple
 patterns and enum values with virtual named enum imports; see
 [the contract reference](docs/manifest.md#generated-input-contracts).
