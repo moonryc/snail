@@ -98,7 +98,7 @@ and passes afterward. The original correctness failure reason remains intact.
 
 | Date | Type / file | Wall time | Slowest step | Lesson |
 |---|---|---|---|---|
-| 2026-12-21 | Receiver/error-only original admission, workspace-link refusal and platform contracts, `tests/code_file.rs`, `tests/execution.rs`, `src/readonly_links.rs`, `tests/readonly_links_platform.rs` | focused error-only check 1.23 s; source suite 5.40 s; execution suite 68.66 s; query-count suite 39.72 s | Execution timeout contracts and fresh-server test repeats | Error-only return kinds remain explicit even when large diagnostic detail is omitted. Dependency checks inspect symlink metadata, not file contents; non-macOS CLI coverage checks refusal without running a repository test. CI supplies owned PostgreSQL fixtures on macOS so dependency-link tests execute on their supported platform. |
+| 2026-12-21 | Receiver/error-only original admission, workspace-link refusal and platform contracts, `tests/code_file.rs`, `tests/execution.rs`, `src/readonly_links.rs`, `tests/readonly_links_platform.rs`, `tests/packages.rs` | focused error-only check 1.23 s; source suite 5.40 s; execution suite 68.66 s; query-count suite 39.72 s; package suite 32.64 s | Execution timeout contracts and fresh-server test repeats | Error-only return kinds remain explicit even when large diagnostic detail is omitted. Dependency checks inspect symlink metadata, not file contents; non-macOS CLI coverage checks refusal without running a repository test. CI supplies owned PostgreSQL fixtures on macOS so dependency-link tests execute on their supported platform. |
 | 2026-12-21 | Contextual source ranges and dependency-copy contracts, `src/code_file/fragment.rs`, `src/readonly_links.rs`, `tests/code_file.rs`, `tests/query_count.rs` | units 0.39 s; source-range suite 4.55 s; real query-count suite 39.79 s; full strict suite 324.693 s (319/319) | Repeated real-server original/candidate runs | Sparse dependency files test the copy cap without allocating a large payload. Validate symlink identity and reads through ordinary tooling; compile normalized export/method forms and verify copied replacement context with the real test oracle. |
 | 2026-12-21 | Keyset-row matcher and real SQL admission/selection, `src/known_fixes/keyset.rs`, `tests/known_fixes.rs` | 7 rule units 0.01 s; expanded SQL contract 45.15 s | Existing precise SQL comparison 8.43 s; new precise row win 3.82 s | Require strict prefixes, exact ordering and clone-schema NOT NULL before preparing a row proposal. Observed equality with NULL data cannot replace schema admission. Require all three sizes and >=8 samples for a precise win. |
 | 2026-12-20 | Usage-state defaults and overrides, `tests/adoption.rs` | 0.69 s targeted; full-gate adoption group 0.895 s | CLI subprocess startup | Isolate HOME, XDG_STATE_HOME and the journal override per subprocess; verify fallback, off, no-home and tool version without touching the real journal. |
@@ -319,17 +319,19 @@ command/environment text, and fails closed if unavailable.
 
 `SNAIL_CI=1 python3 scripts/test.py` fails on every self-skip or ignored test
 unless an exact target/test **and diagnostic** is listed in
-`tests/ci-skips.json`, with a reason. The macOS job selects
-`SNAIL_CI_SKIP_PROFILE=macos-without-postgres`: its 31 database-only exemptions
-are all executed by the PostgreSQL job. Formatter/package fixtures have no
-exemption. Uncaptured SKIP diagnostics, unnamed ignored summaries, and unknown
+`tests/ci-skips.json`, with a reason. CI selects no exemption profile: the
+macOS job provisions two owned PostgreSQL instances and runs the full strict
+gate, including dependency-linked query-count tests. The optional local
+`SNAIL_CI_SKIP_PROFILE=macos-without-postgres` profile is only for machines
+without those fixtures. Formatter/package fixtures have no exemption. Uncaptured SKIP diagnostics, unnamed ignored summaries, and unknown
 profiles fail closed. Python contracts may not skip.
 
 The PostgreSQL job captures `--show-output` (including successful test output)
 and invokes `python3 scripts/test.py --check-log <log>`: this zero-skip checker
 also fails on ignored tests, missing summaries or failures. Both CI jobs set
 `SNAIL_CI=1`; shell pipefail preserves Cargo failures. The SQL doctor adoption
-target is included so each macOS exemption has counterpart coverage.
+target is included. Linux also checks that dependency links refuse before any
+repository test is run; dependency-backed tests execute on macOS.
 
 The nine original synthetic policy contracts failed before enforcement; all
 18 runner contracts now pass. Exact-test verification exercised all 31 DB-only
