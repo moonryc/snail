@@ -197,3 +197,31 @@ mod tests {
         assert!(Links::new(&repo, &["missing".into()], &[]).is_err());
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod workspace_regressions {
+    use super::*;
+    #[test]
+    fn dependency_package_links_cannot_point_back_into_repository_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        fs::create_dir_all(repo.join("packages/pkg")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/f.js"), "function f() {}\n").unwrap();
+        fs::create_dir_all(repo.join("node_modules")).unwrap();
+        for (relative, name, configured) in [
+            ("node_modules/pkg", "pkg", vec![]),
+            ("node_modules/@scope/pkg", "@scope/pkg", vec![]),
+            ("node_modules/outer/node_modules/inner", "inner", vec![]),
+            ("vendor/local", "local", vec![PathBuf::from("vendor")]),
+        ] {
+            fs::create_dir_all(repo.join(relative).parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(repo.join("packages/pkg"), repo.join(relative)).unwrap();
+            let result = Links::new(&repo, &configured, &[repo.join("src/f.js")]);
+            assert!(result.is_err(), "workspace package {name} must not run original source outside the copy");
+            let error = result.err().unwrap().to_string();
+            assert!(error.contains(name), "{error}");
+            fs::remove_file(repo.join(relative)).unwrap();
+        }
+    }
+}
