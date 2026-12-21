@@ -78,7 +78,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --offline --all-targets -- -D warnings
       # Seatbelt unit tests belong to the macOS job; Linux exercises SQL here.
-      - run: cargo test --locked --offline --lib sql::
+      - run: 'cargo test --locked --offline --lib sql::'
       - run: cargo test --locked --offline --test postgres --test postgres_review --test pg_adopt --test known_fixes --test cache --test query_count -- --nocapture
       - run: cargo build --locked --offline
       - name: Stop disposable query-count server
