@@ -1,0 +1,100 @@
+use serde_json::{Value, json};
+
+fn manifest() -> Value {
+    json!({"version":1,"language":"js","original":{"code":"function f(x) { return x*2; }","entry":"f"},"candidates":[],"inputs":{"cases":[{"args":[2]}],"types":[{"type":"number"}],"generated_sizes":[16,64,256]}})
+}
+
+#[test]
+fn real_sets_are_additive_and_do_not_change_generated_inputs() {
+    let original = manifest();
+    let baseline = snail::manifest::parse(original.to_string().as_bytes()).unwrap();
+    let mut supplied = original;
+    supplied["workload"] = json!([{"name":"observed","cases":[{"args":[37]}]}]);
+    let parsed = snail::manifest::parse(supplied.to_string().as_bytes()).unwrap();
+    assert_eq!(parsed.generation_seed, baseline.generation_seed);
+    assert_ne!(parsed.hash, baseline.hash);
+    assert_eq!(parsed.manifest.inputs.cases[0].args, vec![json!(2)]);
+    assert_eq!(parsed.manifest.inputs.generated_sizes, Some(vec![16,64,256]));
+}
+
+#[test]
+fn workload_names_cases_and_resource_bounds_are_strict() {
+    for workload in [
+        json!([{"name":"observed","cases":[]}]),
+        json!([{"name":"generated","cases":[{"args":[2]}]}]),
+        json!([{"name":"observed","cases":[{"args":[2]}]},{"name":"observed","cases":[{"args":[3]}]}]),
+        json!([{"name":"observed","cases":[{"args":vec![0;65]}]}]),
+        json!([{"name":"observed","cases":[{"args":[2]}],"replace_generated":true}]),
+    ] {
+        let mut input = manifest(); input["workload"] = workload;
+        assert!(snail::manifest::parse(input.to_string().as_bytes()).is_err());
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod execution {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    fn input(candidate: &str) -> Value {
+        json!({"version":1,"language":"js","original":{"code":"function f(xs) { const out=[]; for(const x of xs) if(!out.includes(x)) out.push(x); return out; }","entry":"f"},"candidates":[{"id":"rewrite","source":"agent","code":candidate}],"inputs":{"cases":[{"args":[["a","a","b"]]}],"types":[{"type":"array","items":{"type":"string"}}],"generated_sizes":[128,256,512]},"workload":[{"name":"observed","cases":[{"args":[["observed-only","a","a"]]}]}]})
+    }
+    fn run(input: Value) -> Value {
+        let root = tempfile::tempdir().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_snail"))
+            .env("SNAIL_USAGE_LOG", "off").args(["--workdir", root.path().to_str().unwrap(),"--known-fixes","off"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&fs::read(root.path().join("report.json")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn candidate_wrong_only_on_real_cases_cannot_win() {
+        let report = run(input("function f(xs) { return xs.includes('observed-only') ? [] : [...new Set(xs)]; }"));
+        assert_eq!(report["decision"]["winner"], "original");
+        assert_eq!(report["input_sets"][0]["kind"], "generated");
+        assert_eq!(report["input_sets"][1]["name"], "observed");
+        assert_eq!(report["input_sets"][1]["candidates"][0]["status"], "failed");
+        assert_eq!(report["candidates"][0]["workload_qualified"], false);
+    }
+
+    #[test]
+    fn real_cases_never_replace_the_generated_correctness_gate() {
+        let report = run(input("function f(xs) { return xs.includes('observed-only') ? [...new Set(xs)] : []; }"));
+        assert_eq!(report["decision"]["winner"], "original");
+        assert_eq!(report["input_sets"][0]["candidates"][0]["status"], "failed");
+        assert!(report["input_sets"][1]["candidates"][0]["measurements"]["edge_cases_failed"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_shared_qualifier_can_win_without_winning_every_set_locally() {
+        let mut input = input("function f(xs) { if(xs[0]==='observed-only') { let out=[]; for(let pass=0;pass<8;pass++){out=[];for(const x of xs)if(!out.includes(x))out.push(x);}return out;} return [...new Set(xs)]; }");
+        input["candidates"][0]["id"] = json!("local-fast");
+        input["candidates"].as_array_mut().unwrap().push(json!({"id":"shared-fast","source":"agent","code":"function f(xs) { return [...new Set([...new Set(xs)])]; }"}));
+        let values: Vec<_> = (0..256).map(|i| format!("value-{i}")).collect();
+        let mut observed = values.clone(); observed.insert(0, "observed-only".into());
+        input["workload"] = json!([
+            {"name":"observed","cases":[{"args":[observed]}]},
+            {"name":"bulk","cases":[{"args":[values.clone()]},{"args":[values]}]}
+        ]);
+        let report = run(input);
+        assert_eq!(report["input_sets"].as_array().unwrap().len(), 3);
+        assert_eq!(report["input_sets"][0]["decision"]["winner"], "local-fast");
+        assert_eq!(report["input_sets"][1]["decision"]["winner"], "shared-fast");
+        assert_eq!(report["decision"]["winner"], "shared-fast", "{}", report["decision"]);
+        assert_eq!(report["candidates"][1]["workload_qualified"], true);
+        for set in report["input_sets"].as_array().unwrap() {
+            assert_eq!(set["original_measurements"]["from_cache"], false);
+            assert!(set["original_measurements"]["post_timing_checks_passed"].as_bool().unwrap());
+        }
+        for set in &report["input_sets"].as_array().unwrap()[1..] {
+            let calls = set["original_measurements"]["timed_calls_checked"].as_u64().unwrap();
+            assert!(calls > 0);
+            assert_eq!(calls % set["case_count"].as_u64().unwrap(), 0);
+        }
+    }
+}
