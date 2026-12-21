@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fail CI on required test skips/ignored tests; allow only exact, explained
+  database exemptions in the macOS job, with zero-skip PostgreSQL coverage.
+  Attribute direct-stderr SQL fixture skips correctly instead of counting passes.
+
 - Give trusted query-count tests a unique process marker; kill and report marked
   detached descendants after exit/timeout/signals and refuse incomplete cleanup.
 

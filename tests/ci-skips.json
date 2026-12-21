@@ -1,0 +1,38 @@
+{
+  "macos-without-postgres": {
+    "reason": "The macOS timing job intentionally has no PostgreSQL fixture. The postgres job executes every listed database contract against two disposable servers and forbids skips.",
+    "tests": {
+      "adoption::doctor_postgres_catalog_rights_on_explicit_throwaway_server": "SKIP: needs explicit throwaway SNAIL_TEST_PG_URL",
+      "cache::sql_cache_invalidates_on_template_data_change": "SKIP cache SQL fixture: set SNAIL_TEST_PG_URL",
+      "known_fixes::sql_rules_win_reject_false_unique_claim_and_show_first_path": "SKIP known-fix SQL suite: set SNAIL_TEST_PG_URL (Ubuntu CI runs it)",
+      "pg_adopt::adoption_never_discovers_a_database_on_another_server": "SKIP two-server adoption contract: two disposable URLs required",
+      "pg_adopt::adoption_preserves_identity_data_connections_and_unrelated_databases": "SKIP adoption contract: disposable server URL unset",
+      "pg_adopt::adoption_refuses_a_postgresql_template_without_changes": "SKIP adoption restriction contract: disposable server URL unset",
+      "pg_adopt::adoption_refuses_an_existing_description_without_changes": "SKIP adoption restriction contract: disposable server URL unset",
+      "pg_adopt::adoption_refuses_disabled_connections_without_changes": "SKIP adoption restriction contract: disposable server URL unset",
+      "postgres::real_postgres_contract": "SKIP PostgreSQL real-server suite: set SNAIL_TEST_PG_URL to a disposable server (CI runs it)",
+      "postgres_review::array_prefix_rewrite_is_rejected_without_large_explicit_or_timed_arrays": "SKIP SQL review arrays: SNAIL_TEST_PG_URL unset",
+      "postgres_review::cleanup_signal_int_drops_scratch_before_exit": "SKIP SQL review sigint: SNAIL_TEST_PG_URL unset",
+      "postgres_review::cleanup_signal_term_drops_scratch_before_exit": "SKIP SQL review sigterm: SNAIL_TEST_PG_URL unset",
+      "postgres_review::cleanup_sweep_only_old_inactive_exactly_named_tool_clones": "SKIP SQL review sweep: SNAIL_TEST_PG_URL unset",
+      "postgres_review::order_hidden_keys_keep_exact_order_and_report_the_conservative_note": "SKIP SQL review hiddenkeys: SNAIL_TEST_PG_URL unset",
+      "postgres_review::order_peers_allow_legal_tiebreaks_but_not_different_group_order": "SKIP SQL review peers: SNAIL_TEST_PG_URL unset",
+      "postgres_review::phase_two_cte_insert_temporal_json_and_parameter_contracts": "SKIP SQL review shapes: SNAIL_TEST_PG_URL unset",
+      "query_count::query_count_disqualifies_tracking_reset_and_cross_database_candidates": "SKIP: explicit disposable SNAIL_TEST_PG_URL required",
+      "query_count::query_count_missing_preload_is_runtime_unavailable": "SKIP: needs explicit throwaway SNAIL_TEST_PG_OTHER_URL without pg_stat_statements",
+      "query_count::query_count_n_plus_one_contract_and_environment_scrub": "SKIP: needs explicit throwaway SNAIL_TEST_PG_URL",
+      "query_count::query_count_normal_exit_cleans_detached_children_not_unrelated_processes": "SKIP: explicit disposable SNAIL_TEST_PG_URL required",
+      "query_count::query_count_refuses_login_with_connect_to_another_database": "SKIP: explicit disposable SNAIL_TEST_PG_URL required",
+      "query_count::query_count_refuses_non_disposable_server_before_test_execution": "SKIP: explicit disposable SNAIL_TEST_PG_URL required",
+      "query_count::query_count_refuses_public_statistics_parameter_permissions": "SKIP: explicit disposable SNAIL_TEST_PG_URL required",
+      "query_count::query_count_refuses_templates_with_public_reset_execution": "SKIP: explicit disposable SNAIL_TEST_PG_URL required",
+      "query_count::query_count_signals_remove_the_live_role_and_clone": "SKIP: explicit disposable SNAIL_TEST_PG_URL required",
+      "query_count::query_count_sweeps_only_old_marked_inactive_roles_after_clones": "SKIP: explicit disposable SNAIL_TEST_PG_URL required",
+      "query_count::query_count_uses_clone_only_unprivileged_login_and_removes_it": "SKIP: explicit disposable SNAIL_TEST_PG_URL required",
+      "query_count::query_count_wall_timeout_retains_original_and_cleans_clones": "SKIP: needs explicit throwaway SNAIL_TEST_PG_URL",
+      "snail::sql::query_count_db::tests::role_statistics_include_every_database_not_only_the_clone": "SKIP: explicit disposable SNAIL_TEST_PG_URL required",
+      "snail::sql::tests::adoption_state_rechecks_restrictions_while_locked": "SKIP locked adoption contract: disposable server URL unset",
+      "snail::sql::tests::real_transactions_rollback_and_server_readonly": "SKIP real transaction proof: SNAIL_TEST_PG_URL unset"
+    }
+  }
+}

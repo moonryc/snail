@@ -76,22 +76,78 @@ def failure_diagnostics(text):
                            for c in report.get("candidates", [])]}, separators=(",", ":")))
     return lines
 
+CAPTURED_BODY = r"(?ms)^---- ([^\n]+) stdout ----\n(.*?)(?=^---- |^test result:|\Z)"
+
+def skip_details(text):
+    passed = set(re.findall(r"(?m)^test (.+) \.\.\. ok$", text))
+    return {name: [line for line in body.splitlines() if re.match(r"^SKIP(?:\s|:)", line)]
+            for name, body in re.findall(CAPTURED_BODY, text)
+            if name in passed and re.search(r"(?m)^SKIP(?:\s|:)", body)}
+
 def test_counts(text):
     """Passed/failed/ignored/self-skipped counts from captured libtest output."""
     matches = re.findall(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored", text)
     counts = tuple(map(int, matches[-1])) if matches else (0, 0, 0)
-    passed_names = set(re.findall(r"(?m)^test (.+) \.\.\. ok$", text))
-    skipped = set()
-    for name, body in re.findall(r"(?ms)^---- ([^\n]+) stdout ----\n(.*?)(?=^---- |^test result:|\Z)", text):
-        if name in passed_names and re.search(r"(?m)^SKIP(?:\s|:)", body):
-            skipped.add(name)
-    skipped_count = min(len(skipped), counts[0])
+    skipped_count = min(len(skip_details(text)), counts[0])
     return counts[0] - skipped_count, counts[1], counts[2], skipped_count
+
+def ci_allowlist(profile):
+    """Checked-in, exact-test/diagnostic exemptions with a human explanation."""
+    if not profile:
+        return {}
+    profiles = json.loads((ROOT / "tests" / "ci-skips.json").read_text())
+    if profile not in profiles:
+        raise ValueError("unknown CI skip profile: " + profile)
+    entry = profiles[profile]
+    reason = entry.get("reason", "")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("CI skip profile requires an explanation")
+    return {name: {"message": message, "reason": reason}
+            for name, message in entry["tests"].items()}
+
+def ci_skip_errors(target, text, allowed):
+    errors = []
+    for name, messages in skip_details(text).items():
+        key = target + "::" + name
+        entry = allowed.get(key, {})
+        if (not entry.get("reason", "").strip() or
+                not entry.get("message") or messages != [entry["message"]]):
+            errors.append("UNAPPROVED SKIP " + key + ": " + " | ".join(messages))
+    ignored = re.findall(r"(?m)^test (.+) \.\.\. ignored(?:,.*)?$", text)
+    if len(ignored) < sum(map(int, re.findall(r"test result: (?:ok|FAILED)\. \d+ passed; \d+ failed; (\d+) ignored", text))):
+        errors.append("UNAPPROVED SKIP " + target + ": unattributed ignored tests")
+    for name in ignored:
+        key = target + "::" + name
+        entry = allowed.get(key, {})
+        if not entry.get("reason", "").strip() or entry.get("message") != "libtest ignored":
+            errors.append("UNAPPROVED SKIP " + key + ": libtest ignored")
+    outside = re.sub(CAPTURED_BODY, "", text)
+    if re.search(r"(?m)^(?:test .+ \.\.\. )?SKIP(?:\s|:)", outside):
+        errors.append("UNAPPROVED SKIP " + target + ": uncaptured diagnostic; use captured eprintln")
+    return errors
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--group", help="only this Cargo test target (development)")
+    parser.add_argument("--check-log", type=Path, help="fail on skips/ignored tests in a captured libtest log")
     args = parser.parse_args()
+    try:
+        allowed = ci_allowlist(os.environ.get("SNAIL_CI_SKIP_PROFILE", ""))
+    except (ValueError, OSError) as error:
+        print("ERROR: " + str(error))
+        return 1
+    if args.check_log:
+        text = args.check_log.read_text()
+        errors = ci_skip_errors("captured", text, {})
+        if not re.search(r"test result: (?:ok|FAILED)\.", text):
+            errors.append("ERROR: captured log has no test summary")
+        if re.search(r"test result: FAILED\.", text):
+            errors.append("ERROR: captured log has failed tests")
+        for error in errors:
+            print(error)
+        return int(bool(errors))
+    enforce_skips = os.environ.get("SNAIL_CI") == "1"
+    policy_errors = []
     os.chdir(ROOT)
     print("Environment: Node=" + subprocess.check_output(["node", "--version"], text=True).strip()
           + "; TZ=" + os.environ.get("TZ", "inherited")
@@ -101,6 +157,9 @@ def main():
     runner_suite = unittest.defaultTestLoader.discover("tests", pattern="test_test_runner.py")
     runner_result = unittest.TextTestRunner(verbosity=0).run(runner_suite)
     if not runner_result.wasSuccessful():
+        return 1
+    if enforce_skips and runner_result.skipped:
+        print("UNAPPROVED SKIP Python runner contracts")
         return 1
     print(f"runner contracts: {runner_result.testsRun} tests; skipped={len(runner_result.skipped)}", flush=True)
     build = subprocess.run(["cargo", "test", "--locked", "--offline", "--no-run", "--message-format=json"], capture_output=True, text=True)
@@ -131,6 +190,8 @@ def main():
             result = subprocess.run([executable, *names, "--exact", "--test-threads", str(threads), "--show-output"], stdout=log, stderr=subprocess.STDOUT)
         text = path.read_text()
         counts = test_counts(text)
+        if enforce_skips:
+            policy_errors.extend(ci_skip_errors(target, text, allowed))
         return label, time.monotonic()-start, result.returncode, counts, len(names), path
     safe = []
     serial = []
@@ -169,6 +230,12 @@ def main():
         print(f"group {row[0]:24} {row[1]:7.3f}s passed/failed/ignored/skipped={row[3]}", flush=True)
     doc_start = time.monotonic()
     docs = subprocess.run(["cargo", "test", "--locked", "--offline", "--doc"], capture_output=True, text=True) if not args.group else None
+    if enforce_skips and docs:
+        policy_errors.extend(ci_skip_errors("doctest", docs.stdout + docs.stderr, allowed))
+    for error in policy_errors:
+        print(error)
+    if enforce_skips and allowed:
+        print("CI skip exemptions: " + next(iter(allowed.values()))["reason"])
     totals = tuple(sum(row[3][i] for row in rows) for i in range(4))
     totals = (totals[0] + runner_result.testsRun - len(runner_result.skipped), totals[1], totals[2], totals[3] + len(runner_result.skipped))
     failed = [r for r in rows if r[2] or r[3][1] or sum(r[3]) != r[4]]
@@ -181,7 +248,7 @@ def main():
     if sum(totals) != discovered:
         print("ERROR: discovered/executed test counts differ")
         return 1
-    return 1 if failed or (docs and docs.returncode) else 0
+    return 1 if failed or policy_errors or (docs and docs.returncode) else 0
 
 if __name__ == "__main__":
     raise SystemExit(main())

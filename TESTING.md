@@ -311,3 +311,28 @@ reports the found PIDs and a copy-local JSON record. A normal-exit contract also
 checks detached-child disqualification and leaves an unmarked control process
 untouched. Inspection uses BSD-style `ps eww -U <uid>` on macOS/Linux, never logs
 command/environment text, and fails closed if unavailable.
+
+### CI skips are explicit failures
+
+`SNAIL_CI=1 python3 scripts/test.py` fails on every self-skip or ignored test
+unless an exact target/test **and diagnostic** is listed in
+`tests/ci-skips.json`, with a reason. The macOS job selects
+`SNAIL_CI_SKIP_PROFILE=macos-without-postgres`: its 31 database-only exemptions
+are all executed by the PostgreSQL job. Formatter/package fixtures have no
+exemption. Uncaptured SKIP diagnostics, unnamed ignored summaries, and unknown
+profiles fail closed. Python contracts may not skip.
+
+The PostgreSQL job captures `--show-output` (including successful test output)
+and invokes `python3 scripts/test.py --check-log <log>`: this zero-skip checker
+also fails on ignored tests, missing summaries or failures. Both CI jobs set
+`SNAIL_CI=1`; shell pipefail preserves Cargo failures. The SQL doctor adoption
+target is included so each macOS exemption has counterpart coverage.
+
+The nine original synthetic policy contracts failed before enforcement; all
+18 runner contracts now pass. Exact-test verification exercised all 31 DB-only
+self-skips without URLs: the profile accepted each expected diagnostic, an empty
+allowlist rejected all 31, and none was counted as a pass. Nine older DB skips
+had previously bypassed libtest capture via direct stderr writes; captured
+`eprintln!` now gives them per-test attribution. The older reported 12 macOS DB
+skips were therefore 21 actual skips, not 12. Main's formatter workflow already
+used `SNAIL_TEST_PRETTIER_PACKAGE`; no obsolete prefix was present there.

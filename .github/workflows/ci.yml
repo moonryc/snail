@@ -10,6 +10,8 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 20
     env:
+      SNAIL_CI: '1'
+      SNAIL_CI_SKIP_PROFILE: macos-without-postgres
       SNAIL_TEST_PRETTIER_PACKAGE: ${{ github.workspace }}/tests/tools/node_modules/prettier
     steps:
       - uses: actions/checkout@v4
@@ -54,6 +56,7 @@ jobs:
           --health-timeout 5s
           --health-retries 20
     env:
+      SNAIL_CI: '1'
       SNAIL_TEST_PG_DIAGNOSTICS: '1'
       SNAIL_TEST_PG_URL: postgres://postgres:snail_ci_fixture_only@127.0.0.1:5432/postgres
       SNAIL_TEST_PG_OTHER_URL: postgres://postgres:snail_ci_fixture_only@localhost:5433/postgres
@@ -78,8 +81,18 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --offline --all-targets -- -D warnings
       # Seatbelt unit tests belong to the macOS job; Linux exercises SQL here.
-      - run: 'cargo test --locked --offline --lib sql::'
-      - run: cargo test --locked --offline --test postgres --test postgres_review --test pg_adopt --test known_fixes --test cache --test query_count -- --nocapture
+      - name: SQL unit contracts (no skips)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --offline --lib sql:: -- --show-output 2>&1 | tee target/ci-postgres-unit.log
+          python3 scripts/test.py --check-log target/ci-postgres-unit.log
+      - name: Database integration contracts (no skips)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --offline --test postgres --test postgres_review --test pg_adopt --test adoption --test known_fixes --test cache --test query_count -- --show-output 2>&1 | tee target/ci-postgres-integration.log
+          python3 scripts/test.py --check-log target/ci-postgres-integration.log
       - run: cargo build --locked --offline
       - name: Stop disposable query-count server
         if: always()

@@ -3831,11 +3831,7 @@ mod tests {
     #[test]
     fn real_transactions_rollback_and_server_readonly() {
         let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
-            use std::io::Write;
-            let _ = writeln!(
-                std::io::stderr(),
-                "SKIP real transaction proof: SNAIL_TEST_PG_URL unset"
-            );
+            eprintln!("SKIP real transaction proof: SNAIL_TEST_PG_URL unset");
             return;
         };
         let name = format!("snail_tpl_tx_{}", std::process::id());
