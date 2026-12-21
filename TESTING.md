@@ -204,3 +204,20 @@ subject to the unchanged input-memory and slowest-variant wall caps. Two
 calibration batches are excluded from measured samples. Fresh cached-winner
 confirmation likewise calibrates two checked batches before 8–128 fresh measured pairs in precise (until a bound decision or
 budget/sample cap), or 3 in quick. Tiny helpers are not exempt from timing qualification.
+
+## Adoption-state and test-accounting contracts
+
+Three CLI restrictions and one same-object-lock catalog recheck fail before
+rejecting native PostgreSQL templates, disabled connections and foreign comments.
+They pass afterward; the full two-server adoption target is 6/6 (7.52 s), with
+identity/data/flags and unrelated databases preserved. The locked check is 0.15 s.
+
+Seven pure Python result-accounting contracts run before Cargo in
+`scripts/test.py`; two fail before the skip fix and all pass afterward (0.001 s).
+Successful captured tests with an explicit `SKIP` line count as skipped, not
+passed. Failed/ignored tests are never hidden, duplicate markers count once,
+and counts still reconcile with discovery. A one-server adoption target proves
+the two-server self-skip: 13 discovered,12 passed,1 skipped (17.624 s including build).
+`TOTAL` includes the Python contracts, and every count tuple now has
+passed/failed/ignored/skipped columns. The full gate supplies both independent
+throwaway servers, so none of those contracts is skipped.

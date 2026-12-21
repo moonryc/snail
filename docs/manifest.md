@@ -463,3 +463,7 @@ exploratory. Bounds that cannot clear the floors report
 reports `budget reached`. Smaller-size regression allowances are unchanged.
 Failure logs from CI are retained as artifacts; missing log files make the
 upload step fail explicitly.
+
+For equal 2–5% relative interval half-widths, the conservative 10% floor means
+roughly 13–19% median gain (about 13.5–18.6%), in addition to the absolute floor.
+This is not a separate raised threshold; it follows from comparing bounds.

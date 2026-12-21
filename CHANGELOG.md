@@ -4,24 +4,29 @@
 
 ## 1.3.0
 
+- **Important — selection:** earlier versions could select a winner on noisy,
+  unresolved timings. Require conservative candidate-upper versus baseline-lower
+  gain floors, median floors, and existing smaller-size protection. Wide but
+  separated bounds can win; the 5% width target is only a stopping/report label.
+  Precise needs 8 fresh deciding samples, quick 3 is exploratory; report actual
+  fixed-n coverage and predicate-specific refusal reasons. Adapt up to 128 rounds
+  inside unchanged budgets, including fresh cached confirmation.
+- **Important — calibration:** shared checked input counts retain baseline
+  targets of 20 ms precise/2 ms quick and give the fastest observed body a 1 ms
+  floor, subject to unchanged wall/input-memory caps. Cached confirmation
+  excludes two checked warmup pairs and still needs fresh evidence.
+- **Important — SQL intervals:** final SQL summaries now use the same
+  order-statistic intervals as TS and adaptive stopping, rather than a min/max
+  range in which one outlier pair could veto a real fivefold gain.
+
 - Keep deterministic `epoch`, `infinity`, `-infinity` and `allballs` temporal
   constants available while refusing clock-relative keywords.
 
 - Add explicit `pg-template --adopt NAME` for existing idle databases owned by
   the connected role on the supplied server, with atomic marking and precise
-  refusal reasons. Preserve database identity/data/settings; touch no others.
-- Require at least 8 fresh deciding samples for precise winners and precise
-  cached confirmation (quick stays exploratory at 3); report failed timing
-  predicates distinctly and count observations in each timing summary.
-
-- Require deciding-size gain floors between conservative confidence bounds;
-  interval narrowness alone cannot authorize a winner. Use up to 128 precise
-  rounds inside unchanged budgets, stopping on clear bounds or the precision
-  target; report actual fixed-n interval coverage.
-- Amortize fast candidates and cached confirmation with shared calibrated input
-  counts, without increasing memory/wall caps; align SQL final median intervals
-  with the intervals already used by adaptive stopping.
-
+  refusal reasons. Refuse native PostgreSQL templates, disabled connections and
+  existing foreign comments in both initial and locked checks; never overwrite
+  them. Preserve database identity/data/settings; touch no others.
 - Reject indirect clock-reading temporal casts through nested/computed text,
   columns, text parameters and subqueries; retain fixed/typed temporal values
   and explicit-format date parsers.

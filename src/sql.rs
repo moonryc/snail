@@ -758,8 +758,9 @@ pub fn refresh_template_with_options(
     result
 }
 
+// Initial preflight and same-OID locked recheck use this complete validator.
 fn adoption_state(client: &mut impl postgres::GenericClient, name: &str) -> Result<u32, Error> {
-    let row=client.query_opt("SELECT d.oid, d.datdba=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user), EXISTS(SELECT 1 FROM pg_catalog.pg_stat_activity WHERE datid=d.oid), (SELECT rolcreatedb OR rolsuper FROM pg_catalog.pg_roles WHERE rolname=current_user) FROM pg_catalog.pg_database d WHERE datname=$1",&[&name]).map_err(|e|runtime(pg_error(e)))?
+    let row=client.query_opt("SELECT d.oid, d.datdba=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user), EXISTS(SELECT 1 FROM pg_catalog.pg_stat_activity WHERE datid=d.oid), (SELECT rolcreatedb OR rolsuper FROM pg_catalog.pg_roles WHERE rolname=current_user), d.datistemplate, d.datallowconn, pg_catalog.shobj_description(d.oid,'pg_database') FROM pg_catalog.pg_database d WHERE datname=$1",&[&name]).map_err(|e|runtime(pg_error(e)))?
         .ok_or_else(||runtime("cannot adopt: database does not exist on the --pg-url server"))?;
     if !row.get::<_, bool>(1) {
         return Err(runtime(
@@ -774,6 +775,25 @@ fn adoption_state(client: &mut impl postgres::GenericClient, name: &str) -> Resu
     if !row.get::<_, bool>(3) {
         return Err(runtime(
             "cannot adopt: connected role requires CREATEDB permission",
+        ));
+    }
+    if row.get::<_, bool>(4) {
+        return Err(runtime(
+            "cannot adopt: database is already a PostgreSQL template (datistemplate=true)",
+        ));
+    }
+    if !row.get::<_, bool>(5) {
+        return Err(runtime(
+            "cannot adopt: database disallows connections (datallowconn=false)",
+        ));
+    }
+    if row
+        .get::<_, Option<String>>(6)
+        .as_deref()
+        .is_some_and(|comment| comment != MARKER)
+    {
+        return Err(runtime(
+            "cannot adopt: database has an existing comment other than the tool marker; it was not overwritten",
         ));
     }
     Ok(row.get(0))
