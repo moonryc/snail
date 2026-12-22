@@ -116,6 +116,7 @@ see the [type grammar](docs/manifest.md#type-description-grammar).
 - [Public examples](examples/README.md)
 - [Supplemental real input sets and patch output](docs/workloads-and-patches.md)
 - [Read-only relative source imports](docs/relative-imports.md)
+- [Proposed Python/SQLite design (not implemented)](docs/design-python-sqlite.md)
 - [Agent guide](docs/agent-guide.md)
 - [Manifest/schema, examples, selection rule](docs/manifest.md)
 - [Execution, sandbox, tests, equality, timing, repository checks, limitations](docs/execution.md)
