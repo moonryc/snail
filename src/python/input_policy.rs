@@ -55,7 +55,11 @@ pub(crate) struct Policy {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum SqliteDomain { Standard, UnicodeScalar, ByteArray }
+pub(crate) enum SqliteDomain {
+    Standard,
+    UnicodeScalar,
+    ByteArray,
+}
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Generation {
     pub index: u32,
@@ -308,19 +312,54 @@ impl Policy {
 
     /// Domain-constrained generation for SQLite, using the same seed, phases,
     /// coverage and array-shape scheduler. Existing Python defaults are unchanged.
-    pub(crate) fn new_sqlite(types: Vec<Type>, seed: u32, domains: &[SqliteDomain]) -> Result<Self, Error> {
-        if types.len() != domains.len() { return Err(refused("SQLite generator domain count mismatch")); }
+    pub(crate) fn new_sqlite(
+        types: Vec<Type>,
+        seed: u32,
+        domains: &[SqliteDomain],
+    ) -> Result<Self, Error> {
+        if types.len() != domains.len() {
+            return Err(refused("SQLite generator domain count mismatch"));
+        }
         let mut policy = Self::new(types, seed)?;
         for (kind, domain) in policy.types.iter().zip(domains) {
-            let inner = match kind { Type::Nullable { of } => of.as_ref(), _ => kind };
+            let inner = match kind {
+                Type::Nullable { of } => of.as_ref(),
+                _ => kind,
+            };
             match (domain, inner) {
                 (SqliteDomain::Standard, _) => (),
-                (SqliteDomain::UnicodeScalar, Type::String { pattern: None, samples, .. }) if samples.is_empty() => { policy.unicode_scalar_nodes.insert(id(inner)); },
-                (SqliteDomain::ByteArray, Type::Array { items, scale: Some(false), unique_by })
-                    if unique_by.is_empty() && matches!(items.as_ref(), Type::Number { domain: NumberDomain::Integer }) => {
-                        policy.byte_nodes.insert(id(items));
+                (
+                    SqliteDomain::UnicodeScalar,
+                    Type::String {
+                        pattern: None,
+                        samples,
+                        ..
                     },
-                _ => return Err(refused("SQLite generator domain does not match parameter type")),
+                ) if samples.is_empty() => {
+                    policy.unicode_scalar_nodes.insert(id(inner));
+                }
+                (
+                    SqliteDomain::ByteArray,
+                    Type::Array {
+                        items,
+                        scale: Some(false),
+                        unique_by,
+                    },
+                ) if unique_by.is_empty()
+                    && matches!(
+                        items.as_ref(),
+                        Type::Number {
+                            domain: NumberDomain::Integer
+                        }
+                    ) =>
+                {
+                    policy.byte_nodes.insert(id(items));
+                }
+                _ => {
+                    return Err(refused(
+                        "SQLite generator domain does not match parameter type",
+                    ));
+                }
             }
         }
         Ok(policy)
@@ -511,7 +550,11 @@ impl Policy {
                 {
                     value.encode_utf16().collect()
                 } else if edge && pattern.is_none() {
-                    if self.unicode_scalar_nodes.contains(&node) { scalar_string_edge(index) } else { string_edge(index) }
+                    if self.unicode_scalar_nodes.contains(&node) {
+                        scalar_string_edge(index)
+                    } else {
+                        string_edge(index)
+                    }
                 } else {
                     let ordinal = state.next(node);
                     if let Some(Coverage::Pattern { node: n, branch }) = coverage
@@ -534,7 +577,11 @@ impl Policy {
                     } else if pattern.is_some() {
                         self.pattern(node, ordinal, if target { size } else { 4 }, edge, None)
                     } else if edge {
-                        if self.unicode_scalar_nodes.contains(&node) { scalar_string_edge(index) } else { string_edge(index) }
+                        if self.unicode_scalar_nodes.contains(&node) {
+                            scalar_string_edge(index)
+                        } else {
+                            string_edge(index)
+                        }
                     } else {
                         let text = match index % 3 {
                             0 => "e\u{301}",
@@ -741,8 +788,28 @@ fn string_edge(index: u32) -> Vec<u16> {
 // SQLite TEXT accepts Unicode scalar UTF-8, so choose this domain before
 // generation. The shared lone-surrogate edge lies outside that domain.
 fn scalar_string_edge(index: u32) -> Vec<u16> {
-    let values = ["", "a", "e\u{301}", "é", "😀", "👩‍👩‍👧‍👦", "שלום", "مرحبا", "\0", "𝒜", "\u{7f}", "\u{80}", "\u{d7ff}", "\u{e000}", "\u{ffff}", "\u{10000}", "\u{10ffff}"];
-    values[index as usize % values.len()].encode_utf16().collect()
+    let values = [
+        "",
+        "a",
+        "e\u{301}",
+        "é",
+        "😀",
+        "👩‍👩‍👧‍👦",
+        "שלום",
+        "مرحبا",
+        "\0",
+        "𝒜",
+        "\u{7f}",
+        "\u{80}",
+        "\u{d7ff}",
+        "\u{e000}",
+        "\u{ffff}",
+        "\u{10000}",
+        "\u{10ffff}",
+    ];
+    values[index as usize % values.len()]
+        .encode_utf16()
+        .collect()
 }
 
 #[cfg(test)]
@@ -804,11 +871,28 @@ mod tests {
     }
     #[test]
     fn python_default_retains_its_lone_surrogate_edge() {
-        let policy = Policy::new(vec![Type::String { samples: vec![], pattern: None, scale: Some(false) }], 7).unwrap();
+        let policy = Policy::new(
+            vec![Type::String {
+                samples: vec![],
+                pattern: None,
+                scale: Some(false),
+            }],
+            7,
+        )
+        .unwrap();
         let mut budget = Budget::default();
         let mut found = false;
         for index in 0..11 {
-            let values = policy.generated(Generation { index, edge: true, ..Generation::default() }, &mut budget).unwrap();
+            let values = policy
+                .generated(
+                    Generation {
+                        index,
+                        edge: true,
+                        ..Generation::default()
+                    },
+                    &mut budget,
+                )
+                .unwrap();
             found |= matches!(&values[0], Literal::Text(units) if units.as_slice() == [0xd800]);
         }
         assert!(found);

@@ -383,10 +383,19 @@ pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedMan
 // Preserve the legacy shared seed derivation for other languages; SQLite adds
 // its own parameter/template options to identity, without claiming database
 // contents before the snapshot stage.
-pub(crate) fn shared_generation_seed(value: &Value, language: &str, explicit: Option<u32>) -> Result<u32, Error> {
+pub(crate) fn shared_generation_seed(
+    value: &Value,
+    language: &str,
+    explicit: Option<u32>,
+) -> Result<u32, Error> {
     let mut fields = serde_json::json!({"original":value["original"],"inputs":value["inputs"],"mocks":value.get("mocks").cloned().unwrap_or(serde_json::json!([]))});
-    if language == "sqlite" { fields["sqlite"] = value["sqlite"].clone(); }
-    let hash = Sha256::digest(crate::json_input::canonical(&fields, matches!(language, "python" | "sqlite"))?);
+    if language == "sqlite" {
+        fields["sqlite"] = value["sqlite"].clone();
+    }
+    let hash = Sha256::digest(crate::json_input::canonical(
+        &fields,
+        matches!(language, "python" | "sqlite"),
+    )?);
     Ok(explicit.unwrap_or(u32::from_be_bytes(hash[..4].try_into().unwrap())))
 }
 
@@ -402,17 +411,24 @@ struct RawSqliteManifest {
     original: RawSqliteOriginal,
     candidates: Vec<RawSqliteCandidate>,
     inputs: Inputs,
-    #[serde(default)] workload: Vec<Workload>,
-    #[serde(default)] thresholds: Thresholds,
-    #[serde(default)] known_fixes: crate::known_fixes::Options,
+    #[serde(default)]
+    workload: Vec<Workload>,
+    #[serde(default)]
+    thresholds: Thresholds,
+    #[serde(default)]
+    known_fixes: crate::known_fixes::Options,
     postgres: Option<Value>,
     python: Option<Value>,
     runtime: Option<Value>,
     repo: Option<Value>,
-    #[serde(default)] link_readonly: Vec<Value>,
-    #[serde(default)] packages: Vec<Value>,
-    #[serde(default)] mocks: Vec<Value>,
-    #[serde(default)] imports: std::collections::BTreeMap<String, Value>,
+    #[serde(default)]
+    link_readonly: Vec<Value>,
+    #[serde(default)]
+    packages: Vec<Value>,
+    #[serde(default)]
+    mocks: Vec<Value>,
+    #[serde(default)]
+    imports: std::collections::BTreeMap<String, Value>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -429,35 +445,83 @@ struct RawSqliteCandidate {
     code_file: Option<crate::code_file::Range>,
     source: Source,
 }
-fn validate_sqlite_source(code: Option<&String>, file: Option<&crate::code_file::Range>) -> Result<(), Error> {
+fn validate_sqlite_source(
+    code: Option<&String>,
+    file: Option<&crate::code_file::Range>,
+) -> Result<(), Error> {
     match (code, file) {
         (Some(code), None) if !code.trim().is_empty() => Ok(()),
-        (None, Some(file)) if !file.path.as_os_str().is_empty() && file.start_line > 0 && file.end_line >= file.start_line => Ok(()),
-        _ => Err(Error::invalid("SQLite variant requires exactly one nonempty code or valid code_file range")),
+        (None, Some(file))
+            if !file.path.as_os_str().is_empty()
+                && file.start_line > 0
+                && file.end_line >= file.start_line =>
+        {
+            Ok(())
+        }
+        _ => Err(Error::invalid(
+            "SQLite variant requires exactly one nonempty code or valid code_file range",
+        )),
     }
 }
 fn validate_sqlite_raw(value: &Value) -> Result<(), Error> {
-    let raw: RawSqliteManifest = serde_json::from_value(value.clone()).map_err(|e| Error::invalid(format!("invalid SQLite manifest: {e}")))?;
-    if raw.version != 1 || raw.language != "sqlite" { return Err(Error::invalid("SQLite manifest requires version 1 and language:sqlite")); }
-    if raw.postgres.is_some() || raw.python.is_some() || raw.runtime.is_some() || raw.repo.is_some()
-        || !raw.link_readonly.is_empty() || !raw.packages.is_empty() || !raw.mocks.is_empty() || !raw.imports.is_empty()
-    { return Err(Error::invalid("SQLite does not accept PostgreSQL, Python, JS runtime, repository, packages or mocks")); }
-    if raw.original.entry.is_some() { return Err(Error::invalid("SQLite original must not specify entry")); }
+    let raw: RawSqliteManifest = serde_json::from_value(value.clone())
+        .map_err(|e| Error::invalid(format!("invalid SQLite manifest: {e}")))?;
+    if raw.version != 1 || raw.language != "sqlite" {
+        return Err(Error::invalid(
+            "SQLite manifest requires version 1 and language:sqlite",
+        ));
+    }
+    if raw.postgres.is_some()
+        || raw.python.is_some()
+        || raw.runtime.is_some()
+        || raw.repo.is_some()
+        || !raw.link_readonly.is_empty()
+        || !raw.packages.is_empty()
+        || !raw.mocks.is_empty()
+        || !raw.imports.is_empty()
+    {
+        return Err(Error::invalid(
+            "SQLite does not accept PostgreSQL, Python, JS runtime, repository, packages or mocks",
+        ));
+    }
+    if raw.original.entry.is_some() {
+        return Err(Error::invalid("SQLite original must not specify entry"));
+    }
     validate_sqlite_source(raw.original.code.as_ref(), raw.original.code_file.as_ref())?;
     let mut ids = HashSet::new();
     for candidate in &raw.candidates {
-        if candidate.id.trim().is_empty() || candidate.id == "original" || !ids.insert(&candidate.id) { return Err(Error::invalid("invalid or duplicate SQLite candidate id")); }
+        if candidate.id.trim().is_empty()
+            || candidate.id == "original"
+            || !ids.insert(&candidate.id)
+        {
+            return Err(Error::invalid("invalid or duplicate SQLite candidate id"));
+        }
         validate_sqlite_source(candidate.code.as_ref(), candidate.code_file.as_ref())?;
         let _ = &candidate.source;
     }
-    if !raw.thresholds.is_valid() { return Err(Error::invalid("SQLite thresholds cannot weaken the shared gain floors")); }
+    if !raw.thresholds.is_valid() {
+        return Err(Error::invalid(
+            "SQLite thresholds cannot weaken the shared gain floors",
+        ));
+    }
     raw.known_fixes.validate()?;
     if !raw.known_fixes.unique_keys.is_empty() || !raw.known_fixes.disabled_rules.is_empty() {
-        return Err(Error::invalid("PostgreSQL-specific known-fix options do not apply to SQLite"));
+        return Err(Error::invalid(
+            "PostgreSQL-specific known-fix options do not apply to SQLite",
+        ));
     }
-    if raw.inputs.types.is_some() || raw.inputs.generated_sizes.is_some() { return Err(Error::invalid("SQLite uses sqlite.parameters and a fixed template, not inputs.types/generated_sizes")); }
+    if raw.inputs.types.is_some() || raw.inputs.generated_sizes.is_some() {
+        return Err(Error::invalid(
+            "SQLite uses sqlite.parameters and a fixed template, not inputs.types/generated_sizes",
+        ));
+    }
     raw.sqlite.validate().map_err(Error::invalid)?;
-    let cases = raw.inputs.cases.iter().map(|c| c.args.clone()).collect::<Vec<_>>();
+    let cases = raw
+        .inputs
+        .cases
+        .iter()
+        .map(|c| c.args.clone())
+        .collect::<Vec<_>>();
     raw.sqlite.decode_cases(&cases).map_err(Error::invalid)?;
     crate::workload::validate(&raw.workload)?;
     for set in &raw.workload {
@@ -1208,7 +1272,7 @@ mod tests {
 #[cfg(test)]
 mod sqlite_raw_contracts {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     fn valid() -> Value {
         json!({
@@ -1221,14 +1285,18 @@ mod sqlite_raw_contracts {
         })
     }
     fn parse_value(value: &Value) -> Error {
-        match parse(&serde_json::to_vec(value).unwrap()) { Ok(_) => panic!("unwired SQLite parsed as executable"), Err(e) => e }
+        match parse(&serde_json::to_vec(value).unwrap()) {
+            Ok(_) => panic!("unwired SQLite parsed as executable"),
+            Err(e) => e,
+        }
     }
 
     #[test]
     fn valid_sqlite_is_unsupported_before_source_resolution() {
         let mut value = valid();
         assert_eq!(parse_value(&value).code, ExitCode::Unsupported);
-        value["original"] = json!({"code_file":{"path":"does-not-exist.sql","start_line":1,"end_line":1}});
+        value["original"] =
+            json!({"code_file":{"path":"does-not-exist.sql","start_line":1,"end_line":1}});
         assert_eq!(parse_value(&value).code, ExitCode::Unsupported);
         value["original"]["code_file"]["start_line"] = json!(0);
         assert_eq!(parse_value(&value).code, ExitCode::InvalidManifest);
@@ -1238,36 +1306,55 @@ mod sqlite_raw_contracts {
         let a = valid();
         let mut b = a.clone();
         b["sqlite"]["template"] = json!("another.db");
-        assert_ne!(shared_generation_seed(&a, "sqlite", None).unwrap(), shared_generation_seed(&b, "sqlite", None).unwrap());
+        assert_ne!(
+            shared_generation_seed(&a, "sqlite", None).unwrap(),
+            shared_generation_seed(&b, "sqlite", None).unwrap()
+        );
         assert_eq!(shared_generation_seed(&a, "sqlite", Some(17)).unwrap(), 17);
         assert_eq!(shared_generation_seed(&b, "sqlite", Some(17)).unwrap(), 17);
-        b = a.clone(); b["sqlite"]["parameters"][0] = json!({"type":"text"});
-        assert_ne!(shared_generation_seed(&a, "sqlite", None).unwrap(), shared_generation_seed(&b, "sqlite", None).unwrap());
+        b = a.clone();
+        b["sqlite"]["parameters"][0] = json!({"type":"text"});
+        assert_ne!(
+            shared_generation_seed(&a, "sqlite", None).unwrap(),
+            shared_generation_seed(&b, "sqlite", None).unwrap()
+        );
     }
     #[test]
     fn typed_cases_and_independent_workloads_fail_closed() {
         let value = valid();
         assert!(validate_sqlite_raw(&value).is_ok());
-        let mut bad = value.clone(); bad["inputs"]["cases"][0]["args"][0] = json!(u64::MAX);
+        let mut bad = value.clone();
+        bad["inputs"]["cases"][0]["args"][0] = json!(u64::MAX);
         assert_eq!(parse_value(&bad).code, ExitCode::InvalidManifest);
-        bad = value.clone(); bad["inputs"]["cases"][0]["args"][1] = json!(1);
+        bad = value.clone();
+        bad["inputs"]["cases"][0]["args"][1] = json!(1);
         assert_eq!(parse_value(&bad).code, ExitCode::InvalidManifest);
-        bad = value.clone(); bad["inputs"]["cases"][0]["args"][2] = json!([256]);
+        bad = value.clone();
+        bad["inputs"]["cases"][0]["args"][2] = json!([256]);
         assert_eq!(parse_value(&bad).code, ExitCode::InvalidManifest);
-        bad = value.clone(); bad["workload"][0]["cases"][0]["args"][2] = json!([-1]);
+        bad = value.clone();
+        bad["workload"][0]["cases"][0]["args"][2] = json!([-1]);
         assert_eq!(parse_value(&bad).code, ExitCode::InvalidManifest);
-        bad = value.clone(); bad["inputs"]["types"] = json!([]);
+        bad = value.clone();
+        bad["inputs"]["types"] = json!([]);
         assert_eq!(parse_value(&bad).code, ExitCode::InvalidManifest);
-        bad = value.clone(); bad["inputs"]["generated_sizes"] = json!([1,2,3]);
+        bad = value.clone();
+        bad["inputs"]["generated_sizes"] = json!([1, 2, 3]);
         assert_eq!(parse_value(&bad).code, ExitCode::InvalidManifest);
-        bad = value.clone(); bad["postgres"] = json!({});
+        bad = value.clone();
+        bad["postgres"] = json!({});
         assert_eq!(parse_value(&bad).code, ExitCode::InvalidManifest);
-        bad = value.clone(); bad["sqlite"]["unknown"] = json!(true);
+        bad = value.clone();
+        bad["sqlite"]["unknown"] = json!(true);
         assert_eq!(parse_value(&bad).code, ExitCode::InvalidManifest);
-        bad = value.clone(); bad["thresholds"] = json!({"min_relative_gain":0.01});
+        bad = value.clone();
+        bad["thresholds"] = json!({"min_relative_gain":0.01});
         assert_eq!(parse_value(&bad).code, ExitCode::InvalidManifest);
         let raw = br#"{"version":1,"language":"sqlite","sqlite":{"template":"fixture.db","parameters":[{"type":"real"}]},"original":{"code":"SELECT ?"},"candidates":[],"inputs":{"cases":[{"args":[1e400]}]}}"#;
-        let error = match parse(raw) { Ok(_) => panic!("non-finite SQLite real admitted"), Err(e) => e };
+        let error = match parse(raw) {
+            Ok(_) => panic!("non-finite SQLite real admitted"),
+            Err(e) => e,
+        };
         assert_eq!(error.code, ExitCode::InvalidManifest);
     }
 }
