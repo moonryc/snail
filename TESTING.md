@@ -789,3 +789,13 @@ related SQLite units: 34/34, 53.14 s; routing and malformed-bootstrap integratio
 4/4, 40.53 s. Slowest step: unit compilation, 52.50 s. This does not establish
 owned-child database functionality or runtime containment. Linux worker policy
 installation still refuses; normal SQLite execution remains unavailable.
+
+## SQLite scoped authorizer contracts
+
+`src/sqlite/{authorization,connection}.rs` adds four pure contracts: catalog versus
+candidate reads, named read-only catalog controls, exact driver transaction
+opcodes, and scope restoration after error. They do not open SQLite or alter
+harness OS policy. Missing-API red: 9.76 s, no tests ran. Related units: 38/38,
+59.73 s; routing/bootstrap integration: 4/4, 51.46 s. Slowest step: unit compilation,
+59.05 s. Callback ownership and the existing 500 ms bootstrap deadline compile;
+these tests do not establish functional connection or database execution.

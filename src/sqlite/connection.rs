@@ -5,8 +5,10 @@
 //! virtual-table/schema admission, prepare-tail/read-only checks, result bounds,
 //! deadline progress/interrupt backstops and the reviewed sampling protocol.
 
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::{CStr, c_char, c_void};
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::os::unix::ffi::OsStrExt;
 use std::ptr;
 use std::rc::Rc;
@@ -35,30 +37,94 @@ pub struct Connection<'a> {
     db: *mut ffi::sqlite3,
     _ready: &'a boundary::Ready<'a>,
     _not_send: PhantomData<Rc<()>>,
-    setup: Option<SetupIdentity>,
+    setup: OnceCell<SetupIdentity>,
+    deadline_active: Cell<bool>,
+    authorization: ManuallyDrop<Box<AuthorizerState>>,
+}
+
+struct AuthorizerState {
+    scope: Cell<authorization::Scope>,
+    ordinary_tables: RefCell<Vec<String>>,
+}
+
+struct AuthorizationScope<'a> {
+    state: &'a AuthorizerState,
+    previous: authorization::Scope,
+}
+
+impl AuthorizerState {
+    fn new() -> Self {
+        Self {
+            scope: Cell::new(authorization::Scope::Candidate),
+            ordinary_tables: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn enter(&self, scope: authorization::Scope) -> Result<AuthorizationScope<'_>, &'static str> {
+        if self.scope.get() != authorization::Scope::Candidate {
+            return Err("overlapping SQLite authorizer scopes");
+        }
+        let previous = self.scope.replace(scope);
+        Ok(AuthorizationScope {
+            state: self,
+            previous,
+        })
+    }
+}
+
+impl Drop for AuthorizationScope<'_> {
+    fn drop(&mut self) {
+        self.state.scope.set(self.previous);
+    }
 }
 
 unsafe extern "C" fn authorizer(
-    _context: *mut c_void,
+    context: *mut c_void,
     action: i32,
     first: *const c_char,
     second: *const c_char,
     database: *const c_char,
-    _view: *const c_char,
+    view: *const c_char,
 ) -> i32 {
+    if context.is_null() {
+        return ffi::SQLITE_DENY;
+    }
+    // The connection owns this stable allocation until its handle is closed.
+    let state = unsafe { &*context.cast::<AuthorizerState>() };
+    let Ok(tables) = state.ordinary_tables.try_borrow() else {
+        return ffi::SQLITE_DENY;
+    };
     // SQLite owns these strings for the duration of this callback.
-    unsafe fn text<'a>(ptr: *const c_char) -> Option<&'a str> {
+    unsafe fn text<'a>(ptr: *const c_char) -> Result<Option<&'a str>, ()> {
         if ptr.is_null() {
-            None
+            Ok(None)
         } else {
-            unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+            unsafe { CStr::from_ptr(ptr) }
+                .to_str()
+                .map(Some)
+                .map_err(|_| ())
         }
     }
-    let decision = authorization::action(
-        action,
+    let (Ok(first), Ok(second), Ok(database), Ok(view)) = (
         unsafe { text(first) },
         unsafe { text(second) },
         unsafe { text(database) },
+        unsafe { text(view) },
+    ) else {
+        return ffi::SQLITE_DENY;
+    };
+    let ordinary =
+        first.is_some_and(|name| tables.iter().any(|table| table.eq_ignore_ascii_case(name)));
+    let decision = authorization::scoped_action(
+        state.scope.get(),
+        authorization::Event {
+            action,
+            first,
+            second,
+            database,
+            view,
+        },
+        ordinary,
     );
     if decision == authorization::Decision::Allow {
         ffi::SQLITE_OK
@@ -69,8 +135,8 @@ unsafe extern "C" fn authorizer(
 
 impl<'a> Connection<'a> {
     /// Open only the snapshot bound to a verified worker capability. At present
-    /// the capability issuer always fails closed, so this cannot be invoked in
-    /// safe code. Failed bootstrap closes the handle before returning.
+    /// its issuer requires an identified owned worker and installed OS policy.
+    /// Failed bootstrap closes the handle before returning.
     pub fn open(ready: &'a boundary::Ready<'a>) -> Result<Self, &'static str> {
         let info = runtime::identity()?;
         if !info.compile_options.iter().any(|s| s == "THREADSAFE=1")
@@ -120,9 +186,18 @@ impl<'a> Connection<'a> {
             db,
             _ready: ready,
             _not_send: PhantomData,
-            setup: None,
+            setup: OnceCell::new(),
+            deadline_active: Cell::new(false),
+            authorization: ManuallyDrop::new(Box::new(AuthorizerState::new())),
         };
-        if let Err(error) = conn.bootstrap(&canonical, info, heap) {
+        let result = match conn.deadline(resources::STATEMENT_TIMEOUT_MS) {
+            Ok(deadline) => match conn.bootstrap(&canonical, info, heap) {
+                Ok(()) if deadline.expired() => Err("SQLite connection setup deadline exceeded"),
+                result => result,
+            },
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
             if conn.close_inner().is_err() {
                 return Err("SQLite setup failed and connection cleanup failed");
             }
@@ -132,7 +207,7 @@ impl<'a> Connection<'a> {
     }
 
     fn bootstrap(
-        &mut self,
+        &self,
         canonical: &std::path::Path,
         info: runtime::RuntimeIdentity,
         heap: i64,
@@ -195,25 +270,34 @@ impl<'a> Connection<'a> {
                 return Err("cannot enforce SQLite connection limit");
             }
         }
-        if unsafe { ffi::sqlite3_set_authorizer(self.db, Some(authorizer), ptr::null_mut()) }
-            != ffi::SQLITE_OK
+        if unsafe {
+            ffi::sqlite3_set_authorizer(
+                self.db,
+                Some(authorizer),
+                (&**self.authorization as *const AuthorizerState)
+                    .cast_mut()
+                    .cast(),
+            )
+        } != ffi::SQLITE_OK
         {
             return Err("cannot install SQLite authorizer");
         }
         // Detect observed changes across open/bootstrap; this does not make
         // same-UID entry replacement atomic.
         self._ready.snapshot().validate()?;
-        self.setup = Some(SetupIdentity {
-            runtime: info,
-            limits,
-            hard_heap_bytes: heap,
-            cache_kib: resources::CACHE_KIB,
-            mmap_bytes: 0,
-            temp_store_memory: true,
-            defensive: true,
-            trusted_schema: false,
-            extensions_enabled: false,
-        });
+        self.setup
+            .set(SetupIdentity {
+                runtime: info,
+                limits,
+                hard_heap_bytes: heap,
+                cache_kib: resources::CACHE_KIB,
+                mmap_bytes: 0,
+                temp_store_memory: true,
+                defensive: true,
+                trusted_schema: false,
+                extensions_enabled: false,
+            })
+            .map_err(|_| "duplicate SQLite connection setup")?;
         Ok(())
     }
 
@@ -292,18 +376,21 @@ impl<'a> Connection<'a> {
     }
 
     pub fn setup_identity(&self) -> Option<&SetupIdentity> {
-        self.setup.as_ref()
+        self.setup.get()
     }
 
     /// Install a non-increasing operation deadline; the parent wall deadline,
     /// interrupt and worker termination remain mandatory independent backstops.
-    pub fn deadline(&mut self, timeout_ms: u64) -> Result<DeadlineGuard<'_, 'a>, &'static str> {
+    pub fn deadline(&self, timeout_ms: u64) -> Result<DeadlineGuard<'_, 'a>, &'static str> {
         if timeout_ms == 0 || timeout_ms > resources::STATEMENT_TIMEOUT_MS {
             return Err("invalid SQLite operation deadline");
         }
         let deadline = Instant::now()
             .checked_add(Duration::from_millis(timeout_ms))
             .ok_or("invalid SQLite operation deadline")?;
+        if self.deadline_active.replace(true) {
+            return Err("overlapping SQLite operation deadlines");
+        }
         let mut state = Box::new(DeadlineState { deadline });
         let pointer = (&mut *state as *mut DeadlineState).cast::<c_void>();
         unsafe {
@@ -331,7 +418,12 @@ impl<'a> Connection<'a> {
 
 impl Drop for Connection<'_> {
     fn drop(&mut self) {
-        let _ = self.close_inner();
+        if self.close_inner().is_ok() {
+            // The handle can no longer invoke its callback after a successful close.
+            unsafe { ManuallyDrop::drop(&mut self.authorization) };
+        }
+        // An unexpected busy handle retains its callback allocation. Explicit
+        // close reports failure; the owned worker must terminate, never continue.
     }
 }
 
@@ -348,9 +440,9 @@ unsafe extern "C" fn progress(context: *mut c_void) -> i32 {
     i32::from(Instant::now() >= state.deadline)
 }
 
-/// Keeps the callback state alive and excludes another mutable connection use.
+/// Pins callback state and excludes overlapping deadlines and connection close.
 pub struct DeadlineGuard<'connection, 'ready> {
-    connection: &'connection mut Connection<'ready>,
+    connection: &'connection Connection<'ready>,
     state: Box<DeadlineState>,
 }
 
@@ -365,5 +457,25 @@ impl Drop for DeadlineGuard<'_, '_> {
         unsafe {
             ffi::sqlite3_progress_handler(self.connection.db, 0, None, ptr::null_mut());
         }
+        self.connection.deadline_active.set(false);
+    }
+}
+
+#[cfg(test)]
+mod authorization_scope_tests {
+    use super::*;
+
+    #[test]
+    fn scope_restores_candidate_mode_on_error_without_opening_sqlite() {
+        let state = AuthorizerState::new();
+        fn fail(state: &AuthorizerState) -> Result<(), &'static str> {
+            let _scope = state.enter(authorization::Scope::Catalog)?;
+            assert_eq!(state.scope.get(), authorization::Scope::Catalog);
+            assert!(state.enter(authorization::Scope::Begin).is_err());
+            Err("metadata unavailable")
+        }
+        assert!(fail(&state).is_err());
+        assert_eq!(state.scope.get(), authorization::Scope::Candidate);
+        assert!(state.ordinary_tables.borrow().is_empty());
     }
 }

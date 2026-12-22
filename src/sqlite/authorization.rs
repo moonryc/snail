@@ -1,7 +1,7 @@
 //! Pure preliminary policy for SQLite authorizer events.
 //!
-//! This is not a complete admission decision and is not installed on a
-//! connection. Before enabling execution, the worker must also reject virtual
+//! This is not a complete admission decision. Before enabling execution, the
+//! worker must also reject virtual
 //! tables and unsafe schema objects, perform syntax/prepare-tail and read-only
 //! checks, and enforce OS capabilities and resource limits. Apply this policy
 //! to prepare-time events for both outer statements and referenced views.
@@ -78,6 +78,87 @@ pub fn action(
     }
 }
 
+/// Private driver scopes never come from query text or a manifest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Scope {
+    Candidate,
+    Catalog,
+    Begin,
+    Rollback,
+}
+
+pub(super) struct Event<'a> {
+    pub action: i32,
+    pub first: Option<&'a str>,
+    pub second: Option<&'a str>,
+    pub database: Option<&'a str>,
+    pub view: Option<&'a str>,
+}
+
+pub(super) fn scoped_action(scope: Scope, event: Event<'_>, ordinary_read: bool) -> Decision {
+    let Event {
+        action: code,
+        first,
+        second,
+        database,
+        view,
+    } = event;
+    if view.is_some() {
+        return Decision::Deny;
+    }
+    let allowed = match scope {
+        Scope::Candidate => {
+            action(code, first, second, database) == Decision::Allow
+                && code != ffi::SQLITE_RECURSIVE
+                && (code != ffi::SQLITE_READ || ordinary_read)
+        }
+        Scope::Begin | Scope::Rollback => {
+            let expected = if scope == Scope::Begin {
+                "BEGIN"
+            } else {
+                "ROLLBACK"
+            };
+            code == ffi::SQLITE_TRANSACTION
+                && second.is_none()
+                && database.is_none()
+                && first.is_some_and(|name| name.eq_ignore_ascii_case(expected))
+        }
+        Scope::Catalog => match code {
+            ffi::SQLITE_SELECT => true,
+            ffi::SQLITE_READ => {
+                first.is_some() && database.is_some_and(|db| db.eq_ignore_ascii_case("main"))
+            }
+            ffi::SQLITE_FUNCTION => second.is_some_and(allowed_function),
+            ffi::SQLITE_PRAGMA => {
+                database.is_some_and(|db| db.eq_ignore_ascii_case("main"))
+                    && first.is_some_and(|name| {
+                        let named = ["table_xinfo", "index_list", "index_xinfo"]
+                            .iter()
+                            .any(|item| name.eq_ignore_ascii_case(item));
+                        let bare = [
+                            "table_list",
+                            "integrity_check",
+                            "page_count",
+                            "page_size",
+                            "freelist_count",
+                            "schema_version",
+                        ]
+                        .iter()
+                        .any(|item| name.eq_ignore_ascii_case(item));
+                        (named && second.is_some_and(|value| !value.is_empty()))
+                            || (bare && second.is_none())
+                    })
+            }
+            _ => false,
+        },
+    };
+    if allowed {
+        Decision::Allow
+    } else {
+        Decision::Deny
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +217,138 @@ mod tests {
         assert_eq!(action(ffi::SQLITE_READ, None, None, None), Decision::Deny);
         assert_eq!(
             action(ffi::SQLITE_FUNCTION, None, None, None),
+            Decision::Deny
+        );
+    }
+    fn event<'a>(
+        code: i32,
+        first: Option<&'a str>,
+        second: Option<&'a str>,
+        database: Option<&'a str>,
+    ) -> Event<'a> {
+        Event {
+            action: code,
+            first,
+            second,
+            database,
+            view: None,
+        }
+    }
+
+    #[test]
+    fn catalog_read_scope_does_not_admit_candidate_schema_reads() {
+        let catalog = event(
+            ffi::SQLITE_READ,
+            Some("sqlite_schema"),
+            Some("sql"),
+            Some("main"),
+        );
+        assert_eq!(
+            scoped_action(Scope::Catalog, catalog, false),
+            Decision::Allow
+        );
+        let candidate = event(
+            ffi::SQLITE_READ,
+            Some("sqlite_schema"),
+            Some("sql"),
+            Some("main"),
+        );
+        assert_eq!(
+            scoped_action(Scope::Candidate, candidate, true),
+            Decision::Deny
+        );
+        for verified in [false, true] {
+            let read = event(ffi::SQLITE_READ, Some("records"), Some("id"), Some("main"));
+            assert_eq!(
+                scoped_action(Scope::Candidate, read, verified),
+                if verified {
+                    Decision::Allow
+                } else {
+                    Decision::Deny
+                }
+            );
+        }
+        let mut view = event(ffi::SQLITE_READ, Some("records"), Some("id"), Some("main"));
+        view.view = Some("record_view");
+        assert_eq!(scoped_action(Scope::Catalog, view, true), Decision::Deny);
+    }
+
+    #[test]
+    fn catalog_pragmas_are_named_read_controls_not_candidate_permissions() {
+        assert_eq!(
+            scoped_action(
+                Scope::Catalog,
+                event(
+                    ffi::SQLITE_PRAGMA,
+                    Some("table_xinfo"),
+                    Some("records"),
+                    Some("main")
+                ),
+                false
+            ),
+            Decision::Allow
+        );
+        for (scope, name, argument, database) in [
+            (
+                Scope::Candidate,
+                "table_xinfo",
+                Some("records"),
+                Some("main"),
+            ),
+            (Scope::Catalog, "page_size", Some("4096"), Some("main")),
+            (Scope::Catalog, "integrity_check", None, Some("temp")),
+            (Scope::Catalog, "writable_schema", None, Some("main")),
+            (Scope::Catalog, "table_xinfo", None, Some("main")),
+        ] {
+            assert_eq!(
+                scoped_action(
+                    scope,
+                    event(ffi::SQLITE_PRAGMA, Some(name), argument, database),
+                    false
+                ),
+                Decision::Deny
+            );
+        }
+        assert_eq!(
+            scoped_action(
+                Scope::Catalog,
+                event(
+                    ffi::SQLITE_PRAGMA,
+                    Some("integrity_check"),
+                    None,
+                    Some("main")
+                ),
+                false
+            ),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn private_transaction_scope_is_exact_and_never_a_candidate_permission() {
+        for (scope, command, expected) in [
+            (Scope::Begin, "BEGIN", Decision::Allow),
+            (Scope::Rollback, "ROLLBACK", Decision::Allow),
+            (Scope::Begin, "ROLLBACK", Decision::Deny),
+            (Scope::Rollback, "COMMIT", Decision::Deny),
+            (Scope::Candidate, "BEGIN", Decision::Deny),
+            (Scope::Candidate, "ROLLBACK", Decision::Deny),
+        ] {
+            assert_eq!(
+                scoped_action(
+                    scope,
+                    event(ffi::SQLITE_TRANSACTION, Some(command), None, None),
+                    false
+                ),
+                expected
+            );
+        }
+        assert_eq!(
+            scoped_action(
+                Scope::Begin,
+                event(ffi::SQLITE_SELECT, None, None, None),
+                false
+            ),
             Decision::Deny
         );
     }
