@@ -27,3 +27,14 @@ tempfile = "3"
 # Runtime identity checks also run under the fixed development-worker deadlines.
 [profile.dev.package.sha2]
 opt-level = 3
+
+# Native timing contracts need a representative verifier, with all dev guards.
+[profile.dev.package.snail]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
+
+[profile.test.package.snail]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true

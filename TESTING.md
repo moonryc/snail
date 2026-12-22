@@ -17,7 +17,11 @@ runs explicitly allowlisted isolated correctness-only tests as six parallel
 processes, then runs timing-verdict and real-DB groups serially. Unknown new tests
 default to serial. Every discovered test must appear in passed/failed/ignored
 counts; a missing result, nonzero process or mismatch fails the gate. No retries
-or discarded failures. Per-group logs: `target/test-groups/`. Development:
+or discarded failures. The root crate uses optimization level 2 in dev/test,
+with debug assertions and overflow checks explicitly enabled: native timing
+contracts must measure a representative verifier rather than unoptimized
+canonical-encoding overhead. Dependency profiles remain unchanged.
+Per-group logs: `target/test-groups/`. Development:
 `python3 scripts/test.py --group cache`. Plain `cargo test --locked --offline`
 remains supported and executes the same tests.
 
@@ -98,6 +102,7 @@ and passes afterward. The original correctness failure reason remains intact.
 
 | Date | Type / file | Wall time | Slowest step | Lesson |
 |---|---|---|---|---|
+| 2026-12-22 | Native phase lifetime, distribution caps and gain diagnostic, `src/execution.rs`, `src/python/native.rs`, `src/report.rs`, `tests/python.rs` | Native/protocol/report contracts 8/8: 7.98 s body plus 5.73 s compile; default-size positive 0/1: 59.437 s external wall | Unoptimized canonical encoding and retained-argument rehash at 100k values | Release results/tracebacks inside the measured snapshot phase before private GC. Use the original phase upper order-statistic bound for every variant, not positive-only paired differences. Expose residual uncertainty without lowering the gain floors or trusting the body clock alone. |
 | 2026-12-21 | Additive workload sets, `src/workload.rs`, `tests/workload.rs` | schema + TS/JS 5/5 in 32.21 s; SQL 1/1 in 2.04 s; library 129/129 in 1.34 s | Independent precise TS/JS sets | Require one shared qualifier across generated inputs and all real sets; cover every real case equally in timed batches, preserve fresh inputs and typed SQL binds, and report each set independently. |
 | 2026-12-21 | Snapshot-checked unified patch contracts, `src/patch.rs`, `tests/patch.rs` | unit 4/4 in 0.06 s; CLI 4/4 in 8.06 s | Precise positive winner and apply check | Apply the emitted zero-context diff with ordinary Git, verify export/class context and unchanged surrounding lines, and refuse any changed file snapshot, even outside the measured range. |
 | 2026-12-21 | Method context in nested template expressions and unresolved original names, `src/source_lex.rs`, `tests/code_file.rs`, `tests/execution.rs`, `tests/fixtures/method-context/` | units 0.39 s; source suite 5.81 s; execution suite 68.81 s; focused unresolved-name checks 1.24 s and 0.94 s | Existing execution timeout contracts | Literal text stays protected; interpolation identifiers, escaped names and Unicode whitespace are inspected. ReferenceError metadata persists across checked sampling calls and worker disposal. |

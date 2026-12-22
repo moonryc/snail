@@ -2476,7 +2476,13 @@ pub fn evaluate_cached<'a>(
                     manifest.thresholds,
                     mode,
                     native_excess_median(&native[index][size_count - 1], &upper),
-                );
+                )
+                .and_then(|floor| {
+                    floor.with_phase_excess(native_phase_excess_medians(
+                        &native[index][size_count - 1],
+                        &upper,
+                    ))
+                });
             }
             parent_passed = native_wall_qualifies(
                 &report.original_measurements.parent_wall_timings_per_size,
@@ -2789,13 +2795,23 @@ fn refresh_native_parent_size(
     }
 }
 fn native_excess_median(samples: &[BatchMeasurement], upper: &[f64; 3]) -> f64 {
+    native_median_cost(samples, |sample| sample.excess_trusted_phase_us(upper))
+}
+fn native_phase_excess_medians(samples: &[BatchMeasurement], upper: &[f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|phase| {
+        native_median_cost(samples, |sample| {
+            (sample.phase_us(phase) - upper[phase]).max(0.0)
+        })
+    })
+}
+fn native_median_cost(
+    samples: &[BatchMeasurement],
+    cost: impl Fn(&BatchMeasurement) -> f64,
+) -> f64 {
     if samples.is_empty() {
         return 0.0;
     }
-    let mut values: Vec<_> = samples
-        .iter()
-        .map(|sample| sample.excess_trusted_phase_us(upper))
-        .collect();
+    let mut values: Vec<_> = samples.iter().map(cost).collect();
     values.sort_by(f64::total_cmp);
     let mid = values.len() / 2;
     if values.len().is_multiple_of(2) {
@@ -3891,6 +3907,15 @@ mod tests {
         };
         assert_eq!(outlier.parent_wall_us(&upper), 88.0);
         assert_eq!(outlier.excess_trusted_phase_us(&upper), 78.0);
+        assert_eq!(
+            native_phase_excess_medians(&[outlier], &upper),
+            [13.0, 26.0, 39.0]
+        );
+        assert_eq!(
+            native_phase_excess_medians(&[candidate, outlier], &upper),
+            [6.5, 13.0, 19.5]
+        );
+        assert_eq!(native_excess_median(&[candidate, outlier], &upper), 39.0);
         let native = vec![vec![original], vec![vec![candidate]]];
         let mut parent = vec![vec![vec![]]; 2];
         refresh_native_parent_size(&native, &mut parent, 0);

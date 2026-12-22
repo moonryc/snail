@@ -76,7 +76,10 @@ in a successful report with original retention if needed.
     `minimum_confirmable_body_gain_us`. The noise is the observed baseline
     median-to-lower-bound plus candidate upper-bound-to-median uncertainty. The
     estimate combines that uncertainty with the applicable parent gain floors
-    and the measured excess trusted-phase cost per call. It describes these
+    and the measured excess trusted-phase cost per call. `excess_by_phase_us`
+    separates charged median `guards`, `encoding`, and `finalization` costs
+    (the latter includes private GC and retained-value rehash). These separate
+    medians need not sum to the aggregate excess median. It describes these
     observed intervals and costs, not a guarantee that another body improvement
     can be confirmed. It is not a qualification or replacement for one: both
     independent body-clock and parent-clock qualification rules are unchanged.

@@ -79,10 +79,34 @@ pub struct NativeGainFloor {
     pub size: u64,
     pub parent_noise_us: f64,
     pub excess_trusted_phase_us: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excess_by_phase_us: Option<NativePhaseExcess>,
     pub minimum_confirmable_body_gain_us: f64,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct NativePhaseExcess {
+    pub guards: f64,
+    pub encoding: f64,
+    pub finalization: f64,
+}
+
 impl NativeGainFloor {
+    pub(crate) fn with_phase_excess(mut self, phases: [f64; 3]) -> Option<Self> {
+        if phases
+            .iter()
+            .any(|value| !value.is_finite() || *value < 0.0)
+        {
+            return None;
+        }
+        self.excess_by_phase_us = Some(NativePhaseExcess {
+            guards: phases[0],
+            encoding: phases[1],
+            finalization: phases[2],
+        });
+        Some(self)
+    }
+
     pub(crate) fn new(
         base: &Timing,
         candidate: &Timing,
@@ -125,6 +149,7 @@ impl NativeGainFloor {
             size: base.size,
             parent_noise_us: noise,
             excess_trusted_phase_us,
+            excess_by_phase_us: None,
             minimum_confirmable_body_gain_us: minimum_body_gain,
         })
     }
@@ -637,11 +662,20 @@ mod tests {
         let estimate =
             super::NativeGainFloor::new(&base, &candidate, thresholds, crate::Mode::Precise, 3.0)
                 .unwrap();
+        for invalid in [
+            [f64::NAN, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, f64::INFINITY],
+        ] {
+            assert!(estimate.clone().with_phase_excess(invalid).is_none());
+        }
+        let estimate = estimate.with_phase_excess([0.5, 1.0, 1.5]).unwrap();
         assert_eq!(estimate.parent_noise_us, 11.0);
         assert_eq!(estimate.minimum_confirmable_body_gain_us, 23.5);
         let value = serde_json::to_value(&estimate).unwrap();
         assert_eq!(value["size"], 1000);
         assert_eq!(value["excess_trusted_phase_us"], 3.0);
+        assert_eq!(value["excess_by_phase_us"]["finalization"], 1.5);
         assert!(
             serde_json::to_value(super::Measurements::default())
                 .unwrap()

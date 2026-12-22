@@ -73,6 +73,31 @@ fn refused(output: &Output, report: &Value) {
         assert_eq!(report["decision"]["winner"], "original");
     }
 }
+fn complete_precise_samples(report: &Value, sizes: &[u64]) {
+    for measurements in [
+        &report["original_measurements"],
+        &report["candidates"][0]["measurements"],
+    ] {
+        assert_eq!(measurements["post_timing_checks_passed"], true, "{report}");
+        for field in ["timings_per_size", "parent_wall_timings_per_size"] {
+            let timings = measurements[field].as_array().unwrap();
+            assert_eq!(
+                timings
+                    .iter()
+                    .map(|timing| timing["size"].as_u64().unwrap())
+                    .collect::<Vec<_>>(),
+                sizes,
+                "{report}"
+            );
+            assert!(
+                timings
+                    .iter()
+                    .all(|timing| timing["samples"].as_u64().unwrap() >= 8),
+                "{report}"
+            );
+        }
+    }
+}
 fn precise_winner(original: &str, candidate: &str) {
     let (output, report) = run_mode(json!({"code":original,"entry":"f"}), candidate, "precise");
     assert!(
@@ -86,22 +111,16 @@ fn precise_winner(original: &str, candidate: &str) {
         "{report}; {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        report["original_measurements"]["post_timing_checks_passed"],
-        true
-    );
-    assert_eq!(
-        report["candidates"][0]["measurements"]["post_timing_checks_passed"],
-        true
-    );
-    let timings = report["candidates"][0]["measurements"]["timings_per_size"]
-        .as_array()
+    complete_precise_samples(&report, &[10, 100, 1000]);
+    let original_us = report["original_measurements"]["timings_per_size"][2]["median_us"]
+        .as_f64()
         .unwrap();
-    assert_eq!(timings.len(), 3);
+    let candidate_us = report["candidates"][0]["measurements"]["timings_per_size"][2]["median_us"]
+        .as_f64()
+        .unwrap();
     assert!(
-        timings
-            .iter()
-            .all(|timing| timing["samples"].as_u64().unwrap() >= 8)
+        original_us - candidate_us >= 50.0,
+        "positive contract needs a meaningful body gain: {report}"
     );
 }
 // Positive counterparts to the independent-clock negative selection contract.
@@ -131,34 +150,20 @@ fn python_control_is_selected_at_default_sizes() {
         "{report}; {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let timings = report["candidates"][0]["measurements"]["timings_per_size"]
-        .as_array()
-        .unwrap();
-    assert_eq!(
-        timings
-            .iter()
-            .map(|timing| timing["size"].as_u64().unwrap())
-            .collect::<Vec<_>>(),
-        [10, 1000, 100000]
-    );
-    assert!(
-        timings
-            .iter()
-            .all(|timing| timing["samples"].as_u64().unwrap() >= 8)
-    );
+    complete_precise_samples(&report, &[10, 1000, 100000]);
 }
 #[test]
 fn small_python_body_wins_are_selected_at_normal_sizes() {
     precise_winner(
-        "def f(xs):\n    return [value for value in xs[:128]]\n",
-        "def f(xs):\n    return xs[:128]\n",
+        "def f(xs):\n    copied = xs\n    for repeat in range(16):\n        copied = [value for value in copied]\n    return copied\n",
+        "def f(xs):\n    return xs[:]\n",
     );
 }
 #[test]
 fn cyclic_garbage_cost_cannot_be_shifted_out_of_python_measurements() {
     let (output, report) = run_inputs(
         json!({"code":"def f(value):\n    total = 0\n    for index in range(32768):\n        total += index\n    return value\n", "entry":"f"}),
-        "def f(value):\n    cycle = [None] * 256000\n    cycle.append(cycle)\n    return value\n",
+        "def f(value):\n    cycle = [None] * 1024000\n    cycle.append(cycle)\n    return value\n",
         "precise",
         json!({"cases":[{"args":[7]}],"types":[{"type":"number","domain":"integer"}],"seed":11}),
     );
@@ -192,6 +197,24 @@ fn cyclic_garbage_cost_cannot_be_shifted_out_of_python_measurements() {
         .unwrap();
     assert!(
         candidate < original * 0.9 && original - candidate >= 1.0,
+        "{report}"
+    );
+    complete_precise_samples(&report, &[10]);
+    let measurements = &report["candidates"][0]["measurements"];
+    let diagnostic = &measurements["native_gain_floor"];
+    let charged = diagnostic["excess_trusted_phase_us"].as_f64().unwrap();
+    let finalization = diagnostic["excess_by_phase_us"]["finalization"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        finalization > 0.0 && (charged - finalization).abs() <= finalization * 0.25,
+        "{report}"
+    );
+    let parent = measurements["parent_wall_timings_per_size"][0]["median_us"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        parent - candidate >= charged * 0.75 && parent - candidate <= charged * 1.25,
         "{report}"
     );
 }

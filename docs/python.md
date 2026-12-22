@@ -87,7 +87,9 @@ separate untimed request; calibration still uses the full physical driver cost.
 Tiny body improvements may remain unconfirmable against residual IPC/measurement
 uncertainty. `measurements.native_gain_floor` reports the observed parent noise,
 charged trusted-phase excess, and an estimated minimum confirmable body gain at
-the deciding size. This local diagnostic is not a guarantee or a relaxed floor;
+the deciding size. `excess_by_phase_us` separates median charged guards,
+encoding, and finalization (private GC plus retained-value rehash) costs; its
+separately calculated medians need not sum to the aggregate median. This local diagnostic is not a guarantee or a relaxed floor;
 both timing sets must still qualify. Prefer meaningful improvements clearly
 above that estimate, and keep the original when independent evidence is absent.
 
