@@ -19,6 +19,22 @@ pub fn validate(parsed: &ParsedManifest) -> Result<(), Error> {
     original(parsed).map(|_| ())
 }
 
+/// A SQLite winner was measured on one template's contents: refuse the patch
+/// when that template changed or no measured template identity exists.
+fn sqlite_unchanged(parsed: &ParsedManifest) -> bool {
+    if parsed.manifest.language != "sqlite" {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let (Some(options), Some(expected)) =
+        (&parsed.manifest.sqlite, parsed.sqlite_template_digest)
+    {
+        return crate::sqlite::source::SourceIdentity::capture(&options.template)
+            .is_ok_and(|current| current.digest() == expected);
+    }
+    false
+}
+
 // Re-read bounded source snapshots, retaining the measured compilation only when
 // its raw input hash is unchanged. Rediscovery also catches retargeted imports.
 fn graph_unchanged(parsed: &ParsedManifest) -> bool {
@@ -128,7 +144,7 @@ pub fn render(parsed: &ParsedManifest, winner: &str, code: &str) -> Result<Vec<u
     let (before, file_hash) =
         crate::code_file::read(&range, Path::new(""), &parsed.manifest.language)
             .map_err(|_| changed())?;
-    if file_hash != record.file_hash || !graph_unchanged(parsed) {
+    if file_hash != record.file_hash || !graph_unchanged(parsed) || !sqlite_unchanged(parsed) {
         return Err(changed());
     }
     if winner == "original" {

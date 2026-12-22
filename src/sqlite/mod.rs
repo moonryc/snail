@@ -1,9 +1,10 @@
-//! Foundations for a future SQLite backend. This module does not enable execution.
+//! SQLite backend: owned read-only workers over a private template snapshot.
+//! Execution is enabled on macOS only; other platforms fail closed.
 
 pub mod authorization;
 pub(crate) mod input_policy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod worker;
+pub(crate) mod worker;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod worker_policy;
 
@@ -42,13 +43,6 @@ mod uri;
 // Semantic/catalog foundation; user-query execution is not wired yet.
 #[allow(dead_code)]
 pub(crate) mod admission;
-
-pub(crate) fn unavailable() -> crate::error::Error {
-    crate::error::Error::new(
-        crate::error::ExitCode::Unsupported,
-        "SQLite execution is not supported",
-    )
-}
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod worker_policy_contract {

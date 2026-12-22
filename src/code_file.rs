@@ -31,7 +31,23 @@ pub struct Record {
 
 pub fn read(range: &Range, base: &Path, language: &str) -> Result<(String, String), Error> {
     let (code, hash, _) = read_details(range, base, language)?;
+    if language == "sqlite" {
+        one_sqlite_statement(&code)?;
+    }
     Ok((code, hash))
+}
+/// A SQLite range is exactly one statement in the SQLite dialect: never a
+/// JS declaration or a PostgreSQL-only form. Worker admission is still stricter.
+fn one_sqlite_statement(code: &str) -> Result<(), Error> {
+    let parsed = std::panic::catch_unwind(|| {
+        sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::SQLiteDialect {}, code)
+    });
+    match parsed {
+        Ok(Ok(statements)) if statements.len() == 1 => Ok(()),
+        _ => Err(Error::invalid(
+            "SQLite code_file range must parse as one SQL statement",
+        )),
+    }
 }
 pub(crate) fn python_scaffold(
     range: &Range,
@@ -56,9 +72,6 @@ fn read_details(
     base: &Path,
     language: &str,
 ) -> Result<(String, String, String), Error> {
-    if language == "sqlite" {
-        return Err(crate::sqlite::unavailable());
-    }
     if range.start_line == 0 || range.end_line < range.start_line {
         return Err(Error::invalid(
             "code_file requires 1-based inclusive start_line <= end_line",
@@ -145,9 +158,6 @@ fn read_details(
 
 pub fn resolve(value: &mut Value, base: &Path) -> Result<Vec<Record>, Error> {
     let language = value["language"].as_str().unwrap_or("").to_owned();
-    if language == "sqlite" {
-        return Err(crate::sqlite::unavailable());
-    }
     let mut records = Vec::new();
     let entry = value["original"]["entry"].as_str().map(str::to_owned);
     let python = if language == "python"
@@ -235,6 +245,9 @@ fn resolve_variant(
             entry,
             metadata,
         )?)
+    } else if language == "sqlite" {
+        one_sqlite_statement(&code)?;
+        None
     } else if language == "sql" {
         let statements =
             sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &code)

@@ -125,6 +125,18 @@ impl SqlitePolicy {
             .map(|(kind, value)| materialize(kind, value))
             .collect()
     }
+    /// Generator types and scaling metadata as reported by the shared policy.
+    /// SQLite measures one fixed template, so the status is always unscaled.
+    pub(crate) fn types(&self) -> serde_json::Value {
+        serde_json::json!(self.shared.types())
+    }
+    pub(crate) fn scaling(&self) -> serde_json::Value {
+        let mut scaling = self.shared.scaling();
+        scaling["status"] = "unscaled".into();
+        scaling["template"] = "fixed".into();
+        scaling["memo_sensitive"] = self.shared.memo_sensitive().into();
+        scaling
+    }
     pub(crate) fn coverage_len(&self) -> usize {
         self.shared.coverage.len()
     }

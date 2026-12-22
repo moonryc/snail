@@ -325,6 +325,9 @@ pub struct ParsedManifest {
     pub hash: String,
     pub generation_seed: u32,
     pub known_fix_rules: Vec<crate::known_fixes::RuleReport>,
+    /// Content digest of the SQLite template the run measured; patch emission
+    /// refuses when the template no longer matches it.
+    pub sqlite_template_digest: Option<[u8; 32]>,
 }
 
 pub fn parse(input: &[u8]) -> Result<ParsedManifest, Error> {
@@ -335,11 +338,10 @@ pub fn parse(input: &[u8]) -> Result<ParsedManifest, Error> {
 
 pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedManifest, Error> {
     let mut value = crate::json_input::parse(input)?;
-    // The backend is not yet wired. Validate typed SQLite inputs first, but do
-    // not resolve code files or enter the JS/PostgreSQL execution paths.
+    // Validate typed SQLite inputs and refused fields before code files are
+    // resolved, so SQLite never enters a JS or PostgreSQL source path.
     if value["language"] == "sqlite" {
         validate_sqlite_raw(&value)?;
-        return Err(crate::sqlite::unavailable());
     }
     let code_files = crate::code_file::resolve(&mut value, base)?;
     let mut manifest: Manifest = serde_json::from_value(value.clone())
@@ -358,6 +360,18 @@ pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedMan
         };
         python.interpreter = directory.join(&python.interpreter);
     }
+    if let Some(sqlite) = &mut manifest.sqlite
+        && sqlite.template.is_relative()
+    {
+        let directory = if base.is_absolute() {
+            base.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| Error::internal("resolve manifest directory", e))?
+                .join(base)
+        };
+        sqlite.template = directory.join(&sqlite.template);
+    }
     // Hash explicit fields, not defaults added by deserialization. Configuration
     // is canonical; Python literal dictionary order is part of the input.
     let hash_value = if code_files.is_empty() {
@@ -375,6 +389,7 @@ pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedMan
         formatting: Vec::new(),
         resolved_packages: Default::default(),
         known_fix_rules: Vec::new(),
+        sqlite_template_digest: None,
         generation_seed,
         hash: format!("{:x}", Sha256::digest(canonical)),
     })
@@ -534,8 +549,13 @@ fn validate_sqlite_raw(value: &Value) -> Result<(), Error> {
 impl Manifest {
     pub fn validate(&self) -> Result<(), Error> {
         crate::workload::validate(&self.workload)?;
-        if self.sqlite.is_some() {
-            return Err(Error::invalid("sqlite options require language:sqlite"));
+        if self.sqlite.is_some() != (self.language == "sqlite") {
+            return Err(Error::invalid(
+                "SQLite requires sqlite.template, and sqlite options require language:sqlite",
+            ));
+        }
+        if let Some(sqlite) = &self.sqlite {
+            sqlite.validate().map_err(Error::invalid)?;
         }
         if let Some(python) = &self.python {
             if self.language != "python" {
@@ -628,10 +648,13 @@ impl Manifest {
         if self.version != 1 {
             return Err(Error::invalid("manifest version must be 1"));
         }
-        if !matches!(self.language.as_str(), "ts" | "js" | "sql" | "python") {
+        if !matches!(
+            self.language.as_str(),
+            "ts" | "js" | "sql" | "python" | "sqlite"
+        ) {
             return Err(Error::new(
                 ExitCode::Unsupported,
-                "language not supported in v1 (expected ts, js, sql, or python)",
+                "language not supported in v1 (expected ts, js, sql, python, or sqlite)",
             ));
         }
         if self.language == "python" {
@@ -656,7 +679,24 @@ impl Manifest {
                 "thresholds require min_relative_gain in [0.10, 1] and min_absolute_gain_us >= 1 microsecond",
             ));
         }
-        if self.language == "sql" {
+        if self.language == "sqlite" {
+            if self.postgres.is_some()
+                || self.python.is_some()
+                || self.runtime.is_some()
+                || self.repo.is_some()
+                || !self.mocks.is_empty()
+                || !self.imports.is_empty()
+                || !self.packages.is_empty()
+                || !self.link_readonly.is_empty()
+                || self.original.entry.is_some()
+                || self.inputs.types.is_some()
+                || self.inputs.generated_sizes.is_some()
+            {
+                return Err(Error::invalid(
+                    "SQLite accepts only sqlite options, SQL text, cases and workloads",
+                ));
+            }
+        } else if self.language == "sql" {
             if self.postgres.is_none() {
                 return Err(Error::invalid("SQL requires a postgres section"));
             }

@@ -151,15 +151,19 @@ impl InputSetReport {
             module_graph_hash: report.packages.module_graph_hash.clone(),
             detected_node: report.runtime_versions.detected_node.clone(),
             detected_postgres: report.runtime_versions.detected_postgres.clone(),
-            python_context_hash: report.python.as_ref().map(|info| {
-                format!(
-                    "{:x}",
-                    Sha256::digest(
-                        crate::json_input::canonical(info, true)
-                            .expect("serializable Python context")
+            python_context_hash: report
+                .python
+                .as_ref()
+                .or(report.sqlite.as_ref())
+                .map(|info| {
+                    format!(
+                        "{:x}",
+                        Sha256::digest(
+                            crate::json_input::canonical(info, true)
+                                .expect("serializable Python context")
+                        )
                     )
-                )
-            }),
+                }),
         }
     }
     fn same_context(&self, other: &Self) -> bool {
@@ -185,7 +189,7 @@ fn activate(base: &ParsedManifest, workload: &Workload) -> Result<ParsedManifest
             jitter: vec![0; pg.parameters.len()],
         }];
         pg.active_workload = Some(workload.cases.iter().map(|c| c.args.clone()).collect());
-    } else {
+    } else if parsed.manifest.language != "sqlite" {
         parsed.manifest.inputs.generated_sizes = Some(vec![workload.cases.len() as u64]);
     }
     parsed.hash = format!(
@@ -193,7 +197,7 @@ fn activate(base: &ParsedManifest, workload: &Workload) -> Result<ParsedManifest
         Sha256::digest(
             crate::json_input::canonical(
                 &serde_json::json!({"generated_manifest":base.hash,"workload":workload}),
-                base.manifest.language == "python"
+                matches!(base.manifest.language.as_str(), "python" | "sqlite")
             )
             .unwrap()
         )
@@ -207,9 +211,6 @@ fn one<'a>(
     options: crate::sql::RunOptions,
     context: &Context<'_>,
 ) -> Result<Report<'a>, Error> {
-    if parsed.manifest.language == "sqlite" {
-        return Err(crate::sqlite::unavailable());
-    }
     if parsed.manifest.language == "sql" {
         crate::sql::evaluate_cached(parsed, mode, url, options, Some(context))
     } else {

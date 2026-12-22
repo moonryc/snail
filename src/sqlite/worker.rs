@@ -7,7 +7,9 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 
 mod execution;
+pub(crate) mod session;
 use execution::{Execution, execute};
+pub(crate) use session::SessionPlan;
 
 const FRAME_BYTES: usize = 8 * 1024 * 1024;
 
@@ -26,6 +28,39 @@ struct Bootstrap {
     cpu_seconds: u64,
     inspection_sql: Option<String>,
     execution: Option<Execution>,
+    #[serde(default)]
+    session: Option<SessionPlan>,
+}
+
+/// Parent-side bootstrap for a persistent session. The launch record must be
+/// written after spawn, when the actual child PID is known.
+pub(crate) fn session_bootstrap(
+    child_pid: u32,
+    snapshot: &SnapshotDescriptor,
+    cpu_seconds: u64,
+    session: &SessionPlan,
+) -> Result<Vec<u8>, Error> {
+    let record = Bootstrap {
+        launch: LaunchIdentity {
+            child_pid,
+            parent_pid: std::process::id(),
+        },
+        snapshot: snapshot.clone(),
+        cpu_seconds,
+        inspection_sql: None,
+        execution: None,
+        session: Some(session.clone()),
+    };
+    let mut bytes = serde_json::to_vec(&record)
+        .map_err(|_| Error::internal("encode SQLite bootstrap", "serialization failed"))?;
+    if bytes.len() >= FRAME_BYTES {
+        return Err(Error::new(
+            ExitCode::Unsupported,
+            "SQLite worker bootstrap exceeds 8 MiB",
+        ));
+    }
+    bytes.push(b'\n');
+    Ok(bytes)
 }
 
 /// Only the private worker entry constructs this non-transferable role.
@@ -148,13 +183,25 @@ fn read_bootstrap(input: &mut impl BufRead) -> Result<Bootstrap, Error> {
     {
         return Err(Error::invalid("invalid SQLite inspection SQL"));
     }
-    if plan.inspection_sql.is_some() && plan.execution.is_some() {
+    if [
+        plan.inspection_sql.is_some(),
+        plan.execution.is_some(),
+        plan.session.is_some(),
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count()
+        > 1
+    {
         return Err(Error::invalid(
             "SQLite worker operations are mutually exclusive",
         ));
     }
     if let Some(execution) = &plan.execution {
         execution.validate()?;
+    }
+    if let Some(session) = &plan.session {
+        session.validate()?;
     }
     Ok(plan)
 }
@@ -229,9 +276,30 @@ fn run() -> Result<(), Error> {
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let plan = read_bootstrap(&mut input)?;
+    if plan.session.is_some() {
+        // Startup refusals reach the parent as one structured record, the
+        // same shape as other execution workers, unless ready was already sent.
+        return run_plan(plan, &mut input).inspect_err(|error| {
+            if !session::READY_SENT.load(std::sync::atomic::Ordering::SeqCst) {
+                let kind = match error.code {
+                    ExitCode::RuntimeUnavailable => "unavailable",
+                    ExitCode::InvalidManifest => "invalid",
+                    _ => "unsupported",
+                };
+                let _ = session::emit(&serde_json::json!({kind: true, "error": error.message}));
+            }
+        });
+    }
+    run_plan(plan, &mut input)
+}
+
+fn run_plan(plan: Bootstrap, input: &mut impl BufRead) -> Result<(), Error> {
     let role = enter(plan.launch)?;
     let snapshot = WorkerSnapshot::open_verified(&plan.snapshot).map_err(unsupported)?;
     let ready = super::boundary::install_worker(&role, &snapshot, plan.cpu_seconds)?;
+    if let Some(session) = &plan.session {
+        return session::serve(&ready, &role, session, input);
+    }
     let mut bytes = if let Some(sql) = plan.inspection_sql {
         serde_json::to_vec(&inspect(&ready, &role, &sql)?)
     } else if let Some(request) = plan.execution {
@@ -526,7 +594,7 @@ mod owned_inspection_contracts {
             run("SELECT whole, fraction, text, bytes FROM typed_values"),
             &source,
             false,
-            &[expected.clone()],
+            std::slice::from_ref(&expected),
         );
         let wrong = run("SELECT whole, fraction, text, bytes FROM typed_values WHERE id <> 5");
         assert_eq!(

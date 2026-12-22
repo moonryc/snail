@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-#[cfg(snail_python_native)]
+#[cfg(any(snail_python_native, target_os = "macos"))]
 use sha2::Digest;
 
 use crate::Mode;
@@ -856,6 +856,15 @@ enum Backend {
         plans: Vec<Option<crate::python::worker::Plan>>,
         info: Value,
     },
+    /// Persistent owned workers over one immutable snapshot owned by the
+    /// caller of `evaluate_cached`, never by the generic run directory.
+    #[cfg(target_os = "macos")]
+    Sqlite {
+        descriptor: crate::sqlite::snapshot::SnapshotDescriptor,
+        plans: Vec<Option<crate::sqlite::worker::SessionPlan>>,
+        cpu_seconds: u64,
+        info: Value,
+    },
 }
 impl Backend {
     fn node(&self) -> Option<&Path> {
@@ -863,7 +872,60 @@ impl Backend {
             Self::JavaScript { node, .. } => Some(node),
             #[cfg(snail_python_native)]
             Self::Python { .. } => None,
+            #[cfg(target_os = "macos")]
+            Self::Sqlite { .. } => None,
         }
+    }
+    /// Native workers report their own body clock; selection also requires
+    /// independent parent-wall evidence and fresh paired samples.
+    fn native(&self) -> bool {
+        match self {
+            Self::JavaScript { .. } => false,
+            #[cfg(snail_python_native)]
+            Self::Python { .. } => true,
+            #[cfg(target_os = "macos")]
+            Self::Sqlite { .. } => true,
+        }
+    }
+    fn sqlite(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return matches!(self, Self::Sqlite { .. });
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+    /// Spawn a worker; SQLite receives its launch record only now, when the
+    /// actual child PID is known, before the parent waits for readiness.
+    fn spawn(&self, index: usize, command: Command) -> Result<Worker, String> {
+        let worker = Worker::spawn(command)?;
+        #[cfg(target_os = "macos")]
+        if let Self::Sqlite {
+            descriptor,
+            plans,
+            cpu_seconds,
+            ..
+        } = self
+        {
+            let mut worker = worker;
+            let plan = plans
+                .get(index)
+                .and_then(Option::as_ref)
+                .ok_or("missing admitted SQLite statement")?;
+            let bytes = crate::sqlite::worker::session_bootstrap(
+                worker.child.id(),
+                descriptor,
+                *cpu_seconds,
+                plan,
+            )
+            .map_err(|error| error.to_string())?;
+            worker
+                .input
+                .write_all(&bytes)
+                .and_then(|_| worker.input.flush())
+                .map_err(|error| format!("cannot start SQLite worker: {error}"))?;
+            return Ok(worker);
+        }
+        let _ = index;
+        Ok(worker)
     }
     fn heap_limit(&self) -> Option<u64> {
         self.node().map(|_| 192)
@@ -873,6 +935,8 @@ impl Backend {
             Self::JavaScript { .. } => None,
             #[cfg(snail_python_native)]
             Self::Python { .. } => Some(1),
+            #[cfg(target_os = "macos")]
+            Self::Sqlite { .. } => None,
         }
     }
     fn sandbox(&self) -> &'static str {
@@ -883,6 +947,10 @@ impl Backend {
             #[cfg(snail_python_native)]
             Self::Python { .. } => {
                 "macOS Seatbelt deny-default/deny-network + native CPython adapter"
+            }
+            #[cfg(target_os = "macos")]
+            Self::Sqlite { .. } => {
+                "macOS Seatbelt deny-default/deny-network + owned read-only SQLite worker"
             }
         }
     }
@@ -912,6 +980,11 @@ impl Backend {
                 report.python = Some(info.clone());
                 report.runtime_versions.status = "selected CPython identity verified";
             }
+            #[cfg(target_os = "macos")]
+            Self::Sqlite { info, .. } => {
+                report.sqlite = Some(info.clone());
+                report.runtime_versions.status = "pinned bundled SQLite identity verified";
+            }
         }
     }
     fn command(
@@ -932,6 +1005,28 @@ impl Backend {
         seed: u32,
     ) -> Result<Command, Error> {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::Sqlite { .. } => {
+                if seed != 0 {
+                    return Err(Error::invalid("unexpected SQLite hash seed"));
+                }
+                let executable = std::env::current_exe()
+                    .map_err(|e| Error::internal("resolve SQLite worker", e))?;
+                let mut c = Command::new(executable);
+                c.arg("--_sqlite-worker")
+                    .current_dir(root)
+                    .env_clear()
+                    .env("TZ", "UTC")
+                    .env("HOME", root)
+                    .env("TMPDIR", root)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                use std::os::unix::process::CommandExt;
+                c.process_group(0);
+                let _ = (index, code, parsed);
+                Ok(c)
+            }
             #[cfg(snail_python_native)]
             Self::Python { plans, .. } => {
                 let mut plan = plans
@@ -1436,8 +1531,182 @@ pub fn evaluate_cached<'a>(
     context: Option<&crate::cache::Context<'_>>,
 ) -> Result<Report<'a>, Error> {
     if parsed.manifest.language == "sqlite" {
-        return Err(crate::sqlite::unavailable());
+        return evaluate_sqlite(parsed, mode, workspace, context);
     }
+    evaluate_with(parsed, mode, workspace, context, None)
+}
+
+/// The SQLite owned workers enforce their boundary with Seatbelt. Other
+/// platforms fail closed before the template is read or copied.
+#[cfg(not(target_os = "macos"))]
+enum SqliteRun {}
+#[cfg(not(target_os = "macos"))]
+fn evaluate_sqlite<'a>(
+    _parsed: &'a mut ParsedManifest,
+    _mode: Mode,
+    _workspace: &Workspace,
+    _context: Option<&crate::cache::Context<'_>>,
+) -> Result<Report<'a>, Error> {
+    Err(unavailable(
+        "SQLite execution requires macOS: its owned worker boundary uses Seatbelt, and other platforms fail closed",
+    ))
+}
+
+#[cfg(target_os = "macos")]
+struct SqliteRun<'s> {
+    snapshot: &'s crate::sqlite::snapshot::OwnedSnapshot,
+    template_digest: [u8; 32],
+}
+
+/// The caller, not the generic run directory, owns the snapshot: cleanup is
+/// explicit, retains unexpected entries and turns any failure into an error.
+#[cfg(target_os = "macos")]
+fn evaluate_sqlite<'a>(
+    parsed: &'a mut ParsedManifest,
+    mode: Mode,
+    workspace: &Workspace,
+    context: Option<&crate::cache::Context<'_>>,
+) -> Result<Report<'a>, Error> {
+    use crate::sqlite::{snapshot::OwnedSnapshot, source::SourceIdentity};
+    let template = parsed
+        .manifest
+        .sqlite
+        .as_ref()
+        .ok_or_else(|| Error::invalid("language:sqlite requires sqlite.template"))?
+        .template
+        .clone();
+    let source = SourceIdentity::capture(&template)
+        .map_err(|reason| Error::invalid(format!("SQLite template: {reason}")))?;
+    let mut reserved = vec![template];
+    reserved.extend(parsed.code_files.iter().map(|record| record.path.clone()));
+    let snapshot =
+        OwnedSnapshot::create(&source, workspace.root(), &reserved).map_err(|reason| {
+            Error::new(ExitCode::Unsupported, format!("SQLite snapshot: {reason}"))
+        })?;
+    parsed.sqlite_template_digest = Some(source.digest());
+    let run = SqliteRun {
+        snapshot: &snapshot,
+        template_digest: source.digest(),
+    };
+    let result = evaluate_with(parsed, mode, workspace, context, Some(run));
+    let unchanged = source.validate();
+    let cleanup = snapshot.cleanup();
+    let mut report = result?;
+    cleanup.map_err(|reason| {
+        Error::new(
+            ExitCode::Internal,
+            format!("SQLite snapshot cleanup failed: {reason}"),
+        )
+    })?;
+    unchanged.map_err(|reason| {
+        Error::invalid(format!("SQLite template changed during the run: {reason}"))
+    })?;
+    if let Some(info) = report.sqlite.as_mut() {
+        info["snapshot_cleanup"] = json!("removed");
+    }
+    Ok(report)
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_sqlite(
+    parsed: &mut ParsedManifest,
+    mode: Mode,
+    workspace: &Workspace,
+    run: SqliteRun<'_>,
+) -> Result<Option<PreparedExecution>, Error> {
+    use crate::sqlite::worker::SessionPlan;
+    let manifest = &parsed.manifest;
+    let options = manifest
+        .sqlite
+        .as_ref()
+        .ok_or_else(|| Error::invalid("language:sqlite requires sqlite.template"))?;
+    if manifest.candidates.len() > 16 {
+        return Err(Error::new(
+            ExitCode::Unsupported,
+            "execution limits: 16 candidates",
+        ));
+    }
+    let runtime = crate::sqlite::runtime::identity().map_err(unavailable)?;
+    let descriptor = run
+        .snapshot
+        .worker_descriptor()
+        .map_err(|reason| Error::new(ExitCode::Unsupported, reason))?;
+    let directory = RunDirectory::create(workspace.root())?;
+    let cases: Vec<Vec<Value>> = manifest
+        .inputs
+        .cases
+        .iter()
+        .map(|case| case.args.clone())
+        .collect();
+    let mut plans = Vec::new();
+    let mut codes = Vec::new();
+    let mut admission_errors = Vec::new();
+    for (index, code) in std::iter::once(&manifest.original.code)
+        .chain(manifest.candidates.iter().map(|candidate| &candidate.code))
+        .enumerate()
+    {
+        // Statement admission needs the verified catalog, so it happens in
+        // each owned worker; a refused candidate fails alone at startup.
+        plans.push(Some(SessionPlan {
+            original_sql: manifest.original.code.clone(),
+            sql: code.clone(),
+            parameters: options.parameters.clone(),
+            cases: cases.clone(),
+            generation_seed: parsed.generation_seed,
+            workload: parsed.active_workload,
+            size: SQLITE_BATCH_SIZE,
+        }));
+        codes.push(Ok(code.clone()));
+        if index > 0 {
+            admission_errors.push(None);
+        }
+    }
+    let digest: String = run
+        .template_digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let info = json!({
+        "library_version": runtime.version,
+        "compile_options": runtime.compile_options,
+        "template_sha256": digest,
+        "parameters": options.parameters,
+        "verdict_scope": "fixed template: one data size; parameter sets vary, table sizes do not",
+        "timing": "bind, step, full row materialization, reset and clear; native monotonic clock plus independent parent wall",
+        "snapshot": "private read-only copy beneath the workdir, shared by all variant workers (one OS page cache)",
+    });
+    let version = format!(
+        "{:x}",
+        sha2::Sha256::digest(
+            crate::json_input::canonical(&info, true).expect("serializable SQLite identity")
+        )
+    );
+    Ok(Some(PreparedExecution {
+        directory,
+        backend: Backend::Sqlite {
+            descriptor,
+            plans,
+            cpu_seconds: if matches!(mode, Mode::Quick) { 8 } else { 60 },
+            info,
+        },
+        sizes: vec![u64::from(SQLITE_BATCH_SIZE)],
+        version,
+        style: None,
+        codes,
+        admission_errors,
+    }))
+}
+/// SQLite parameters are scalars; this bounds generated TEXT/BLOB lengths.
+#[cfg(target_os = "macos")]
+const SQLITE_BATCH_SIZE: u32 = 16;
+
+fn evaluate_with<'a>(
+    parsed: &'a mut ParsedManifest,
+    mode: Mode,
+    workspace: &Workspace,
+    context: Option<&crate::cache::Context<'_>>,
+    sqlite: Option<SqliteRun<'_>>,
+) -> Result<Report<'a>, Error> {
     let start = context.map_or_else(Instant::now, |c| c.start);
     let deadline = context.map_or_else(
         || start + Duration::from_secs(if matches!(mode, Mode::Quick) { 8 } else { 60 }),
@@ -1464,7 +1733,14 @@ pub fn evaluate_cached<'a>(
         mut style,
         codes,
         admission_errors,
-    }) = (if parsed.manifest.language == "python" {
+    }) = (if let Some(run) = sqlite {
+        #[cfg(target_os = "macos")]
+        {
+            prepare_sqlite(parsed, mode, workspace, run)?
+        }
+        #[cfg(not(target_os = "macos"))]
+        match run {}
+    } else if parsed.manifest.language == "python" {
         prepare_python(parsed, mode, workspace, deadline)?
     } else {
         prepare_javascript(parsed, mode, workspace, &links, deadline)?
@@ -1557,7 +1833,7 @@ pub fn evaluate_cached<'a>(
                     variant_name(parsed, index)
                 )
             };
-            let mut worker = Worker::spawn(c).map_err(startup_reason)?;
+            let mut worker = backend.spawn(index, c).map_err(startup_reason)?;
             if index == 0 {
                 worker.unresolved_name = Arc::clone(&original_unresolved);
             }
@@ -1574,6 +1850,19 @@ pub fn evaluate_cached<'a>(
                     .as_str()
                     .unwrap_or("worker not ready")
                     .to_owned());
+            }
+            if backend.sqlite() {
+                // Library, limits, layout and comparison policy must be the
+                // same for every variant over the same snapshot.
+                let settings = report
+                    .sqlite
+                    .as_mut()
+                    .ok_or("missing SQLite runtime identity")?;
+                if index == 0 {
+                    settings["connection"] = ready["sqlite"].clone();
+                } else if settings["connection"] != ready["sqlite"] {
+                    return Err("SQLite connection settings differ across variants".to_owned());
+                }
             }
             #[cfg(snail_python_native)]
             if backend.second_seed().is_some() {
@@ -1677,8 +1966,14 @@ pub fn evaluate_cached<'a>(
                 let unscaled = result["scaling"]["status"] == "unscaled";
                 report.verdict_basis = Some(if unscaled { "unscaled" } else { "scaled" });
                 report.memo_sensitive = result["scaling"]["memo_sensitive"].as_bool();
-                report.verdict_note = unscaled
-                    .then_some("no input scaling: the gain is measured at a single input size");
+                report.verdict_note = if backend.sqlite() {
+                    Some(
+                        "fixed SQLite template: the gain is measured at this template's data size only",
+                    )
+                } else {
+                    unscaled
+                        .then_some("no input scaling: the gain is measured at a single input size")
+                };
             }
             let values = result["checks"]
                 .as_array()
@@ -1692,7 +1987,7 @@ pub fn evaluate_cached<'a>(
                 .as_secs_f64()
                 * 1000.0;
         }
-        let startup_expired = manifest.language == "python"
+        let startup_expired = matches!(manifest.language.as_str(), "python" | "sqlite")
             && matches!(mode, Mode::Quick)
             && !checks_started
             && Instant::now() >= deadline;
@@ -1707,7 +2002,18 @@ pub fn evaluate_cached<'a>(
         match evaluated {
             Ok((worker, values, unsupported)) => {
                 if let Some(error) = unsupported {
-                    return Err(error);
+                    // A refused SQLite candidate statement fails alone; the
+                    // original's refusal (and every other backend's) aborts.
+                    if index == 0 || !backend.sqlite() {
+                        return Err(error);
+                    }
+                    let candidate = &mut report.candidates[index - 1];
+                    candidate.status = "failed";
+                    candidate.reason = Some(error.message.clone());
+                    candidate.measurements.edge_cases_failed.push(error.message);
+                    workers.push(None);
+                    checks.push(None);
+                    continue;
                 }
                 workers.push(worker);
                 checks.push(values);
@@ -1892,8 +2198,8 @@ pub fn evaluate_cached<'a>(
     let count = workers.len();
     let mut samples = vec![vec![Vec::<f64>::new(); size_count]; count];
     let mut parent_samples = backend
-        .second_seed()
-        .map(|_| vec![vec![Vec::<f64>::new(); size_count]; count]);
+        .native()
+        .then(|| vec![vec![Vec::<f64>::new(); size_count]; count]);
     let mut native_samples = parent_samples
         .as_ref()
         .map(|_| vec![vec![Vec::<BatchMeasurement>::new(); size_count]; count]);
@@ -1945,14 +2251,26 @@ pub fn evaluate_cached<'a>(
             .current_dir(root)
             .env("HOME", root)
             .env("TMPDIR", root);
-        let mut worker = Worker::spawn(command).map_err(unavailable)?;
+        let mut worker = backend.spawn(0, command).map_err(unavailable)?;
         worker.request_cap = request_cap;
         worker.unresolved_name = Arc::clone(&original_unresolved);
         let ready = worker.receive(deadline).map_err(unavailable)?;
         if ready["ready"] != true {
             return Err(backend.startup_error(&ready));
         }
-        if Some(&ready["interpreter_settings"])
+        if backend.sqlite() {
+            if Some(&ready["sqlite"])
+                != report
+                    .sqlite
+                    .as_ref()
+                    .and_then(|identity| identity.get("connection"))
+            {
+                return Err(Error::new(
+                    ExitCode::Unsupported,
+                    "SQLite reference connection settings differ",
+                ));
+            }
+        } else if Some(&ready["interpreter_settings"])
             != report
                 .python
                 .as_ref()
