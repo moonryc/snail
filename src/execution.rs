@@ -469,6 +469,16 @@ impl Drop for Worker {
     }
 }
 
+fn baseline_incomplete_reason(status: Option<&str>, budget: bool, location: &str) -> String {
+    if let Some(reason) = status.filter(|reason| reason.starts_with("post-timing checks")) {
+        return reason.to_owned();
+    }
+    if budget {
+        return format!("{location}: wall budget cap; insufficient complete samples");
+    }
+    status.unwrap_or("post-timing checks, variant original, size index n/a, case unknown: checks did not pass").to_owned()
+}
+
 fn valid_outcome_hash(value: &Value) -> bool {
     value.as_object().is_some_and(|object| {
         object.len() == 2 && valid_hash(&value["outcome"]) && valid_hash(&value["arguments"])
@@ -1924,12 +1934,11 @@ pub fn evaluate_cached<'a>(
         });
     }
     if !baseline_eligible || report.original_measurements.timings_per_size.len() != size_count {
-        let reason = if budget_capped {
-            format!("{sampling_location}: wall budget cap; insufficient complete samples")
-        } else {
-            report.original_measurements.sampling_status.clone().unwrap_or_else(||
-                "post-timing checks, variant original, size index n/a, case unknown: checks did not pass".to_owned())
-        };
+        let reason = baseline_incomplete_reason(
+            report.original_measurements.sampling_status.as_deref(),
+            budget_capped,
+            &sampling_location,
+        );
         report.decision =
             selection::Decision::original(&format!("baseline_timing_incomplete: {reason}"));
     } else {
@@ -3086,6 +3095,20 @@ fn copy_tree(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn specific_post_timing_failure_precedes_budget_label() {
+        let reason =
+            "post-timing checks, variant original: size index 2, case size:100000: timeout";
+        assert_eq!(
+            super::baseline_incomplete_reason(Some(reason), true, "timing"),
+            reason
+        );
+        assert!(
+            super::baseline_incomplete_reason(None, true, "calibration")
+                .starts_with("calibration: wall budget cap")
+        );
+    }
+
     #[test]
     fn outcome_signature_requires_both_exact_digests() {
         let hash = "a".repeat(64);

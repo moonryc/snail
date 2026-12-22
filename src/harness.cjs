@@ -495,7 +495,14 @@ function argumentHash(args,graph) {
   const hash=createHash('sha256'),active=new SetCtor();let chunk='';
   function write(text) {chunk+=text;if(chunk.length>=32768) {hashUpdate(hash,chunk);chunk='';}}
   function visit(v) {
-    if(v===null || (typeof v!=='object' && typeof v!=='function')) {write(stringify(canonical(v)));return;}
+    if(v===undefined) {write('["undefined"]');return;}
+    if(v===null) {write('["null"]');return;}
+    const type=typeof v;
+    if(type==='boolean') {write(v?'["boolean","true"]':'["boolean","false"]');return;}
+    if(type==='number') {write('["number","'+(isNaN(v)?'NaN':is(v,-0)?'-0':S(v))+'"]');return;}
+    if(type==='string') {write('["string:utf16le","'+bufferString(bufferFrom(v,'utf16le'),'hex')+'"]');return;}
+    if(type==='bigint') {write('["bigint","'+S(v)+'"]');return;}
+    if(type!=='object' && type!=='function') throw new E('unsupported argument: '+type);
     if(isProxy(v)) throw new E('proxy arguments are not supported');
     if(symbols(v).length) throw new E('symbol argument keys are not supported');
     if(setHas(active,v)) throw new E('cyclic arguments are not supported');
@@ -508,10 +515,8 @@ function argumentHash(args,graph) {
       if(!weakHas(graph.mocks,v) || proto!==weakGet(graph.mockPrototypes,v)) throw new E('only owned mock function arguments are supported');
       shape='mock';
     } else {
-      try {epoch=dateTime(v);date=true;} catch(_) {}
-      if(date) {
-        if(proto!==realmDatePrototype && proto!==hostDatePrototype) throw new E('unsupported argument prototype');
-        shape='date';
+      if(proto===realmDatePrototype || proto===hostDatePrototype) {
+        epoch=dateTime(v);date=true;shape='date';
       } else if(isArray(v)) {
         if(proto!==realmArrayPrototype && proto!==hostArrayPrototype) throw new E('unsupported argument prototype');
         shape='array';
