@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.5.1
+
+Correctness fix. Versions 1.0.0 to 1.5.0 could select a candidate that mutates
+its array or object arguments differently from the original. Re-run earlier wins
+for functions that take arrays or objects.
 
 - Compare post-call arguments during correctness checks and every timed call.
   Refuse candidates that mutate arguments differently, including equal-looking
