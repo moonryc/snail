@@ -22,3 +22,23 @@ impl<'a> Ready<'a> {
 pub fn install(_snapshot: &OwnedSnapshot) -> Result<Ready<'_>, &'static str> {
     Err("SQLite worker capability enforcement is unavailable")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sqlite::source::SourceIdentity;
+    use std::fs;
+
+    #[test]
+    fn unavailable_boundary_never_issues_readiness() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("fixture.db");
+        let work = temp.path().join("work");
+        fs::create_dir(&work).unwrap();
+        fs::write(&source, b"fixture bytes").unwrap();
+        let captured = SourceIdentity::capture(&source).unwrap();
+        let snapshot = OwnedSnapshot::create(&captured, &work, &[]).unwrap();
+        assert!(install(&snapshot).is_err());
+        snapshot.cleanup().unwrap();
+    }
+}
