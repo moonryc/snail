@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "language": "js",
+  "original": {
+    "code": "function f(xs) { return xs.map(x => x * 2); }",
+    "entry": "f"
+  },
+  "candidates": [
+    {
+      "id": "host-scheduled",
+      "source": "agent",
+      "code": "function f(xs) { const a = new Int32Array(new SharedArrayBuffer(4)); const w = Atomics.waitAsync(a, 0, 0, 1); if (w.async) w.value.then(() => xs.reverse()); return xs.map(x => x * 2); }"
+    }
+  ],
+  "inputs": {
+    "types": [
+      {
+        "type": "array",
+        "items": {
+          "type": "number",
+          "domain": "integer"
+        }
+      }
+    ],
+    "generated_sizes": [
+      16,
+      64,
+      256
+    ],
+    "cases": [
+      {
+        "args": [
+          [
+            1,
+            2,
+            3
+          ]
+        ]
+      }
+    ]
+  }
+}

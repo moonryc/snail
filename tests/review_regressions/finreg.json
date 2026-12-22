@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "language": "js",
+  "original": {
+    "code": "function f(xs) { return xs.map(x => x * 2); }",
+    "entry": "f"
+  },
+  "candidates": [
+    {
+      "id": "host-scheduled",
+      "source": "agent",
+      "code": "function f(xs) { const r = new FinalizationRegistry(() => xs.reverse()); r.register({}, 0); return xs.map(x => x * 2); }"
+    }
+  ],
+  "inputs": {
+    "types": [
+      {
+        "type": "array",
+        "items": {
+          "type": "number",
+          "domain": "integer"
+        }
+      }
+    ],
+    "generated_sizes": [
+      16,
+      64,
+      256
+    ],
+    "cases": [
+      {
+        "args": [
+          [
+            1,
+            2,
+            3
+          ]
+        ]
+      }
+    ]
+  }
+}
