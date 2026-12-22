@@ -32,6 +32,7 @@ const clock = bind(process.hrtime.bigint, process.hrtime);
 const write = bind(process.stdout.write, process.stdout), exit = bind(process.exit, process);
 const environment = process.env, version = process.version, platform = process.platform;
 const hostSetTimeout = setTimeout, hostClearTimeout = clearTimeout;
+const hostSetImmediate = setImmediate;
 const PromiseCtor = Promise;
 const promiseThen = Function.prototype.call.bind(PromiseCtor.prototype.then);
 const promiseResolve = bind(PromiseCtor.resolve, PromiseCtor);
@@ -595,6 +596,9 @@ async function invoke(args, preparedInput) {
   current=run;run.start=clock();
   api.invoke(fn,input.args,run.token);
   await done;
+  // A host turn drains nested realm microtasks before any outcome snapshot.
+  // This is outside run.ns; the existing parent deadline bounds endless queues.
+  await new PromiseCtor(resolve=>hostSetImmediate(resolve));
   if(keys(timers).length) { violation='background timer survived function return'; }
   return run;
 }
