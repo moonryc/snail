@@ -36,12 +36,19 @@ fn run(original: &str, candidate: &str) -> (Output, Value) {
 fn refused(output: &Output, report: &Value) {
     assert!(
         output.status.code() == Some(4)
-            || matches!(report["candidates"][0]["status"].as_str(), Some("failed" | "unsupported" | "skipped")),
+            || matches!(
+                report["candidates"][0]["status"].as_str(),
+                Some("failed" | "unsupported" | "skipped")
+            ),
         "status {:?}, report {report}, stderr {}",
-        output.status.code(), String::from_utf8_lossy(&output.stderr)
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
     );
     if report.is_null() {
-        assert!(output.stdout.is_empty(), "unsupported input must not emit code");
+        assert!(
+            output.stdout.is_empty(),
+            "unsupported input must not emit code"
+        );
     } else {
         assert_eq!(report["decision"]["winner"], "original");
     }
@@ -52,12 +59,25 @@ fn post_call_arguments_are_part_of_python_outcomes() {
         "def f(xs):\n    return xs[::-1]\n",
         "def f(xs):\n    result = xs[::-1]\n    xs.reverse()\n    return result\n",
     );
-    assert_eq!(report["candidates"][0]["status"], "failed", "{}", String::from_utf8_lossy(&output.stderr));
-    assert!(report["candidates"][0]["reason"].as_str().unwrap().contains("argument"));
+    assert_eq!(
+        report["candidates"][0]["status"],
+        "failed",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        report["candidates"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("argument")
+    );
 }
 #[test]
 fn python_return_input_alias_is_not_a_copy() {
-    let (output, report) = run("def f(xs):\n    return xs[:]\n", "def f(xs):\n    return xs\n");
+    let (output, report) = run(
+        "def f(xs):\n    return xs[:]\n",
+        "def f(xs):\n    return xs\n",
+    );
     refused(&output, &report);
 }
 #[test]
@@ -66,8 +86,18 @@ fn python_equivalent_mutation_control_passes() {
         "def f(xs):\n    xs.reverse()\n    return xs\n",
         "def f(xs):\n    xs.reverse()\n    result = xs\n    return result\n",
     );
-    assert!(matches!(report["candidates"][0]["status"].as_str(), Some("passed" | "winner")), "{}: {report}", String::from_utf8_lossy(&output.stderr));
-    assert_eq!(report["candidates"][0]["measurements"]["post_timing_checks_passed"], true);
+    assert!(
+        matches!(
+            report["candidates"][0]["status"].as_str(),
+            Some("passed" | "winner")
+        ),
+        "{}: {report}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        report["candidates"][0]["measurements"]["post_timing_checks_passed"],
+        true
+    );
 }
 #[test]
 fn python_deferred_finalizers_are_refused_before_execution() {
@@ -84,7 +114,9 @@ fn python_deferred_finalizers_are_refused_before_execution() {
 #[test]
 fn python_later_call_trace_and_profile_hooks_are_refused() {
     for hook in ["settrace", "setprofile"] {
-        let candidate = format!("def f(xs):\n    import sys\n    def later(frame, event, arg):\n        xs.reverse()\n        return later\n    sys.{hook}(later)\n    return xs[:]\n");
+        let candidate = format!(
+            "def f(xs):\n    import sys\n    def later(frame, event, arg):\n        xs.reverse()\n        return later\n    sys.{hook}(later)\n    return xs[:]\n"
+        );
         let (output, report) = run("def f(xs):\n    return xs[:]\n", &candidate);
         refused(&output, &report);
     }
@@ -94,10 +126,15 @@ fn python_registration_and_gc_admission_bans_are_named() {
     for (module, expression, name) in [
         ("gc", "gc.disable()", "gc"),
         ("atexit", "atexit.register(lambda: None)", "atexit"),
-        ("signal", "signal.signal(signal.SIGINT, lambda *_: None)", "signal"),
+        (
+            "signal",
+            "signal.signal(signal.SIGINT, lambda *_: None)",
+            "signal",
+        ),
         ("sys", "sys.addaudithook(lambda *_: None)", "addaudithook"),
     ] {
-        let candidate = format!("def f(xs):\n    import {module}\n    {expression}\n    return xs[:]\n");
+        let candidate =
+            format!("def f(xs):\n    import {module}\n    {expression}\n    return xs[:]\n");
         let (output, report) = run("def f(xs):\n    return xs[:]\n", &candidate);
         refused(&output, &report);
         assert!(format!("{report} {}", String::from_utf8_lossy(&output.stderr)).contains(name));

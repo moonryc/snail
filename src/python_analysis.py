@@ -1,0 +1,257 @@
+# Trusted, metadata-only parser. This process never executes submitted source.
+import ast
+import builtins
+import io
+import json
+import symtable
+import sys
+import tokenize
+
+DENIED = {
+    '__del__', '__builtins__', '__import__', 'eval', 'exec', 'compile',
+    'globals', 'locals', 'vars', 'getattr', 'setattr', 'delattr', 'dir',
+    'type', 'object', 'super', 'id', 'breakpoint', 'input', 'open', 'print',
+    'settrace', 'setprofile', 'addaudithook', 'finalize',
+}
+MODULE_DENIED = {
+    'gc', 'weakref', '_weakref', 'atexit', 'signal', '_signal', 'os', 'posix',
+    '_thread', 'threading', 'multiprocessing', 'subprocess', 'ctypes', '_ctypes',
+    'mmap', 'fcntl', 'resource', 'socket', '_socket', '_posixsubprocess',
+    '_multiprocessing', 'importlib', '_imp', 'marshal', 'pickle',
+}
+PURE_BUILTINS = set('abs all any ascii bin bool chr dict divmod enumerate filter float format frozenset hash hex int isinstance issubclass iter len list map max min next oct ord pow range repr reversed round set slice sorted str sum tuple zip'.split())
+PURE_BUILTINS.update(name for name, value in vars(builtins).items()
+                     if isinstance(value, type) and issubclass(value, BaseException))
+SAFE_MODULES = set('math bisect heapq struct json unicodedata itertools functools collections re statistics operator sys'.split())
+DATA_ATTRIBUTES = set('append extend insert remove pop clear index count sort reverse copy get keys values items update setdefault popitem union intersection difference symmetric_difference issubset issuperset isdisjoint add discard intersection_update difference_update symmetric_difference_update lower upper casefold capitalize title swapcase strip lstrip rstrip split rsplit splitlines partition rpartition join replace find rfind rindex startswith endswith encode isalnum isalpha isascii isdecimal isdigit isidentifier islower isnumeric isprintable isspace istitle isupper center ljust rjust zfill format format_map removeprefix removesuffix maketrans translate bit_count bit_length to_bytes from_bytes as_integer_ratio is_integer conjugate real imag numerator denominator'.split())
+SYS_ATTRIBUTES = set('getrecursionlimit setrecursionlimit getswitchinterval setswitchinterval gettrace getprofile version_info maxsize float_info int_info'.split())
+
+
+class Refusal(Exception):
+    pass
+
+
+def refuse(message):
+    raise Refusal('Python not supported: ' + message)
+
+
+def literal(node):
+    if node is None:
+        return True
+    if isinstance(node, ast.Constant):
+        return node.value is None or type(node.value) in (bool, int, float, str)
+    if isinstance(node, ast.Tuple):
+        return all(literal(value) for value in node.elts)
+    return (isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub))
+            and isinstance(node.operand, ast.Constant)
+            and type(node.operand.value) in (int, float))
+
+
+def annotation(node):
+    return node is None or (isinstance(node, ast.Constant)
+                            and (node.value is None or type(node.value) is str))
+
+
+def inspect_function(node, source, packages, entry):
+    imported = {}
+    for item in ast.walk(node):
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == '__del__':
+            refuse('__del__ deferred finalization')
+        if isinstance(item, ast.Name) and item.id in DENIED:
+            refuse(item.id)
+        if isinstance(item, ast.Attribute) and (item.attr in DENIED or item.attr.startswith('__')):
+            refuse(item.attr)
+        if isinstance(item, ast.Constant) and item.value == '__del__':
+            refuse('__del__ dynamic finalization')
+        if isinstance(item, (ast.Import, ast.ImportFrom)):
+            if isinstance(item, ast.ImportFrom) and item.level:
+                refuse('relative imports are not enabled')
+            names = [alias.name for alias in item.names] if isinstance(item, ast.Import) else [item.module or '']
+            for name in names:
+                root = name.split('.')[0]
+                if root in MODULE_DENIED:
+                    refuse('dependency ' + root)
+                if root not in SAFE_MODULES and root not in packages:
+                    refuse('dependency not allowlisted: ' + root)
+            if isinstance(item, ast.Import):
+                for alias in item.names:
+                    imported[alias.asname or alias.name.split('.')[0]] = alias.name
+            else:
+                for alias in item.names:
+                    if alias.name == '*' or alias.name in DENIED or alias.name.startswith('_'):
+                        refuse('import ' + alias.name)
+                    imported[alias.asname or alias.name] = item.module + '.' + alias.name
+    for item in ast.walk(node):
+        if isinstance(item, (ast.AsyncFunctionDef, ast.Await, ast.Yield, ast.YieldFrom)):
+            refuse('async/generator functions')
+        if isinstance(item, ast.ClassDef):
+            refuse('local classes')
+        if isinstance(item, (ast.Global, ast.Nonlocal)):
+            refuse('global/nonlocal state')
+        if isinstance(item, ast.NamedExpr):
+            refuse('assignment expressions')
+        if isinstance(item, (ast.FunctionDef, ast.Lambda)):
+            if getattr(item, 'type_params', []):
+                refuse('type parameters')
+            if any(not literal(value) for value in item.args.defaults + item.args.kw_defaults):
+                refuse('mutable or executable defaults')
+            args = item.args.posonlyargs + item.args.args + item.args.kwonlyargs
+            args += [value for value in (item.args.vararg, item.args.kwarg) if value]
+            if any(not annotation(value.annotation) for value in args) or not annotation(getattr(item, 'returns', None)):
+                refuse('annotation evaluation')
+            if item is not node and getattr(item, 'decorator_list', []):
+                refuse('nested decorators')
+        if isinstance(item, ast.Attribute):
+            if not isinstance(item.ctx, ast.Load):
+                refuse('attribute mutation')
+            if isinstance(item.value, ast.Name) and item.value.id == entry:
+                refuse('function attribute state')
+            root = item.value
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            module = imported.get(root.id) if isinstance(root, ast.Name) else None
+            if module:
+                if item.attr.startswith('_') or (module == 'sys' and item.attr not in SYS_ATTRIBUTES):
+                    refuse('module attribute ' + item.attr)
+            elif item.attr not in DATA_ATTRIBUTES:
+                refuse('unmodeled attribute ' + item.attr)
+    table = symtable.symtable(source, '<source>', 'exec')
+    globals_used = set()
+    def check(table):
+        for symbol in table.get_symbols():
+            if symbol.is_referenced() and symbol.is_global():
+                globals_used.add(symbol.get_name())
+                if symbol.get_name() not in PURE_BUILTINS | {entry}:
+                    refuse('unresolved global ' + symbol.get_name())
+        for child in table.get_children():
+            check(child)
+    # The module binds the entry; only function scopes participate.
+    for child in table.get_children():
+        check(child)
+    return globals_used
+
+
+def dedent_tokens(source, indent):
+    if not indent:
+        return source
+    protected = set()
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if token.type == tokenize.STRING:
+            protected.update(range(token.start[0] + 1, token.end[0] + 1))
+    return ''.join(line[len(indent):] if index not in protected and line.startswith(indent) else line
+                   for index, line in enumerate(source.splitlines(keepends=True), 1))
+
+
+def analyze(request):
+    source = request['source']
+    if len(source.encode()) > 256 * 1024:
+        refuse('declaration exceeds 256 KiB')
+    # File selection is parsed in its original context, never by dedenting a
+    # string literal or by executing the surrounding module/class body.
+    full = request.get('file', source)
+    tree = ast.parse(full, filename='<source>')
+    start, end = request.get('start', 1), request.get('end', len(full.splitlines()))
+    matches = []
+    def visit(body, parent=None):
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                first = min([node.lineno] + [d.lineno for d in node.decorator_list])
+                if first == start and node.end_lineno == end:
+                    matches.append((node, parent))
+            elif isinstance(node, ast.ClassDef):
+                visit(node.body, node)
+    visit(tree.body)
+    if len(matches) != 1:
+        refuse('range must contain exactly one complete function or method')
+    node, parent = matches[0]
+    if not request.get('file') and (len(tree.body) != 1 or tree.body[0] is not node):
+        refuse('one declaration, without surrounding module state, is required')
+    entry = request.get('entry') or node.name
+    if node.name != entry:
+        refuse('entry does not match declaration')
+    signature_args = node.args.posonlyargs + node.args.args + node.args.kwonlyargs
+    signature_args += [value for value in (node.args.vararg, node.args.kwarg) if value]
+    if any(not annotation(value.annotation) for value in signature_args) or not annotation(node.returns):
+        refuse('annotation evaluation')
+    if any(not literal(value) for value in node.args.defaults + node.args.kw_defaults):
+        refuse('mutable or executable defaults')
+    decorators = []
+    for decorator in node.decorator_list:
+        if not isinstance(decorator, ast.Name) or decorator.id not in ('staticmethod', 'classmethod'):
+            refuse('stateful or executable decorator')
+        decorators.append(decorator.id)
+    if len(decorators) > 1 or (decorators and parent is None):
+        refuse('decorator context')
+    lines = full.splitlines(keepends=True)
+    selected = ''.join(lines[node.lineno - 1:node.end_lineno])
+    indent = lines[node.lineno - 1][:node.col_offset]
+    measured = dedent_tokens(selected, indent)
+    receiver = None
+    if parent is not None and decorators != ['staticmethod']:
+        args = node.args.posonlyargs + node.args.args
+        if not args:
+            refuse('method needs an unused receiver')
+        receiver = args[0].arg
+        if any(isinstance(value, ast.Name) and value.id == receiver for statement in node.body for value in ast.walk(statement)):
+            refuse('method receiver or class state is used')
+        # Token positions, rather than character searches, retain comments and
+        # nested/string syntax in the remaining signature exactly.
+        tokens = list(tokenize.generate_tokens(io.StringIO(measured).readline))
+        left = next(i for i, token in enumerate(tokens) if token.string == '(')
+        right, depth = left + 1, 0
+        while True:
+            value = tokens[right].string
+            if depth == 0 and value in (',', ')', '/'):
+                break
+            if value in ('(', '[', '{'):
+                depth += 1
+            elif value in (')', ']', '}'):
+                depth -= 1
+            right += 1
+        stop = tokens[right].end if tokens[right].string == ',' else tokens[right].start
+        following = right + 1
+        while tokens[following].type in (tokenize.NL, tokenize.COMMENT):
+            following += 1
+        if node.args.posonlyargs and len(node.args.posonlyargs) == 1:
+            if tokens[following].string == '/':
+                following += 1
+                stop = tokens[following].end if tokens[following].string == ',' else tokens[following].start
+            elif tokens[right].string == '/':
+                stop = tokens[right].end
+        def offset(position):
+            rows = measured.splitlines(keepends=True)
+            return sum(map(len, rows[:position[0] - 1])) + position[1]
+        measured = measured[:offset(tokens[left].end)] + measured[offset(stop):]
+    normalized = ast.parse(measured)
+    declaration = normalized.body[0]
+    globals_used = inspect_function(declaration, measured, set(request.get('packages', [])), entry)
+    if parent is not None:
+        if parent.bases or parent.keywords or parent.decorator_list:
+            refuse('inherited, metaclass or decorated class context')
+        if entry in globals_used:
+            refuse('method uses an implicit module global')
+    if request.get('file'):
+        bindings = symtable.symtable(full, '<source>', 'exec')
+        for symbol in bindings.get_symbols():
+            name = symbol.get_name()
+            if name in globals_used | set(decorators) and (symbol.is_assigned() or symbol.is_imported()):
+                if not (parent is None and name == entry):
+                    refuse('shadowed builtin or implicit module global ' + name)
+        if parent is not None:
+            context = next(child for child in bindings.get_children() if child.get_name() == parent.name)
+            for symbol in context.get_symbols():
+                if symbol.get_name() in decorators and (symbol.is_assigned() or symbol.is_imported()):
+                    refuse('shadowed builtin decorator ' + symbol.get_name())
+        if any(isinstance(value, ast.ImportFrom) and any(alias.name == '*' for alias in value.names) for value in tree.body):
+            refuse('unknown wildcard module context')
+    return {'code': measured, 'entry': entry,
+            'ast': ast.dump(normalized, include_attributes=False),
+            'indent': indent, 'receiver': receiver, 'decorators': decorators}
+
+
+try:
+    request = json.load(sys.stdin)
+    answer = {'ok': True, **analyze(request)}
+except (Refusal, SyntaxError, ValueError, TypeError, KeyError, StopIteration, tokenize.TokenError, RecursionError) as error:
+    answer = {'ok': False, 'error': str(error)[:240]}
+sys.stdout.write(json.dumps(answer, ensure_ascii=True, allow_nan=False) + '\n')

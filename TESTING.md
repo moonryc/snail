@@ -471,3 +471,8 @@ functional contracts, not containment probes. Set `SNAIL_TEST_PYTHON` to an
 explicit user-provisioned shared CPython 3.12 interpreter. The first argument
 contract fails against the pre-Python schema: 0.70 s test body after 43.95 s cold
 compilation, with the expected unrecognized `python` field.
+
+`python::tests` checks selected-environment metadata and declaration-only source
+analysis: four contracts passed in 4.01 s (12.48 s compilation). Submitted code is
+parsed, never executed, by this metadata subprocess. Method checks preserve
+multiline string content and reject used receivers or multi-method ranges.

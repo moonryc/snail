@@ -9,6 +9,7 @@ pub mod known_fixes;
 pub mod manifest;
 pub mod packages;
 pub mod patch;
+pub mod python;
 pub mod query_count;
 pub mod report;
 pub mod selection;
