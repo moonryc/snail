@@ -176,6 +176,20 @@ mod tests {
     }
 
     #[test]
+    fn imported_source_changes_refuse_patch_after_snapshot_capture() {
+        let root=tempfile::tempdir().unwrap();
+        let mut parsed=parsed(root.path(),"import {double} from './util';\nexport function f(x:number) { return double(x); }\n",2,2);
+        let helper=root.path().join("src/util.ts");
+        fs::write(&helper,"export const double=(x:number)=>x*2;\n").unwrap();
+        parsed.resolved_packages.module_context=crate::relative_imports::Context::discover(&parsed).unwrap();
+        parsed.resolved_packages.hash_graph();
+        fs::write(&helper,"export const double=(x:number)=>x*3;\n").unwrap();
+        let error=render(&parsed,"rewrite","function f(x:number) { return x*2; }").unwrap_err();
+        assert_eq!(error.code as u8,3);
+        assert!(error.to_string().contains("file changed since the run"));
+    }
+
+    #[test]
     fn changed_snapshot_is_manifest_error_even_outside_the_range() {
         let root = tempfile::tempdir().unwrap();
         let source = "// before\nfunction f(x) {\nreturn x*2;\n}\n// after\n";
