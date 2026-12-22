@@ -4,6 +4,47 @@ use super::*;
 use crate::sqlite::connection::Catalog;
 use crate::sqlite::result::{Cell, ResultSet};
 
+// Charge accumulated schema-fact allocations conservatively, including temporary key
+// descriptions. This is independent of each native query's materialization cap.
+struct FactBudget(usize);
+impl FactBudget {
+    fn charge(&mut self, bytes: usize) -> Result<(), &'static str> {
+        self.0 = self
+            .0
+            .checked_add(bytes)
+            .filter(|total| *total <= crate::sqlite::resources::MAX_SCHEMA_FACT_BYTES)
+            .ok_or("SQLite schema allocation limit exceeded")?;
+        Ok(())
+    }
+    fn reserve<T>(&mut self, values: &mut Vec<T>, needed: usize) -> Result<(), &'static str> {
+        if needed <= values.capacity() {
+            return Ok(());
+        }
+        let bytes = (needed - values.capacity())
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or("SQLite schema allocation limit exceeded")?;
+        self.charge(bytes)?;
+        values
+            .try_reserve_exact(needed - values.len())
+            .map_err(|_| "SQLite schema allocation failed")?;
+        self.charge(
+            (values.capacity() - needed)
+                .checked_mul(std::mem::size_of::<T>())
+                .ok_or("SQLite schema allocation limit exceeded")?,
+        )
+    }
+    fn copy(&mut self, value: &str) -> Result<String, &'static str> {
+        self.charge(value.len())?;
+        let mut result = String::new();
+        result
+            .try_reserve_exact(value.len())
+            .map_err(|_| "SQLite schema allocation failed")?;
+        self.charge(result.capacity() - value.len())?;
+        result.push_str(value);
+        Ok(result)
+    }
+}
+
 fn text(value: &Cell) -> Result<&str, &'static str> {
     match value {
         Cell::Text(bytes) => std::str::from_utf8(bytes).map_err(|_| "invalid SQLite catalog text"),
@@ -38,7 +79,7 @@ fn named<'a>(set: &ResultSet, row: &'a [Cell], name: &str) -> Result<&'a Cell, &
     }
     Ok(&row[index])
 }
-fn name(value: &Cell) -> Result<String, &'static str> {
+fn name(value: &Cell, budget: &mut FactBudget) -> Result<String, &'static str> {
     let value = text(value)?;
     if value.is_empty()
         || value.contains('\0')
@@ -46,7 +87,7 @@ fn name(value: &Cell) -> Result<String, &'static str> {
     {
         return Err("invalid SQLite catalog identifier");
     }
-    Ok(value.to_owned())
+    budget.copy(value)
 }
 
 type PrimaryColumns = Vec<(i64, String, bool)>;
@@ -55,18 +96,22 @@ fn columns(
     catalog: &Catalog<'_, '_>,
     table: &str,
     expected: usize,
+    budget: &mut FactBudget,
 ) -> Result<(Vec<Column>, PrimaryColumns), &'static str> {
     let rows = catalog.columns(table)?;
     if rows.rows.len() != expected || expected == 0 {
         return Err("SQLite column count differs from catalog");
     }
-    let mut columns: Vec<Column> = Vec::with_capacity(expected);
+    let mut columns: Vec<Column> = Vec::new();
     let mut primary = Vec::new();
+    budget.reserve(&mut columns, expected)?;
+    budget.reserve(&mut primary, expected)?;
     for (position, row) in rows.rows.iter().enumerate() {
+        catalog.check_time()?;
         if integer(named(&rows, row, "cid")?)? != position as i64 {
             return Err("invalid SQLite column ordinal");
         }
-        let column_name = name(named(&rows, row, "name")?)?;
+        let column_name = name(named(&rows, row, "name")?, budget)?;
         if columns
             .iter()
             .any(|column| equal(&column.name, &column_name))
@@ -93,7 +138,7 @@ fn columns(
                 .as_deref()
                 .is_some_and(|name| name.eq_ignore_ascii_case("INTEGER"));
         if pk > 0 {
-            primary.push((pk, column_name.clone(), integer_type));
+            primary.push((pk, budget.copy(&column_name)?, integer_type));
         }
         columns.push(Column {
             name: column_name,
@@ -119,17 +164,28 @@ fn unique_keys(
     columns: &[Column],
     primary: &[(i64, String, bool)],
     without_rowid: bool,
+    budget: &mut FactBudget,
 ) -> Result<Vec<UniqueKey>, &'static str> {
     let indexes = catalog.indexes(table)?;
     let mut keys = Vec::new();
     let mut names: Vec<String> = Vec::new();
+    budget.reserve(
+        &mut keys,
+        indexes
+            .rows
+            .len()
+            .checked_add(1)
+            .ok_or("SQLite schema allocation limit exceeded")?,
+    )?;
+    budget.reserve(&mut names, indexes.rows.len())?;
     let mut primary_index = false;
     for row in &indexes.rows {
-        let index_name = name(named(&indexes, row, "name")?)?;
+        catalog.check_time()?;
+        let index_name = name(named(&indexes, row, "name")?, budget)?;
         if names.iter().any(|name| equal(name, &index_name)) {
             return Err("ambiguous SQLite index name");
         }
-        names.push(index_name.clone());
+        names.push(budget.copy(&index_name)?);
         let unique = flag(named(&indexes, row, "unique")?)?;
         let partial = flag(named(&indexes, row, "partial")?)?;
         let origin = text(named(&indexes, row, "origin")?)?;
@@ -147,9 +203,11 @@ fn unique_keys(
         }
         let terms = catalog.index_terms(&index_name)?;
         let mut names = Vec::new();
+        budget.reserve(&mut names, terms.rows.len())?;
         let mut complete_binary = true;
         let mut expected = 0;
         for row in &terms.rows {
+            catalog.check_time()?;
             if !flag(named(&terms, row, "key")?)? {
                 continue;
             }
@@ -163,7 +221,7 @@ fn unique_keys(
                 complete_binary = false;
                 continue;
             }
-            let term = name(named(&terms, row, "name")?)?;
+            let term = name(named(&terms, row, "name")?, budget)?;
             let collation = text(named(&terms, row, "coll")?)?;
             let column = columns
                 .get(cid as usize)
@@ -193,8 +251,11 @@ fn unique_keys(
             .find(|column| equal(&column.name, name))
             .ok_or("missing SQLite primary key column")?;
         if column.plain && column.non_null && column.binary_collation {
+            let mut columns = Vec::new();
+            budget.reserve(&mut columns, 1)?;
+            columns.push(budget.copy(name)?);
             keys.push(UniqueKey {
-                columns: vec![name.clone()],
+                columns,
                 complete_binary: true,
             });
         }
@@ -205,11 +266,15 @@ fn unique_keys(
 pub(crate) fn verified_schema(catalog: Catalog<'_, '_>) -> Result<VerifiedSchema, &'static str> {
     let rows = catalog.tables()?;
     let mut tables: Vec<Table> = Vec::new();
+    let mut budget = FactBudget(0);
+    budget.charge(std::mem::size_of::<VerifiedSchema>())?;
+    budget.reserve(&mut tables, rows.rows.len())?;
     for row in &rows.rows {
+        catalog.check_time()?;
         if text(named(&rows, row, "schema")?)? != "main" {
             return Err("unexpected SQLite catalog schema");
         }
-        let name = name(named(&rows, row, "name")?)?;
+        let name = name(named(&rows, row, "name")?, &mut budget)?;
         if name.to_ascii_lowercase().starts_with("sqlite_") {
             continue;
         }
@@ -228,8 +293,15 @@ pub(crate) fn verified_schema(catalog: Catalog<'_, '_>) -> Result<VerifiedSchema
         let count = usize::try_from(integer(named(&rows, row, "ncol")?)?)
             .map_err(|_| "invalid SQLite column count")?;
         let (columns, unique_keys) = if kind == TableKind::Ordinary {
-            let (columns, primary) = columns(&catalog, &name, count)?;
-            let unique_keys = unique_keys(&catalog, &name, &columns, &primary, without_rowid)?;
+            let (columns, primary) = columns(&catalog, &name, count, &mut budget)?;
+            let unique_keys = unique_keys(
+                &catalog,
+                &name,
+                &columns,
+                &primary,
+                without_rowid,
+                &mut budget,
+            )?;
             (columns, unique_keys)
         } else {
             (Vec::new(), Vec::new())
@@ -256,6 +328,22 @@ pub(crate) fn verified_schema(catalog: Catalog<'_, '_>) -> Result<VerifiedSchema
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn aggregate_schema_budget_checks_overflow_and_reserves_before_copy() {
+        let maximum = crate::sqlite::resources::MAX_SCHEMA_FACT_BYTES;
+        let mut budget = FactBudget(maximum - 1);
+        assert!(budget.charge(1).is_ok());
+        assert!(budget.charge(1).is_err());
+        assert!(FactBudget(usize::MAX).charge(1).is_err());
+        let mut empty: Vec<String> = Vec::new();
+        assert!(FactBudget(maximum).reserve(&mut empty, 1).is_err());
+        assert_eq!(empty.capacity(), 0);
+        assert!(FactBudget(maximum).copy("x").is_err());
+        let mut budget = FactBudget(0);
+        assert_eq!(budget.copy("a\0b").unwrap(), "a\0b");
+        assert_eq!(budget.0, 3);
+    }
+
     #[test]
     fn catalog_scalars_do_not_coerce_storage_classes_or_flags() {
         assert_eq!(integer(&Cell::Integer(i64::MIN)).unwrap(), i64::MIN);

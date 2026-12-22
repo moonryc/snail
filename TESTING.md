@@ -841,3 +841,15 @@ versus multiset policy. Non-finite results are refused. The encoding uses the
 existing standard SHA-256 library; result real values do not round-trip through
 JSON numbers. Missing-API red: 5.95 s; exact changed control: 1/1, 60.33 s;
 related result controls: 3/3, 0.16 s. Slowest step: compilation, 59.73 s.
+
+## Aggregate SQLite schema-fact budget
+
+Catalog-derived facts have a separate aggregate 32 MiB allocation budget across
+all tables, columns and unique-key descriptions, conservatively including their
+temporary name/key containers. Checked reserves and string copies charge before
+allocation; Rust catalog loops also check the existing 500 ms deadline. This is
+not a hard process-RSS claim. Pure arithmetic/reserve-before-copy red: missing
+API, 14.81 s; exact changed control: 1/1, 56.06 s; related units including owned
+macOS catalog children: 47/47, 0.97 s; routing/bootstrap: 4/4, 2.59 s. Slowest step:
+fresh CLI compilation, 68.41 s. These controls also passed after rebasing onto
+version 1.6.0. Normal query execution remains unavailable.

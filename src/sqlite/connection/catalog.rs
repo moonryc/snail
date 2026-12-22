@@ -100,6 +100,13 @@ impl AllocationBudget {
 }
 
 impl Catalog<'_, '_> {
+    pub(crate) fn check_time(&self) -> Result<(), &'static str> {
+        if self.deadline.expired() {
+            Err("SQLite catalog deadline exceeded")
+        } else {
+            Ok(())
+        }
+    }
     fn read(&self, sql: &CStr, row_limit: usize) -> Result<ResultSet, &'static str> {
         if self.deadline.expired() || sql.to_bytes().len() > resources::MAX_SQL_BYTES as usize {
             return Err("SQLite catalog deadline or SQL limit exceeded");
