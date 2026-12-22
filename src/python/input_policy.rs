@@ -803,6 +803,18 @@ mod tests {
         }
     }
     #[test]
+    fn python_default_retains_its_lone_surrogate_edge() {
+        let policy = Policy::new(vec![Type::String { samples: vec![], pattern: None, scale: Some(false) }], 7).unwrap();
+        let mut budget = Budget::default();
+        let mut found = false;
+        for index in 0..11 {
+            let values = policy.generated(Generation { index, edge: true, ..Generation::default() }, &mut budget).unwrap();
+            found |= matches!(&values[0], Literal::Text(units) if units.as_slice() == [0xd800]);
+        }
+        assert!(found);
+    }
+
+    #[test]
     fn shared_case_descriptions_match_the_existing_policy() {
         let schemas = [
             json!([{"type":"number"},{"type":"number","domain":"integer"},{"type":"nullable","of":{"type":"number","domain":"finite"}},{"type":"string","scale":false,"samples":["neutral"]},{"type":"boolean"},{"type":"null"}]),

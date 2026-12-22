@@ -130,6 +130,19 @@ mod tests {
         assert_eq!(args[4].as_f64().unwrap().to_bits(), (-0.0_f64).to_bits());
     }
     #[test]
+    fn sqlite_tokens_preserve_integer_real_and_signed_zero() {
+        let value = parse(br#"{"language":"sqlite","inputs":{"cases":[{"args":[-9223372036854775808,9223372036854775807,9223372036854775808,1,1.0,-0.0,1e400]}]}}"#).unwrap();
+        let args = &value["inputs"]["cases"][0]["args"];
+        assert_eq!(args[0].as_i64(), Some(i64::MIN));
+        assert_eq!(args[1].as_i64(), Some(i64::MAX));
+        assert_eq!(args[2].as_i64(), None);
+        assert_eq!(args[3].to_string(), "1");
+        assert_eq!(args[4].to_string(), "1.0");
+        assert_eq!(args[5].as_f64().unwrap().to_bits(), (-0.0_f64).to_bits());
+        assert!(args[6].as_f64().is_none());
+    }
+
+    #[test]
     fn legacy_configuration_stays_canonical() {
         let a=parse(br#"{"language":"js","inputs":{"cases":[{"args":[{"z":1e0,"a":2},-0,9007199254740993]}]}}"#).unwrap();
         let b=parse(br#"{"inputs":{"cases":[{"args":[{"a":2,"z":1.0},-0.0,9007199254740993]}]},"language":"js"}"#).unwrap();

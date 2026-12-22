@@ -1203,3 +1203,59 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod sqlite_raw_contracts {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn valid() -> Value {
+        json!({
+            "version": 1, "language": "sqlite",
+            "sqlite": {"template": "fixture.db", "parameters": [{"type":"integer"},{"type":"real"},{"type":"blob"}]},
+            "original": {"code":"SELECT ?, ?, ?"},
+            "candidates": [{"id":"candidate", "code":"SELECT ?, ?, ?", "source":"agent"}],
+            "inputs": {"cases":[{"args":[i64::MIN, -0.0, [0,255]]}], "seed":17},
+            "workload":[{"name":"real","cases":[{"args":[i64::MAX, 1.0, []]}]}]
+        })
+    }
+    fn parse_value(value: &Value) -> Error {
+        match parse(&serde_json::to_vec(value).unwrap()) { Ok(_) => panic!("unwired SQLite parsed as executable"), Err(e) => e }
+    }
+
+    #[test]
+    fn valid_sqlite_is_unsupported_before_source_resolution() {
+        let mut value = valid();
+        assert_eq!(parse_value(&value).code, ExitCode::Unsupported);
+        value["original"] = json!({"code_file":{"path":"does-not-exist.sql","start_line":1,"end_line":1}});
+        assert_eq!(parse_value(&value).code, ExitCode::Unsupported);
+        value["original"]["code_file"]["start_line"] = json!(0);
+        assert_eq!(parse_value(&value).code, ExitCode::InvalidManifest);
+    }
+    #[test]
+    fn typed_cases_and_independent_workloads_fail_closed() {
+        let value = valid();
+        assert!(validate_sqlite_raw(&value).is_ok());
+        let mut bad = value.clone(); bad["inputs"]["cases"][0]["args"][0] = json!(u64::MAX);
+        assert_eq!(parse_value(&bad).code, ExitCode::InvalidManifest);
+        bad = value.clone(); bad["inputs"]["cases"][0]["args"][1] = json!(1);
+        assert_eq!(parse_value(&bad).code, ExitCode::InvalidManifest);
+        bad = value.clone(); bad["inputs"]["cases"][0]["args"][2] = json!([256]);
+        assert_eq!(parse_value(&bad).code, ExitCode::InvalidManifest);
+        bad = value.clone(); bad["workload"][0]["cases"][0]["args"][2] = json!([-1]);
+        assert_eq!(parse_value(&bad).code, ExitCode::InvalidManifest);
+        bad = value.clone(); bad["inputs"]["types"] = json!([]);
+        assert_eq!(parse_value(&bad).code, ExitCode::InvalidManifest);
+        bad = value.clone(); bad["inputs"]["generated_sizes"] = json!([1,2,3]);
+        assert_eq!(parse_value(&bad).code, ExitCode::InvalidManifest);
+        bad = value.clone(); bad["postgres"] = json!({});
+        assert_eq!(parse_value(&bad).code, ExitCode::InvalidManifest);
+        bad = value.clone(); bad["sqlite"]["unknown"] = json!(true);
+        assert_eq!(parse_value(&bad).code, ExitCode::InvalidManifest);
+        bad = value.clone(); bad["thresholds"] = json!({"min_relative_gain":0.01});
+        assert_eq!(parse_value(&bad).code, ExitCode::InvalidManifest);
+        let raw = br#"{"version":1,"language":"sqlite","sqlite":{"template":"fixture.db","parameters":[{"type":"real"}]},"original":{"code":"SELECT ?"},"candidates":[],"inputs":{"cases":[{"args":[1e400]}]}}"#;
+        let error = match parse(raw) { Ok(_) => panic!("non-finite SQLite real admitted"), Err(e) => e };
+        assert_eq!(error.code, ExitCode::InvalidManifest);
+    }
+}
