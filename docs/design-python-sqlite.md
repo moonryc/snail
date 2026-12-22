@@ -49,8 +49,19 @@ without importing installed packages or running `.pth`, startup or customization
 files. Pin the executable/shared-library identities, relevant environment
 metadata and admitted source graph in reports/cache keys. Fail closed if a
 compatible shared CPython library cannot be identified; do not fall back to an
-unprotected script driver. Python execution on other platforms is unavailable
-until an equivalent OS boundary is implemented and reviewed.
+unprotected script driver. Static libpython builds are unsupported. Doctor must
+say that the selected build has no compatible shared libpython and suggest a
+shared CPython install, such as a python.org framework, Homebrew or conda build;
+those names are examples, not substitutes for ABI/library verification. Python
+execution on other platforms is unavailable until an equivalent OS boundary is
+implemented and reviewed.
+
+Isolated startup ignores `PYTHONHASHSEED`, so configure `PyConfig.use_hash_seed`
+and `PyConfig.hash_seed` explicitly. Use the same fixed seed for all measured
+workers and report it. Run the complete checked cases again in separate workers
+under a second fixed seed, also reported. A variant whose outcome changes with
+the seed is unsupported; an order-dependent original cannot establish a winner.
+Do not pool timings across seeds.
 
 Each variant gets a persistent isolated worker. The proposed worker is a native
 adapter calling the selected CPython API, not a Python script containing the
@@ -61,8 +72,9 @@ validates frames and results. Reuse established authentication primitives, not a
 new protocol primitive. A plain `exec` globals dictionary is not a security
 boundary. This bridge is a review gate before Python execution is enabled.
 
-Apply the existing deny-default Seatbelt policy model: explicit deny-network and
-no source/package writes, fork/child execution or extra service grants. Reads
+Apply the existing deny-default Seatbelt policy model: explicit deny-network,
+`process-fork` and `process-exec` denial, and denial of signals to other processes.
+No source/package writes or extra service grants are allowed. Reads
 cover only sealed inputs, the selected runtime's required files and admitted
 packages. Inventory files rather than recursively granting an entire environment
 prefix: stdlib and shared-library parents can contain unrelated site-packages.
@@ -71,16 +83,37 @@ Disable bytecode generation and user-site discovery. No writes to site-packages,
 parent prepares artifacts before entering the profile and owns cleanup.
 
 A narrow trusted stdlib/native-module inventory is necessary for CPython startup
-and supported value types. Arbitrary native site-packages, FFI/dynamic native
-loading and native modules exposing process/memory control are excluded. Pure
-Python imports are not themselves an OS sandbox. Runtime/package trust and
-resource limits must be documented separately from capability enforcement.
+and supported value types. Initially the admitted `lib-dynload` modules are
+`math`, `_bisect`, `_heapq`, `_struct`, `_json` and `unicodedata`, pinned by exact
+file/build identity; other extension modules require a separate review. No
+`_ctypes`, `mmap`, `fcntl`, `_posixsubprocess`, `_multiprocessing`, `resource` or
+`_socket` grants. Startup-only dependencies remain private, not extra candidate
+imports. Arbitrary native site-packages, FFI/dynamic native loading and native
+modules exposing process/memory control are excluded. File inventory alone is
+not enforcement: `posix` and `_thread` can be builtins. The admitted import/global
+surface must not expose process/thread-control capabilities even when startup
+needs private counterparts. Pure Python imports are not themselves an OS sandbox.
+Runtime/package trust and resource limits must be documented separately from
+capability enforcement.
 
 Clear inherited environment/credentials; fix locale/timezone for each declared
 correctness context. Enforce the existing request/shared wall deadlines, bounded
-frames, case/output limits and whole-process-group termination. No concurrent
-variant execution. There is no promise of a hard RSS quota or protection from
-all interpreter defects; unavailable isolation means refusal, not an unsafe flag.
+frames, case/output limits and whole-process-group termination (`killpg` from
+the parent). Apply an OS CPU-time limit (`RLIMIT_CPU`) in addition to parent-owned
+monotonic request/shared wall deadlines. No concurrent variant execution. There
+is no promise of a hard RSS quota or protection from all interpreter defects;
+unavailable isolation means refusal, not an unsafe flag.
+
+Before the first untrusted call, capture an immutable interpreter-state baseline
+after all admitted imports have initialized. Before and after every checked,
+warmup and timed call, compare GC enabled state, GC thresholds and frozen-object
+count; recursion limit; thread switch interval; builtins and `sys.modules`
+objects, keys and pinned value identities; and live OS thread count. Any change
+fails the variant, rather than resetting the state and retaining its timings.
+An extra thread fails even if Python's `threading` registry does not list it.
+Candidates may not import `gc`, including indirect/dynamic imports; trusted GC
+controls must remain private to the adapter. This is a finite state check, not a
+claim that arbitrary process-global behavior has been proved equivalent.
 
 ## Python inputs, equality and source ranges
 
@@ -104,9 +137,14 @@ with a reason, never drop the corresponding checks or conflate their values.
 Canonical output encoding uses exact built-in types, not user `__eq__`, `repr`,
 iteration or serialization hooks:
 
-- Distinguish return from raise. Match supported exception type and bounded
-  structured arguments, not tracebacks or only message text. Unresolved original
-  names/incomplete context prevent selection even if some other cases return.
+- Distinguish return from raise. Match exception types by module plus qualified
+  name, restricted to pinned builtin/admitted classes, and compare bounded
+  structured arguments, not tracebacks or only message text. A locally defined
+  class named `ValueError` is not the builtin. Unresolved original names/incomplete
+  context prevent selection even if some other cases return.
+- `RecursionError`, `MemoryError`, timeouts and interpreter/adapter limit errors
+  are failures, never comparable raises. Two resource failures cannot establish
+  correctness or a gain.
 - Keep `bool`, `int` and `float` distinct. Preserve negative zero and infinities;
   canonical NaNs compare as NaNs, with no promise about payload bits. Bound integer
   size and all recursive values; unsupported subclasses/cycles fail closed.
@@ -117,13 +155,37 @@ iteration or serialization hooks:
 - Reject arbitrary instances, live iterators/generators, file handles and lazy
   results. Do not consume a generator and call that equivalent execution.
 
+The outcome includes the canonical argument graph **after every checked and timed
+call**. A candidate that mutates its arguments differently from the original
+fails, even when returned values match. Prepare identity anchors before each
+call and share a reference-graph encoding across post-call arguments and the
+return/raise data. Encode repeated object identities and output-to-argument
+aliasing, not raw addresses: a returned input differs from a copy, and shared
+inner containers differ from equal independent containers. Preserve that graph
+through bounded canonical encoding without invoking user hooks. Check and encode
+outside the invocation timer; equivalent mutation remains allowed.
+
 For `code_file`, use Python's AST/token positions to select exactly one complete
 `def`, `async def` or class method, including its attached admitted decorators.
 A decorator-only range or two definitions is invalid. Preserve indentation,
 class/decorator context and unmeasured bytes in replacements. Candidates are inner
-function declarations. Refuse unrelated decorators, executable defaults,
-annotation evaluation and enclosing-class/global state that cannot be reproduced.
-Never execute the surrounding file just to obtain the function.
+function declarations. Initially admit only builtin `staticmethod` and
+`classmethod` decorators without arguments; keep the original decorator list
+exactly, with no additions, removals or reordering. Refuse stateful decorators,
+including caching decorators, annotation evaluation and enclosing-class/global
+state that cannot be reproduced. Defaults must be immutable literals: `None`,
+booleans, supported numbers, strings, or recursively immutable tuples of these. Mutable or
+executable defaults and function-attribute state are memo channels, not free
+optimizations; refuse them and validate unchanged function default/attribute
+state after each call. Never execute the surrounding file to obtain the function.
+
+Method re-indentation is token-aware: change layout outside string-token spans,
+never the contents of multiline/triple-quoted strings. Parse the measured and
+emitted declarations with a trusted parser independent of candidate state, and
+require AST equality after normalizing only the agreed
+receiver/class/decorator adapter context and source-position attributes. String
+constant values and all executable AST nodes must match. Otherwise refuse patch
+emission; line-by-line prefixing or generic text dedenting is not sufficient.
 
 For methods, reject any use of receiver/class state, including nested functions,
 comprehensions and formatted-string expressions. An unused `self`/`cls` receiver
@@ -142,17 +204,22 @@ versions and content hashes. No blanket site-packages read grant, editable paths
 outside the admitted graph, package installers, `.pth` execution or native
 site-package extensions. Missing imports name the package and searched directory.
 Package code is user-trusted and still subject to OS restrictions. Dependency
-initialization occurs before timers; initialization failure cannot qualify.
+initialization occurs before timers and before the interpreter-state baseline;
+preload the admitted graph so a lazy import cannot silently change `sys.modules`
+during a call. Initialization failure cannot qualify.
 
 Cache the trusted `time.perf_counter_ns` callable in the native adapter before
 candidate execution; never obtain the timer through candidate globals. Use
-integer nanoseconds, checked positive durations and the existing Rust wall-clock
-sanity checks. Reuse calibration, unscaled-input reporting, paired/randomized
+integer nanoseconds and checked positive durations. Rust bounds every reported
+batch duration by its own monotonic wall time for that request, and a win must
+also be visible in parent-measured batch walls. An in-process adapter report alone
+cannot establish a gain. Reuse calibration, unscaled-input reporting, paired/randomized
 sample ordering, sample counts, confidence intervals and absolute/relative gain
 floors. Correctness, input cloning, output encoding and imports stay outside the
 measured region. Check every timed output and repeat post-checks. Fix and report
 one GC policy (normal GC enabled initially), interpreter settings and warmup
-policy; do not selectively disable GC or discard inconvenient samples.
+policy; enforce the per-call state fingerprint above. Do not selectively disable
+GC or discard inconvenient samples.
 
 ## SQLite lifecycle, admission and equality
 
@@ -172,8 +239,14 @@ Variant workers read only the owned immutable scratch snapshot. Use independent
 connections, equal warmup and driver-owned read transactions, rolled back after
 each batch and on error. No user transaction control. Configure defensive mode,
 untrusted-schema handling, extension loading disabled and memory-only temporary
-storage before installing the candidate authorizer. Resource exhaustion fails;
-there is no disk-spill write grant. Cleanup removes only the run's owned copy and
+storage before installing the candidate authorizer. Before preparing any user
+statement, set and report `sqlite3_limit` bounds for `SQLITE_LIMIT_LENGTH`,
+`SQLITE_LIMIT_SQL_LENGTH`, `SQLITE_LIMIT_EXPR_DEPTH`,
+`SQLITE_LIMIT_COMPOUND_SELECT` and `SQLITE_LIMIT_VARIABLE_NUMBER`; set
+`sqlite3_hard_heap_limit64` and a monotonic-deadline progress handler. Parent wall
+bounds, `sqlite3_interrupt` and worker termination remain backstops for work that
+cannot return through a normal callback. Resource exhaustion fails; equal limit
+failures are not outcomes. There is no disk-spill write grant. Cleanup removes only the run's owned copy and
 sidecars, including timeout/signal paths, and reports cleanup failure.
 
 Admit exactly one deterministic SELECT/CTE statement with no executable tail.
@@ -191,7 +264,11 @@ as a NaN binding becoming NULL. SQLite parameter types need their own validated
 scalar/nullable grammar; PostgreSQL arrays or casts are not portable by default.
 Check column count/order/names and typed cell values. Preserve duplicate rows.
 Without an outer ORDER BY compare row multisets; with ORDER BY require row order,
-using the existing conservative tie handling. No numeric tolerance by default.
+using the existing conservative tie handling. Refuse `LIMIT`/`OFFSET` unless an
+outer total `ORDER BY` is proved over the result using a non-null unique key;
+a nullable UNIQUE constraint or a base-table key duplicated by joins is not such
+a proof. Otherwise plan-dependent subsets cannot be compared faithfully.
+No numeric tolerance by default.
 
 ## SQLite timing and shared artifacts
 
@@ -206,15 +283,30 @@ Reuse calibration, paired samples, intervals, gain floors, post-checks and share
 workload eligibility. One template has fixed data cardinality: report a
 fixed-template verdict, not a claim of scaling across database sizes. Parameter
 sets may vary, but must not be relabelled as larger tables. Multi-template data
-scaling can be a later explicit feature. Document warm connection state and that
-unrelated host/OS page-cache load remains uncontrolled.
+scaling can be a later explicit feature. Fix identical driver-owned `cache_size`
+settings and `mmap_size=0` for every connection, before user authorization; user
+PRAGMAs cannot change them. Report database file/logical size, page size and the
+cache budget so the DB-to-cache relationship is visible. Retain A/B alternation
+and equal warmup. Document warm connection state and that one scratch snapshot
+shares the OS page cache; unrelated host/OS page-cache load remains uncontrolled.
 
 Cache/report identity includes source ranges, input policy, workloads, runtime,
-package graph and template contents. Patch output remains range-only: recheck the
+package graph, hash seeds, GC/interpreter policy, native inventory, resource
+bounds and template contents. Patch output remains range-only: recheck the
 source/import graph and SQLite template identity at emission, refuse stale
 snapshots with exit 3, retain the refusal report and leave no patch artifact.
 
-## Deliberately later
+## Expected fit and deliberately later
+
+The initial Python fit is deliberately narrow: self-contained synchronous
+numeric, string and container transforms with explicit inputs, plus functions
+whose imports are entirely in the admitted graph. Surrounding module globals,
+unmeasured import aliases and receiver/class state are not reconstructed. Many
+application functions will therefore be refused; this is not broad application
+or repository support. Plan read-only relative Python imports early as a follow-up,
+with importer-scoped resolution, graph identity and admission checks, rather than
+silently executing a surrounding module. SQLite initially fits offline read-only
+queries over an explicitly supplied snapshot.
 
 No arbitrary Python application entrypoints, unadmitted relative Python imports,
 custom equality hooks, native site-package extensions, threads, multiprocessing,
@@ -227,7 +319,9 @@ not silent fallback behavior.
 Before enabling either backend, review the native Python trust/protocol boundary,
 exact runtime read inventory, value mapping and SQLite authorizer contract.
 Acceptance fixtures are small correctness/admission cases: wrong return/raise,
-NaN/zero/container distinctions, missing bindings, receiver refusal, unequal
-arguments, parameter/NULL/duplicate/order differences, rollback/scratch identity,
-timeout evidence and stale-patch refusal. Reuse the shared regression gate;
+NaN/zero/container distinctions, post-call mutation and sharing, interpreter-state
+changes, second-seed sensitivity, missing bindings, receiver/decorator/default
+refusal, exception-class identity, multiline-string patch AST equality,
+parameter/NULL/duplicate/total-order differences, rollback/scratch identity,
+resource-limit failures, cache reporting, timeout evidence and stale-patch refusal. Reuse the shared regression gate;
 this proposal does not add containment or escape probes.
