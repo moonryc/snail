@@ -5,5 +5,7 @@ pub mod options;
 pub mod parameters;
 pub mod result;
 pub mod runtime;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod snapshot;
 pub mod source;
 pub mod syntax;

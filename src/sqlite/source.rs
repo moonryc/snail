@@ -1,5 +1,5 @@
 //! Read-only source identity foundation for trusted offline SQLite templates.
-//! This module does not create a snapshot or establish a worker read grant.
+//! Snapshot construction lives separately; this module establishes no worker read grant.
 
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -11,7 +11,7 @@ pub const MAX_TEMPLATE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct FileIdentity {
+pub(super) struct FileIdentity {
     dev: u64,
     ino: u64,
     len: u64,
@@ -22,7 +22,7 @@ struct FileIdentity {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn identity(meta: &Metadata) -> Result<FileIdentity, &'static str> {
+pub(super) fn identity(meta: &Metadata) -> Result<FileIdentity, &'static str> {
     use std::os::unix::fs::MetadataExt;
     if !meta.file_type().is_file() || meta.nlink() != 1 || meta.len() > MAX_TEMPLATE_BYTES {
         return Err("SQLite template must be a bounded regular file with one link");
@@ -41,10 +41,10 @@ fn identity(meta: &Metadata) -> Result<FileIdentity, &'static str> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone)]
 pub struct SourceIdentity {
-    path: PathBuf,
-    canonical: PathBuf,
-    file: FileIdentity,
-    digest: [u8; 32],
+    pub(super) path: PathBuf,
+    pub(super) canonical: PathBuf,
+    pub(super) file: FileIdentity,
+    pub(super) digest: [u8; 32],
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -64,7 +64,11 @@ fn reject_sidecars(path: &Path) -> Result<(), &'static str> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn check_path(path: &Path, canonical: &Path, expected: &FileIdentity) -> Result<(), &'static str> {
+pub(super) fn check_path(
+    path: &Path,
+    canonical: &Path,
+    expected: &FileIdentity,
+) -> Result<(), &'static str> {
     reject_sidecars(path)?;
     if fs::canonicalize(path).map_err(|_| "cannot resolve SQLite template")? != canonical
         || identity(&fs::symlink_metadata(path).map_err(|_| "cannot inspect SQLite template")?)?
@@ -76,7 +80,7 @@ fn check_path(path: &Path, canonical: &Path, expected: &FileIdentity) -> Result<
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn hash_stream(file: &mut File) -> Result<[u8; 32], &'static str> {
+pub(super) fn hash_stream(file: &mut File) -> Result<[u8; 32], &'static str> {
     file.seek(SeekFrom::Start(0))
         .map_err(|_| "cannot seek SQLite template")?;
     let mut hasher = Sha256::new();
