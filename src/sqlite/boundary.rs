@@ -5,26 +5,47 @@
 //! unreachable through safe code. A future implementation may construct a token
 //! only after installing and verifying the documented per-worker capabilities.
 
-use super::snapshot::OwnedSnapshot;
+use super::snapshot::{OwnedSnapshot, WorkerSnapshot};
+use super::worker::WorkerRole;
+use crate::error::{Error, ExitCode};
 use std::marker::PhantomData;
 use std::rc::Rc;
 
 pub struct Ready<'a> {
-    snapshot: &'a OwnedSnapshot,
+    snapshot: &'a WorkerSnapshot,
+    _role: &'a WorkerRole,
     _private: (),
     // A future thread-scoped boundary must not be transferable to another thread.
     _not_send_or_sync: PhantomData<Rc<()>>,
 }
 
 impl<'a> Ready<'a> {
-    pub(super) fn snapshot(&self) -> &'a OwnedSnapshot {
+    pub(super) fn snapshot(&self) -> &'a WorkerSnapshot {
         self.snapshot
     }
 }
 
 /// Fail closed until the platform worker boundary is implemented and verified.
 pub fn install(_snapshot: &OwnedSnapshot) -> Result<Ready<'_>, &'static str> {
-    Err("SQLite worker capability enforcement is unavailable")
+    Err("SQLite requires an owned worker launch")
+}
+
+pub(super) fn install_worker<'a>(
+    role: &'a WorkerRole,
+    snapshot: &'a WorkerSnapshot,
+    cpu_seconds: u64,
+) -> Result<Ready<'a>, Error> {
+    role.recheck()?;
+    snapshot
+        .validate()
+        .map_err(|message| Error::new(ExitCode::Unsupported, message))?;
+    if !(1..=61).contains(&cpu_seconds) {
+        return Err(Error::invalid("invalid SQLite worker CPU allowance"));
+    }
+    Err(Error::new(
+        ExitCode::RuntimeUnavailable,
+        "SQLite worker capability enforcement is unavailable",
+    ))
 }
 
 #[cfg(test)]

@@ -3,6 +3,25 @@
 pub mod authorization;
 pub(crate) mod input_policy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod worker;
+
+/// Handle only the private owned-worker invocation, before ordinary CLI parsing.
+pub fn worker_dispatch() -> Option<u8> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        worker::dispatch()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--_sqlite-worker")) {
+            eprintln!("snail: SQLite worker is not supported on this platform");
+            Some(crate::error::ExitCode::Unsupported as u8)
+        } else {
+            None
+        }
+    }
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod boundary;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod connection;

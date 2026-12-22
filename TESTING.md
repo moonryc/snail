@@ -767,3 +767,14 @@ controls failed 0/2 as expected in 109.41 s; no worker executed. Current 3/3:
 for the pre-feature archive, 82 s for current integration compilation). These
 contracts do not claim that a previously supported SQLite execution path existed.
 No database or performance tests belong to this family.
+
+## SQLite worker launch/input contracts
+
+`src/sqlite/worker.rs` checks bounded bootstrap records, exact child/parent
+identity, isolated invocation and single-thread context. Its pure identity and
+harness-refusal controls never install a process policy. `tests/sqlite_worker.rs`
+requires an explicit input refusal for malformed bootstrap data, before any
+SQLite connection or worker policy installation. Genuine pre-feature CLI red:
+0/1, 3.18 s. Related unit controls: 31/31, 40.44 s; routing and worker integration:
+4/4, 50.88 s. Slowest step: integration compilation, 49.46 s. These tests do
+not establish database execution or worker OS-enforcement support.
