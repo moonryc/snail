@@ -97,6 +97,8 @@ pub struct OwnedSnapshot {
     directory_name: CString,
     directory_inode: Inode,
     snapshot_inode: Option<Inode>,
+    snapshot_identity: Option<source::FileIdentity>,
+    digest: [u8; 32],
     path: PathBuf,
     cleaned: bool,
 }
@@ -155,6 +157,8 @@ impl OwnedSnapshot {
             directory_name: name,
             directory_inode,
             snapshot_inode: None,
+            snapshot_identity: None,
+            digest: source.digest,
             path: dir_path.join("snapshot.db"),
             cleaned: false,
         };
@@ -233,6 +237,12 @@ impl OwnedSnapshot {
             if unsafe { libc::fchmod(output.as_raw_fd(), 0o400) } != 0 {
                 return Err("cannot make SQLite copy read-only");
             }
+            snapshot.snapshot_identity = Some(source::identity(
+                &output
+                    .metadata()
+                    .map_err(|_| "cannot inspect SQLite copy")?,
+            )?);
+            snapshot.validate()?;
             source.validate()?;
             Ok(())
         })();
@@ -247,6 +257,51 @@ impl OwnedSnapshot {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Recheck the owned directory, copy identity and copy content before use.
+    /// Same-UID entry replacement is not made atomic by this validation.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.cleaned
+            || entry_inode(self.parent.as_raw_fd(), &self.directory_name)?
+                != Some(self.directory_inode)
+        {
+            return Err("SQLite directory identity changed");
+        }
+        for sidecar in [
+            c"snapshot.db-journal",
+            c"snapshot.db-wal",
+            c"snapshot.db-shm",
+        ] {
+            if entry_inode(self.directory.as_raw_fd(), sidecar)?.is_some() {
+                return Err("unexpected SQLite sidecar");
+            }
+        }
+        if entry_inode(self.directory.as_raw_fd(), FILE_NAME)? != self.snapshot_inode
+            || self.snapshot_inode.is_none()
+        {
+            return Err("SQLite copy identity changed");
+        }
+        let mut file = openat(
+            self.directory.as_raw_fd(),
+            FILE_NAME,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0,
+        )?;
+        let actual = source::identity(&file.metadata().map_err(|_| "cannot inspect SQLite copy")?)?;
+        if self.snapshot_identity.as_ref() != Some(&actual)
+            || source::hash_stream(&mut file)? != self.digest
+        {
+            return Err("SQLite copy identity changed");
+        }
+        if source::identity(&file.metadata().map_err(|_| "cannot inspect SQLite copy")?)? != actual
+            || entry_inode(self.directory.as_raw_fd(), FILE_NAME)? != self.snapshot_inode
+            || entry_inode(self.parent.as_raw_fd(), &self.directory_name)?
+                != Some(self.directory_inode)
+        {
+            return Err("SQLite copy identity changed");
+        }
+        Ok(())
     }
 
     fn cleanup_inner(&mut self) -> Result<(), &'static str> {
@@ -312,6 +367,7 @@ mod tests {
             OwnedSnapshot::create(&captured, &work, std::slice::from_ref(&source)).unwrap();
         let copy = snapshot.path().to_path_buf();
         assert_eq!(fs::read(&copy).unwrap(), b"trusted fixture bytes");
+        assert!(snapshot.validate().is_ok());
         assert!(captured.validate().is_ok());
         snapshot.cleanup().unwrap();
         assert!(!copy.exists());
