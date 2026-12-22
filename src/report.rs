@@ -30,6 +30,8 @@ pub struct Report<'a> {
     pub runtime_versions: RuntimeVersions<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub python: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sqlite: Option<serde_json::Value>,
     pub original_measurements: Measurements,
     pub execution: Option<ExecutionDetails>,
     pub packages: crate::packages::Provenance,
@@ -348,6 +350,7 @@ impl<'a> Report<'a> {
             packages: parsed.resolved_packages.provenance.clone(),
             postgres: None,
             python: None,
+            sqlite: None,
         }
     }
 }

@@ -60,3 +60,5 @@ mod string_pattern;
 mod readonly_links;
 
 pub mod relative_imports;
+
+pub mod sqlite;

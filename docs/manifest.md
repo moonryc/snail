@@ -20,6 +20,9 @@ fallback type inference need no migration. Execution has separate safety limits
 (exit 4). Step 3 adds the strict optional `postgres` section and SQL execution;
 SQL now requires that section at evaluation plus `--pg-url`. See [SQL](sql.md).
 
+SQLite queries use `language: "sqlite"` with a `sqlite` section (template and
+typed parameters) instead of `inputs.types`; see [SQLite](sqlite.md).
+
 Report paths are relative to workdir: `snail --workdir ./.snail-work/run --report report.json`
 writes `./.snail-work/run/report.json`. Passing `--report ./.snail-work/run/report.json` instead writes
 `./.snail-work/run/.snail-work/run/report.json`. The report's `report_path` records the resolved location.

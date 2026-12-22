@@ -726,3 +726,37 @@ A trusted state-only fixture reserves one monitoring tool without installing a
 callback: bypassing registry validation gives red0/1,0.50 s; the guard restores
 green1/1,0.53 s. The report fingerprints all six tool IDs/event masks. Existing
 GC contracts are unchanged. All-target clippy passed4.42 s.
+
+## SQLite execution contracts
+
+SQLite execution runs on macOS only; `tests/sqlite_platform.rs` (Linux job)
+requires exit 6 before any template is read or copied. All SQLite tests are
+correctness, admission and identity contracts; none probes containment.
+
+- Pure units (`cargo test --lib sqlite`): typed parameters and generated
+  scalar/byte domains with additive boundary witnesses; statement admission
+  over integrity-checked schema facts (BINARY non-null unique-key order proofs,
+  refused joins/functions/aliases/unproved `LIMIT`); snapshot identity and
+  cleanup ownership; authorizer scopes; catalog decoding and allocation
+  budgets; typed outcome fingerprints (storage tags, float bits, names,
+  duplicate multiplicity, order policy); typed argument identity; bootstrap,
+  launch identity and session-plan bounds.
+- Owned-worker functional units run the exact CLI selected from Cargo's JSON
+  (`SNAIL_TEST_SQLITE_WORKER_BINARY`, set by `scripts/test.py`): read-only
+  catalog inspection after FULL `integrity_check`, page layout and cache
+  budget, nullable/partial keys never proving total order, and manually
+  expected typed rows (integer extrema, raw TEXT/BLOB, NUL, NULL, duplicates,
+  fresh rebinding). Only the child installs its policy and limits.
+- `tests/sqlite.rs` (CLI, 20,000-row self-written template): an index seek
+  beats a `code + 0` scan on both clocks for the generated and a workload set
+  in precise mode; a candidate equal on the explicit cases but wrong for
+  generated negatives fails with a `$.rows.length` diagnostic; writing,
+  unproved-`LIMIT` and renamed-column candidates fail alone; the original's
+  total `ORDER BY` requires the same proven order while an unordered original
+  compares multisets; a candidate that adds, removes or changes the original's
+  `LIMIT`/`OFFSET` fails even when this template's data hides the difference; a
+  refused original exits 4; sidecars, a missing and a corrupt template exit 3; the template is never written and the private snapshot never
+  outlives the run.
+- `src/patch.rs`: a SQLite patch requires the measured template contents.
+- `tests/sqlite_routing.rs` and `tests/sqlite_worker.rs`: SQLite never takes a
+  JS or PostgreSQL path, and malformed worker bootstrap input exits 3.

@@ -68,6 +68,13 @@ in a successful report with original retention if needed.
   incomplete timings, or a faster qualifying candidate.
 - `runtime_versions`: `requested` original advisory object/null; actual
   `detected_node`; `detected_postgres` for SQL (null for TS/JS); explanatory status.
+- `sqlite` (SQLite only): library version and compile options, template SHA-256,
+  parameter types, verdict scope notes, `snapshot_cleanup`, and `connection`
+  with the snapshot hash/size, page size/count, logical size, cache budget,
+  mmap setting, heap limit, connection flags/limits, statement deadline and
+  comparison policy verified by every worker. SQLite verdicts are always
+  `verdict_basis: "unscaled"` with a fixed-template `verdict_note`. See
+  [SQLite](sqlite.md).
 - `original_measurements` and each candidate's `measurements`:
   - `timings_per_size`: actual `{size, samples, median_us, confidence_us:{lower,upper}}`.
     Empty/partial means no complete eligible timing set, never fabricated data.

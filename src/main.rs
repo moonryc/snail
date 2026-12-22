@@ -364,6 +364,9 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
 }
 
 fn main() -> std::process::ExitCode {
+    if let Some(code) = snail::sqlite::worker_dispatch() {
+        return std::process::ExitCode::from(code);
+    }
     if let Some(code) = snail::python::worker_dispatch() {
         return std::process::ExitCode::from(code);
     }

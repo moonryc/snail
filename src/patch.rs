@@ -19,6 +19,22 @@ pub fn validate(parsed: &ParsedManifest) -> Result<(), Error> {
     original(parsed).map(|_| ())
 }
 
+/// A SQLite winner was measured on one template's contents: refuse the patch
+/// when that template changed or no measured template identity exists.
+fn sqlite_unchanged(parsed: &ParsedManifest) -> bool {
+    if parsed.manifest.language != "sqlite" {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let (Some(options), Some(expected)) =
+        (&parsed.manifest.sqlite, parsed.sqlite_template_digest)
+    {
+        return crate::sqlite::source::SourceIdentity::capture(&options.template)
+            .is_ok_and(|current| current.digest() == expected);
+    }
+    false
+}
+
 // Re-read bounded source snapshots, retaining the measured compilation only when
 // its raw input hash is unchanged. Rediscovery also catches retargeted imports.
 fn graph_unchanged(parsed: &ParsedManifest) -> bool {
@@ -128,7 +144,7 @@ pub fn render(parsed: &ParsedManifest, winner: &str, code: &str) -> Result<Vec<u
     let (before, file_hash) =
         crate::code_file::read(&range, Path::new(""), &parsed.manifest.language)
             .map_err(|_| changed())?;
-    if file_hash != record.file_hash || !graph_unchanged(parsed) {
+    if file_hash != record.file_hash || !graph_unchanged(parsed) || !sqlite_unchanged(parsed) {
         return Err(changed());
     }
     if winner == "original" {
@@ -207,6 +223,32 @@ mod tests {
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/value.ts"), source).unwrap();
         crate::manifest::parse_with_base(json!({"version":1,"language":"ts","repo":root,"original":{"code_file":{"path":"src/value.ts","start_line":start,"end_line":end},"entry":"f"},"candidates":[],"inputs":{"cases":[{"args":[2]}],"types":[{"type":"number"}]}}).to_string().as_bytes(), root).unwrap()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn sqlite_patch_requires_the_measured_template_contents() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("query.sql"), "SELECT id\nFROM items\n").unwrap();
+        fs::write(root.path().join("template.db"), b"template bytes").unwrap();
+        let mut parsed = crate::manifest::parse_with_base(json!({"version":1,"language":"sqlite","sqlite":{"template":"template.db"},"original":{"code_file":{"path":"query.sql","start_line":1,"end_line":2}},"candidates":[],"inputs":{"cases":[]}}).to_string().as_bytes(), root.path()).unwrap();
+        let refused = |parsed: &ParsedManifest| {
+            let error = render(parsed, "rewrite", "SELECT id FROM items").unwrap_err();
+            assert_eq!(error.code, crate::error::ExitCode::InvalidManifest);
+            assert!(error.message.contains("changed since the run"), "{error}");
+        };
+        // No measured template identity: never emit.
+        refused(&parsed);
+        let measured =
+            crate::sqlite::source::SourceIdentity::capture(&root.path().join("template.db"))
+                .unwrap()
+                .digest();
+        parsed.sqlite_template_digest = Some(measured);
+        let patch =
+            String::from_utf8(render(&parsed, "rewrite", "SELECT id FROM items").unwrap()).unwrap();
+        assert!(patch.contains("+SELECT id FROM items"), "{patch}");
+        fs::write(root.path().join("template.db"), b"changed bytes").unwrap();
+        refused(&parsed);
     }
 
     #[test]

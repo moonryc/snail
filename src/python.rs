@@ -17,9 +17,10 @@ pub(crate) mod canonical;
 pub(crate) mod dependencies;
 #[cfg(snail_python_native)]
 pub(crate) mod doctor;
-#[cfg(any(snail_python_native, test))]
+// Shared by the Python worker and the macOS SQLite worker.
+#[cfg(any(snail_python_native, target_os = "macos", test))]
 pub(crate) mod input_policy;
-#[cfg(any(snail_python_native, test))]
+#[cfg(any(snail_python_native, target_os = "macos", test))]
 pub(crate) mod inputs;
 #[cfg(snail_python_native)]
 pub(crate) mod isolation;

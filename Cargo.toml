@@ -9,6 +9,8 @@ bytes = "1"
 chrono = { version = "0.4.43", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 fallible-iterator = "0.2"
+libc = "=0.2.192"
+libsqlite3-sys = { version = "=0.41.0", features = ["bundled"] }
 oxc_allocator = "=0.75.0"
 oxc_ast = "=0.75.0"
 oxc_parser = "=0.75.0"

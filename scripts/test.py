@@ -141,6 +141,20 @@ def timing_binary_artifact(text):
         raise ValueError("expected exactly one release CLI artifact for native timing contracts")
     return paths[0]
 
+def worker_binary_artifact(text):
+    """Select the normal CLI emitted by the fresh test build, not a libtest harness."""
+    paths = []
+    for line in text.splitlines():
+        item = json.loads(line)
+        target = item.get("target", {})
+        if (item.get("reason") == "compiler-artifact" and target.get("name") == "snail"
+                and "bin" in target.get("kind", []) and item.get("profile", {}).get("test") is False
+                and item.get("executable")):
+            paths.append(item["executable"])
+    if len(paths) != 1:
+        raise ValueError("expected exactly one fresh CLI artifact for owned-worker contracts")
+    return paths[0]
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--group", help="only this Cargo test target (development)")
@@ -181,6 +195,11 @@ def main():
     if build.returncode:
         print(build.stderr)
         return build.returncode
+    try:
+        os.environ["SNAIL_TEST_SQLITE_WORKER_BINARY"] = worker_binary_artifact(build.stdout)
+    except ValueError as error:
+        print("ERROR: " + str(error))
+        return 1
     artifacts = []
     for line in build.stdout.splitlines():
         item = json.loads(line)

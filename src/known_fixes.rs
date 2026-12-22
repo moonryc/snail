@@ -210,7 +210,7 @@ fn array_argument(m: &Manifest, i: usize) -> bool {
     }
 }
 fn js_loop(m: &Manifest, batch: bool) -> Result<(String, bool), String> {
-    if m.language == "sql" {
+    if matches!(m.language.as_str(), "sql" | "sqlite") {
         return Err("requires TS/JS".into());
     }
     let t = js_tokens(&m.original.code)?;

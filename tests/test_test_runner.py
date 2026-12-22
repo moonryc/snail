@@ -128,3 +128,23 @@ class TimingArtifactSelection(unittest.TestCase):
     def test_malformed_artifact_output_has_no_path_fallback(self):
         with self.assertRaises(ValueError):
             runner.timing_binary_artifact('not a Cargo artifact')
+
+
+class WorkerArtifactSelection(unittest.TestCase):
+    def test_selects_the_normal_cli_not_a_test_harness(self):
+        import json
+        cli = TimingArtifactSelection.artifact('build/debug/snail', opt='2', debug=True)
+        harness = json.loads(cli)
+        harness['profile']['test'] = True
+        harness['executable'] = 'build/debug/test-harness'
+        self.assertEqual(runner.worker_binary_artifact(json.dumps(harness)+'\n'+cli), 'build/debug/snail')
+
+    def test_worker_artifact_requires_one_fresh_binary(self):
+        cli = TimingArtifactSelection.artifact('build/debug/snail', opt='2', debug=True)
+        for text in ('', cli+'\n'+cli, TimingArtifactSelection.artifact(kind='lib')):
+            with self.assertRaises(ValueError):
+                runner.worker_binary_artifact(text)
+
+    def test_worker_artifact_has_no_malformed_output_fallback(self):
+        with self.assertRaises(ValueError):
+            runner.worker_binary_artifact('not a Cargo artifact')

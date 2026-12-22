@@ -97,8 +97,11 @@ pub fn keys(parsed: &ParsedManifest, runtime: &str, data: Option<&str>, mode: Mo
     if let Some(python) = &m.python {
         context["python"] = serde_json::to_value(python).expect("serializable Python options");
     }
+    if let Some(sqlite) = &m.sqlite {
+        context["sqlite"] = serde_json::to_value(sqlite).expect("serializable SQLite options");
+    }
     let common = hash(
-        &crate::json_input::canonical(&context, m.language == "python")
+        &crate::json_input::canonical(&context, matches!(m.language.as_str(), "python" | "sqlite"))
             .expect("serializable cache context"),
     );
     std::iter::once((&m.original.code, false))
@@ -141,7 +144,7 @@ impl Session {
         // Native selection needs independent parent-wall evidence. Stored body
         // summaries never substitute for fresh paired samples of both clocks.
         let reuse = enabled
-            && parsed.manifest.language != "python"
+            && !matches!(parsed.manifest.language.as_str(), "python" | "sqlite")
             && (matches!(mode, Mode::Quick) || context.is_some_and(|c| c.options.timings));
         let hits = lookup
             .iter()
