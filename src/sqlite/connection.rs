@@ -186,6 +186,9 @@ impl<'a> Connection<'a> {
         {
             return Err("cannot install SQLite authorizer");
         }
+        // Detect observed changes across open/bootstrap; this does not make
+        // same-UID entry replacement atomic.
+        self._ready.snapshot().validate()?;
         self.setup = Some(SetupIdentity {
             runtime: info,
             limits,
