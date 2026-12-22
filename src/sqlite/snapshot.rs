@@ -389,4 +389,65 @@ mod tests {
         assert!(OwnedSnapshot::create(&captured, &work, &[]).is_err());
         assert_eq!(fs::read(&source).unwrap(), b"second");
     }
+
+    #[test]
+    fn worker_view_does_not_own_snapshot_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("template.db");
+        let work = temp.path().join("work");
+        fs::create_dir(&work).unwrap();
+        fs::write(&source, b"trusted fixture bytes").unwrap();
+        let captured = SourceIdentity::capture(&source).unwrap();
+        let snapshot = OwnedSnapshot::create(&captured, &work, &[]).unwrap();
+        let descriptor = snapshot.worker_descriptor().unwrap();
+        let view = WorkerSnapshot::open_verified(&descriptor).unwrap();
+        view.validate().unwrap();
+        assert_eq!(view.path(), snapshot.path());
+        drop(view);
+        assert!(snapshot.path().exists());
+        snapshot.validate().unwrap();
+        let copy = snapshot.path().to_path_buf();
+        snapshot.cleanup().unwrap();
+        assert!(!copy.exists());
+        assert_eq!(fs::read(source).unwrap(), b"trusted fixture bytes");
+    }
+
+    #[test]
+    fn worker_view_refuses_replacement_with_equal_bytes_and_leaves_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("template.db");
+        let work = temp.path().join("work");
+        fs::create_dir(&work).unwrap();
+        fs::write(&source, b"trusted fixture bytes").unwrap();
+        let captured = SourceIdentity::capture(&source).unwrap();
+        let snapshot = OwnedSnapshot::create(&captured, &work, &[]).unwrap();
+        let descriptor = snapshot.worker_descriptor().unwrap();
+        let copy = snapshot.path().to_path_buf();
+        let saved = copy.with_extension("saved");
+        fs::rename(&copy, &saved).unwrap();
+        fs::write(&copy, b"trusted fixture bytes").unwrap();
+        assert!(WorkerSnapshot::open_verified(&descriptor).is_err());
+        assert!(snapshot.cleanup().is_err());
+        assert!(copy.exists());
+        assert!(saved.exists());
+        assert_eq!(fs::read(source).unwrap(), b"trusted fixture bytes");
+    }
+
+    #[test]
+    fn worker_view_rechecks_bytes_after_reopening() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("template.db");
+        let work = temp.path().join("work");
+        fs::create_dir(&work).unwrap();
+        fs::write(&source, b"trusted fixture bytes").unwrap();
+        let captured = SourceIdentity::capture(&source).unwrap();
+        let snapshot = OwnedSnapshot::create(&captured, &work, &[]).unwrap();
+        let descriptor = snapshot.worker_descriptor().unwrap();
+        let view = WorkerSnapshot::open_verified(&descriptor).unwrap();
+        fs::write(snapshot.path(), b"changed fixture bytes").unwrap();
+        assert!(view.validate().is_err());
+        drop(view);
+        snapshot.cleanup().unwrap();
+        assert_eq!(fs::read(source).unwrap(), b"trusted fixture bytes");
+    }
 }

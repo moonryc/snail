@@ -726,3 +726,14 @@ A trusted state-only fixture reserves one monitoring tool without installing a
 callback: bypassing registry validation gives red0/1,0.50 s; the guard restores
 green1/1,0.53 s. The report fingerprints all six tool IDs/event masks. Existing
 GC contracts are unchanged. All-target clippy passed4.42 s.
+
+## SQLite semantic admission contracts
+
+`src/sqlite/admission.rs`: four pure contracts cover exact query/snapshot identity,
+BINARY non-null unique-key order, composite keys and conservative refusal.
+Production schema construction is deliberately unavailable until trusted snapshot
+introspection is implemented. Fabricated test facts prove admission logic only,
+not database provenance. Missing-API red: 29.30 s, no tests executed; changed 4/4: 30.12 s cold and
+4.19 s warm; related SQLite 19/19: 0.46 s. Independent 19/19: 22.61 s including
+selected-runtime compilation. Slowest step: cold compilation, 29.53 s.
+No database, timing or containment probes were added by this family.
