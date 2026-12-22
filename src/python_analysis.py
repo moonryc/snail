@@ -81,6 +81,8 @@ def inspect_function(node, source, packages, entry):
                 for alias in item.names:
                     if alias.name == '*' or alias.name in DENIED or alias.name.startswith('_'):
                         refuse('import ' + alias.name)
+                    if item.module == 'sys' and alias.name not in SYS_ATTRIBUTES:
+                        refuse('module attribute ' + alias.name)
                     imported[alias.asname or alias.name] = item.module + '.' + alias.name
     for item in ast.walk(node):
         if isinstance(item, (ast.AsyncFunctionDef, ast.Await, ast.Yield, ast.YieldFrom)):

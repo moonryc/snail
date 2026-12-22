@@ -632,3 +632,14 @@ counterexample failed before the fix (0/1,0.01 s). Changed workload units2/2,
 fixture-free workload contracts5/5,55.49 s (compile3.53 s). The slowest related
 step is the existing serial precise multi-set winner contract. No timing of new
 submitted code in the pure regression, and no selection-floor change.
+
+Pinned native/builtin imports: the ordinary import/from-import CLI control
+failed0/1,1.34 s before admission, then exposed an overly narrow file-only
+inventory assumption1.30 s. Record builtin module names alongside shared-library
+identity; the reviewed APIs may be builtin or separately pinned extensions.
+Source-backed dependencies remain refused until snapshot admission. The sys
+from-import policy now matches attribute admission: its static unknown-name
+counterexample failed0/1,0.24 s (compile2.93 s) with the guard removed, and the
+guard was restored before the green run. Metadata/admission9/9,0.78 s
+(compile1.35 s), followed by the changed Python CLI file7/7,68.47 s
+(compile3.71 s). The slowest step is CLI check/sampling across seven serial cases.

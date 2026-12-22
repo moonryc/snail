@@ -77,6 +77,33 @@ fn post_call_arguments_are_part_of_python_outcomes() {
     );
 }
 #[test]
+fn pinned_native_standard_library_imports_complete_the_protocol() {
+    let (output, report) = run(
+        "def f(xs):\n    from math import floor\n    return floor(sum(xs))\n",
+        "def f(xs):\n    import math\n    return math.floor(sum(xs))\n",
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        matches!(
+            report["candidates"][0]["status"].as_str(),
+            Some("passed" | "winner")
+        ),
+        "{report}"
+    );
+    assert_eq!(
+        report["original_measurements"]["post_timing_checks_passed"],
+        true
+    );
+    assert_eq!(
+        report["candidates"][0]["measurements"]["post_timing_checks_passed"],
+        true
+    );
+}
+#[test]
 fn python_return_input_alias_is_not_a_copy() {
     let (output, report) = run(
         "def f(xs):\n    return xs[:]\n",

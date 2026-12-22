@@ -1299,23 +1299,54 @@ fn prepare_python(
                 &manifest.packages,
             )
             .and_then(|declaration| {
-                if !declaration.imports.is_empty() || !manifest.packages.is_empty() {
+                if !manifest.packages.is_empty()
+                    || declaration.imports.iter().any(|request| {
+                        request.level != 0
+                            || !matches!(
+                                request.module.as_str(),
+                                "math" | "unicodedata" | "itertools" | "sys"
+                            )
+                    })
+                {
                     return Err(Error::new(
                         ExitCode::Unsupported,
-                        "Python dependency graph has not been admitted",
+                        "Python source dependency graph has not been admitted",
                     ));
                 }
-                Ok(declaration)
+                for name in ["math", "unicodedata"] {
+                    if declaration
+                        .imports
+                        .iter()
+                        .any(|request| request.module == name)
+                        && !metadata.native.contains_key(name)
+                        && !metadata.builtin_modules.iter().any(|module| module == name)
+                    {
+                        return Err(Error::new(
+                            ExitCode::RuntimeUnavailable,
+                            format!(
+                                "Python module {name} is absent from the pinned native inventory"
+                            ),
+                        ));
+                    }
+                }
+                let preloads = declaration
+                    .imports
+                    .iter()
+                    .map(|request| request.module.clone())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                Ok((declaration, preloads))
             });
         match declaration {
-            Ok(declaration) => {
+            Ok((declaration, preloads)) => {
                 codes.push(Ok(declaration.code.clone()));
                 plans.push(Some(Plan {
                     metadata: metadata.clone(),
                     inventory: inventory.clone(),
                     adapter: adapter.clone(),
                     declaration,
-                    preloads: Vec::new(),
+                    preloads,
                     inputs: manifest.inputs.clone(),
                     sizes: sizes.iter().map(|size| *size as u32).collect(),
                     generation_seed: parsed.generation_seed,

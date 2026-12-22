@@ -64,7 +64,7 @@ json.dump(dict(executable=os.path.realpath(sys.executable), version='.'.join(map
     trace_refs=bool(sysconfig.get_config_var('Py_TRACE_REFS')),
     pointer_bits=8*sysconfig.get_config_var('SIZEOF_VOID_P'), library=library,
     environment_root=root, base_root=sys.base_prefix, stdlib=stdlib,
-    include=sysconfig.get_path('include'), native=native, site_packages=site,
+    include=sysconfig.get_path('include'), native=native, builtin_modules=sorted(sys.builtin_module_names), site_packages=site,
     configuration=configuration), sys.stdout, ensure_ascii=True)
 "#;
 
@@ -87,6 +87,7 @@ pub struct Metadata {
     pub include: PathBuf,
     pub site_packages: Vec<PathBuf>,
     pub native: BTreeMap<String, PathBuf>,
+    pub builtin_modules: Vec<String>,
     pub configuration: Option<String>,
     pub file_hashes: BTreeMap<PathBuf, String>,
 }
@@ -327,11 +328,24 @@ impl Metadata {
             include: path("include")?,
             native: serde_json::from_value(raw["native"].clone())
                 .map_err(|e| Error::internal("decode Python native inventory", e))?,
+            builtin_modules: serde_json::from_value(raw["builtin_modules"].clone())
+                .map_err(|e| Error::internal("decode Python builtin inventory", e))?,
             site_packages: serde_json::from_value(raw["site_packages"].clone())
                 .map_err(|e| Error::internal("decode Python environment", e))?,
             configuration: raw["configuration"].as_str().map(str::to_owned),
             file_hashes: BTreeMap::new(),
         };
+        if metadata.builtin_modules.len() > 4096
+            || metadata.builtin_modules.iter().any(|name| {
+                name.is_empty()
+                    || name.len() > 256
+                    || !name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            })
+        {
+            return Err(unavailable("invalid Python builtin inventory"));
+        }
         for file in [&metadata.resolved, &metadata.library]
             .into_iter()
             .chain(metadata.native.values())
@@ -487,6 +501,13 @@ mod tests {
             data["imports"],
             json!([{"module":"math","names":["floor"],"level":0}])
         );
+        runtime
+            .analyze(
+                "def f(xs):\n    from sys import version_info\n    return version_info[0]\n",
+                Some("f"),
+                &[],
+            )
+            .unwrap();
         let source =
             "class C:\n    def f(self: 'receiver' = None, xs: 'data' = ()):\n        return xs\n";
         let declaration = runtime.analyze_range(source, 2, 3, Some("f"), &[]).unwrap();
@@ -506,6 +527,10 @@ mod tests {
             (
                 "def f(xs):\n    from sys import setprofile as hook\n    hook(None)\n    return xs\n",
                 "setprofile",
+            ),
+            (
+                "def f(xs):\n    from sys import unknown_metric\n    return xs\n",
+                "module attribute unknown_metric",
             ),
             ("def f(xs=[]):\n    return xs\n", "defaults"),
             ("@cache\ndef f(xs):\n    return xs\n", "decorator"),
