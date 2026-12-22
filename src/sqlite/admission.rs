@@ -104,18 +104,43 @@ fn column_expr<'a>(expr: &Expr, table: &'a Table) -> Result<&'a Column, &'static
 }
 
 fn safe_filter(expr: &Expr, table: &Table) -> Result<(), &'static str> {
-    match expr {
-        Expr::Identifier(_) => { column_expr(expr, table)?; Ok(()) }
-        Expr::Value(_) => Ok(()),
-        Expr::Nested(inner) | Expr::IsNull(inner) | Expr::IsNotNull(inner) => safe_filter(inner, table),
-        Expr::BinaryOp { left, op, right } if matches!(op,
-            BinaryOperator::Eq | BinaryOperator::NotEq | BinaryOperator::Gt | BinaryOperator::GtEq |
-            BinaryOperator::Lt | BinaryOperator::LtEq | BinaryOperator::And | BinaryOperator::Or |
-            BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply |
-            BinaryOperator::Divide | BinaryOperator::Modulo | BinaryOperator::StringConcat
-        ) => { safe_filter(left, table)?; safe_filter(right, table) }
-        _ => Err("unsupported or nondeterministic expression"),
+    let mut pending = vec![expr];
+    let mut seen = 0usize;
+    while let Some(expr) = pending.pop() {
+        seen += 1;
+        if seen > 512 { return Err("SQLite expression exceeds admission complexity limit"); }
+        match expr {
+            Expr::Identifier(_) => { column_expr(expr, table)?; }
+            Expr::Value(_) => (),
+            Expr::Nested(inner) | Expr::IsNull(inner) | Expr::IsNotNull(inner) => pending.push(inner),
+            Expr::BinaryOp { left, op, right } if matches!(op,
+                BinaryOperator::Eq | BinaryOperator::NotEq | BinaryOperator::Gt | BinaryOperator::GtEq |
+                BinaryOperator::Lt | BinaryOperator::LtEq | BinaryOperator::And | BinaryOperator::Or |
+                BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply |
+                BinaryOperator::Divide | BinaryOperator::Modulo | BinaryOperator::StringConcat
+            ) => { pending.push(left); pending.push(right); }
+            _ => return Err("unsupported or nondeterministic expression"),
+        }
     }
+    Ok(())
+}
+
+// Conservative lexical complexity ceiling before constructing a parser AST.
+// Quoted text and comments may be over-counted, which only narrows admission.
+fn bounded_syntax(sql: &str) -> Result<(), &'static str> {
+    let mut tokens = 0usize;
+    let mut word = false;
+    for ch in sql.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || !ch.is_ascii() {
+            if !word { tokens += 1; }
+            word = true;
+        } else {
+            word = false;
+            if !ch.is_ascii_whitespace() { tokens += 1; }
+        }
+        if tokens > 512 { return Err("SQLite statement exceeds admission complexity limit"); }
+    }
+    Ok(())
 }
 
 fn simple_limit(query: &Query) -> Result<bool, &'static str> {
@@ -142,6 +167,7 @@ fn simple_limit(query: &Query) -> Result<bool, &'static str> {
 /// unverified forms fail closed. Expanding the subset needs separate proofs.
 pub(crate) fn analyze(sql: &str, schema: &VerifiedSchema) -> Result<AdmissionFacts, &'static str> {
     if sql.len() > super::resources::MAX_SQL_BYTES as usize { return Err("SQLite statement exceeds syntax limit"); }
+    bounded_syntax(sql)?;
     let statements = std::panic::catch_unwind(|| Parser::parse_sql(&SQLiteDialect {}, sql))
         .map_err(|_| "invalid SQLite syntax")?.map_err(|_| "invalid SQLite syntax")?;
     let query = match statements.as_slice() {
@@ -210,4 +236,79 @@ pub(crate) fn analyze(sql: &str, schema: &VerifiedSchema) -> Result<AdmissionFac
     // a LIMIT: tied ordering requires a separate reviewed comparator contract.
     if ordered && !total_order { return Err("ORDER BY ties are not proven absent"); }
     Ok(AdmissionFacts { binding: schema.binding.clone(), sql: sql.to_owned(), ordered, total_order })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Test-only metadata is deliberately not a production provenance path.
+    fn schema() -> VerifiedSchema {
+        VerifiedSchema {
+            binding: SnapshotBinding { source_digest: [1; 32], snapshot_digest: [2; 32], device: 3, inode: 4 },
+            tables: vec![Table {
+                name: "pages".into(), kind: TableKind::Ordinary,
+                columns: vec![Column { name: "id".into(), non_null: true, binary_collation: true }, Column { name: "title".into(), non_null: false, binary_collation: true }],
+                unique_keys: vec![UniqueKey { columns: vec!["id".into()], complete_binary: true }],
+            }],
+        }
+    }
+
+    #[test]
+    fn exact_sql_and_snapshot_identity_are_bound() {
+        let schema = schema();
+        let sql = "SELECT id, title FROM pages ORDER BY id LIMIT 3";
+        let fact = analyze(sql, &schema).unwrap();
+        assert!(fact.ordered() && fact.total_order());
+        assert!(fact.matches(sql, &schema));
+        assert!(!fact.matches("SELECT id, title FROM pages ORDER BY id LIMIT 4", &schema));
+        assert!(!fact.matches("SELECT id, title FROM pages ORDER BY id LIMIT 3 ", &schema));
+        let mut other = schema.clone(); other.binding.inode += 1;
+        assert!(!fact.matches(sql, &other));
+        other = schema.clone(); other.binding.snapshot_digest[0] ^= 1;
+        assert!(!fact.matches(sql, &other));
+    }
+
+    #[test]
+    fn unique_not_null_binary_key_is_required_for_any_ordered_comparison() {
+        let sql = "SELECT id, title FROM pages ORDER BY id LIMIT 2";
+        let schema = schema();
+        assert!(analyze(sql, &schema).is_ok());
+        assert!(analyze("SELECT ID, title FROM PAGES ORDER BY Id LIMIT 2", &schema).is_ok());
+        assert!(analyze("SELECT id, title FROM pages WHERE id > 1", &schema).is_ok());
+        assert!(analyze("SELECT title FROM pages ORDER BY id LIMIT 1", &schema).is_err());
+        assert!(analyze("SELECT id, title FROM pages ORDER BY title LIMIT 1", &schema).is_err());
+        assert!(analyze("SELECT id, title FROM pages LIMIT 1", &schema).is_err());
+        assert!(analyze("SELECT id, title FROM pages ORDER BY title", &schema).is_err());
+        let mut nullable = schema.clone(); nullable.tables[0].columns[0].non_null = false;
+        assert!(analyze(sql, &nullable).is_err());
+        let mut nonbinary = schema.clone(); nonbinary.tables[0].columns[0].binary_collation = false;
+        assert!(analyze(sql, &nonbinary).is_err());
+        let mut partial_or_expr = schema.clone(); partial_or_expr.tables[0].unique_keys[0].complete_binary = false;
+        assert!(analyze(sql, &partial_or_expr).is_err());
+        let mut missing_key = schema.clone(); missing_key.tables[0].unique_keys.clear();
+        assert!(analyze(sql, &missing_key).is_err());
+        assert!(analyze("SELECT id FROM pages ORDER BY id COLLATE NOCASE LIMIT 2", &schema).is_err());
+        assert!(analyze("SELECT id FROM pages ORDER BY id + 0 LIMIT 2", &schema).is_err());
+    }
+
+    #[test]
+    fn refuses_unverified_features_and_nondeterminism() {
+        let schema = schema();
+        for sql in [
+            "SELECT random() FROM pages", "SELECT id FROM pages WHERE random() > 0",
+            "SELECT id FROM pages WHERE id MATCH 'x'", "SELECT id FROM pages WHERE id IN (SELECT id FROM pages)",
+            "SELECT id FROM pages JOIN pages p ON pages.id = p.id ORDER BY id LIMIT 1",
+            "SELECT DISTINCT id FROM pages ORDER BY id LIMIT 1", "SELECT count(id) FROM pages ORDER BY id LIMIT 1",
+            "WITH q AS (SELECT id FROM pages) SELECT id FROM q", "SELECT id FROM pages; DELETE FROM pages",
+            "PRAGMA user_version", "SELECT id FROM pages ORDER BY id LIMIT random()",
+        ] { assert!(analyze(sql, &schema).is_err(), "{sql}"); }
+        for kind in [TableKind::View, TableKind::Virtual] {
+            let mut unsafe_schema = schema.clone(); unsafe_schema.tables[0].kind = kind;
+            assert!(analyze("SELECT id FROM pages", &unsafe_schema).is_err());
+        }
+        let mut ambiguous = schema.clone(); ambiguous.tables.push(ambiguous.tables[0].clone());
+        assert!(analyze("SELECT id FROM pages", &ambiguous).is_err());
+        assert!(analyze(&format!("SELECT id FROM pages WHERE {}", "id=1 OR ".repeat(300)), &schema).is_err());
+    }
 }
