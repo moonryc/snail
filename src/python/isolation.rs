@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-fn read_bounded(path: &Path) -> Result<Vec<u8>, Error> {
+pub(super) fn read_bounded(path: &Path) -> Result<Vec<u8>, Error> {
     let file =
         std::fs::File::open(path).map_err(|e| Error::internal("read Python inventory file", e))?;
     let mut data = Vec::new();

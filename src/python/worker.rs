@@ -26,6 +26,7 @@ pub(crate) struct Plan {
     pub adapter: PathBuf,
     pub declaration: Declaration,
     pub preloads: Vec<String>,
+    pub dependencies: super::dependencies::Prepared,
     pub inputs: Inputs,
     pub sizes: Vec<u32>,
     pub generation_seed: u32,
@@ -72,14 +73,16 @@ impl Driver {
         plan.inventory.validate()?;
         let loaded = Loaded::open(&plan.metadata, &plan.adapter)?;
         install(&plan.inventory.profile(&plan.adapter), plan.cpu_seconds)?;
-        let native = loaded.initialize(&plan.metadata, plan.hash_seed.into())?;
+        let native = loaded.initialize_with_paths(
+            &plan.metadata,
+            plan.hash_seed.into(),
+            &plan.dependencies.paths,
+        )?;
         native.timezone("UTC")?;
         for name in &plan.preloads {
             native.allow(name)?;
         }
-        for name in &plan.preloads {
-            native.preload(name)?;
-        }
+        native.graph(&plan.dependencies.internal, &plan.dependencies.stdlib)?;
         native.compile(&plan.declaration.code, &plan.declaration.entry)?;
         native.seal()?;
         let mut budget = Budget::default();
@@ -129,7 +132,13 @@ impl Driver {
         let invocation = self.native.invoke(&prepared.args)?;
         self.unresolved |= matches!(
             invocation.exception.as_deref(),
-            Some("builtins.NameError" | "builtins.UnboundLocalError")
+            Some(
+                "builtins.NameError"
+                    | "builtins.UnboundLocalError"
+                    | "builtins.AttributeError"
+                    | "builtins.ImportError"
+                    | "builtins.ModuleNotFoundError"
+            )
         );
         Ok(invocation)
     }

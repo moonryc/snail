@@ -70,6 +70,8 @@ def inspect_function(node, source, packages, entry):
             names = [alias.name for alias in item.names] if isinstance(item, ast.Import) else [item.module or '']
             for name in names:
                 root = name.split('.')[0]
+                if any(part.startswith('_') for part in name.split('.')[1:]):
+                    refuse('private dependency implementation ' + name)
                 if root in MODULE_DENIED:
                     refuse('dependency ' + root)
                 if root not in SAFE_MODULES and root not in packages:
@@ -324,9 +326,51 @@ def analyze(request):
             'imports': import_requests(declaration)}
 
 
+def dependency(request):
+    source = request['module_source']
+    if len(source.encode('utf-8')) > 8 * 1024 * 1024:
+        refuse('dependency source exceeds 8 MiB')
+    tree = ast.parse(source, type_comments=True)
+    if not request.get('trusted_stdlib', False):
+        package_denied = DENIED | {'ABCMeta', 'EnumMeta', 'EnumType', 'modules', 'meta_path', 'path_hooks', 'path_importer_cache', 'stdin', 'stdout', 'stderr'}
+        for item in ast.walk(tree):
+            if isinstance(item, ast.Name) and isinstance(item.ctx, (ast.Store, ast.Del)) and item.id in {'__name__', '__package__', '__spec__', '__loader__', '__file__', '__builtins__'}:
+                refuse('dependency interpreter context mutation')
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == '__del__':
+                refuse('__del__ deferred finalization')
+            if isinstance(item, ast.Name) and item.id in package_denied - {'open', 'print'}:
+                refuse('dependency capability ' + item.id)
+            if isinstance(item, ast.Attribute) and (item.attr in package_denied or item.attr.startswith('_')):
+                refuse('dependency capability ' + item.attr)
+            if isinstance(item, ast.Constant) and item.value == '__del__':
+                refuse('__del__ dynamic finalization')
+            if isinstance(item, (ast.Import, ast.ImportFrom)):
+                names = [alias.name for alias in item.names] if isinstance(item, ast.Import) else [item.module or '']
+                if any(name.split('.')[0] in MODULE_DENIED | {'builtins'} for name in names):
+                    refuse('prohibited package dependency')
+                if isinstance(item, ast.ImportFrom) and any(alias.name in package_denied for alias in item.names):
+                    refuse('prohibited package import binding')
+    if request.get('trusted_stdlib', False):
+        # Only initialization executes here. Lazy imports must already be in the
+        # sealed graph; an unprepared lazy dependency remains unsupported.
+        class InitializationImports(ast.NodeTransformer):
+            def visit_FunctionDef(self, node):
+                return None
+            visit_AsyncFunctionDef = visit_FunctionDef
+            def visit_If(self, node):
+                if isinstance(node.test, ast.Compare) and isinstance(node.test.left, ast.Name) and node.test.left.id == '__name__':
+                    return None
+                return self.generic_visit(node)
+        tree = InitializationImports().visit(tree)
+    requests = import_requests(tree)
+    if len(requests) > 4096:
+        refuse('dependency import count exceeds its bound')
+    return {'imports': requests}
+
+
 try:
     request = json.load(sys.stdin)
-    answer = {'ok': True, **analyze(request)}
+    answer = {'ok': True, **(dependency(request) if 'module_source' in request else analyze(request))}
 except (Refusal, SyntaxError, ValueError, TypeError, KeyError, StopIteration, tokenize.TokenError, RecursionError) as error:
     answer = {'ok': False, 'error': str(error)[:240]}
 sys.stdout.write(json.dumps(answer, ensure_ascii=True, allow_nan=False) + '\n')

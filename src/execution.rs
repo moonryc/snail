@@ -1282,6 +1282,9 @@ fn prepare_python(
         .generated_sizes
         .clone()
         .unwrap_or_else(|| vec![10, 1000, 100000]);
+    let mut graph =
+        crate::python::dependencies::Graph::new(&metadata, &manifest.packages, deadline)?;
+    let package_roots = graph.roots();
     let mut plans = Vec::new();
     let mut codes = Vec::new();
     let mut admission_errors = Vec::new();
@@ -1293,53 +1296,15 @@ fn prepare_python(
             return Ok(None);
         }
         let declaration = metadata
-            .analyze(
-                source,
-                manifest.original.entry.as_deref(),
-                &manifest.packages,
-            )
+            .analyze(source, manifest.original.entry.as_deref(), &package_roots)
             .and_then(|declaration| {
-                if !manifest.packages.is_empty()
-                    || declaration.imports.iter().any(|request| {
-                        request.level != 0
-                            || !matches!(
-                                request.module.as_str(),
-                                "math" | "unicodedata" | "itertools" | "sys"
-                            )
-                    })
-                {
-                    return Err(Error::new(
-                        ExitCode::Unsupported,
-                        "Python source dependency graph has not been admitted",
-                    ));
-                }
-                for name in ["math", "unicodedata"] {
-                    if declaration
-                        .imports
-                        .iter()
-                        .any(|request| request.module == name)
-                        && !metadata.native.contains_key(name)
-                        && !metadata.builtin_modules.iter().any(|module| module == name)
-                    {
-                        return Err(Error::new(
-                            ExitCode::RuntimeUnavailable,
-                            format!(
-                                "Python module {name} is absent from the pinned native inventory"
-                            ),
-                        ));
-                    }
-                }
-                let preloads = declaration
-                    .imports
-                    .iter()
-                    .map(|request| request.module.clone())
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                Ok((declaration, preloads))
+                let admitted = graph.admit(&declaration.imports)?;
+                Ok((declaration, admitted))
             });
         match declaration {
-            Ok((declaration, preloads)) => {
+            Ok((declaration, admitted)) => {
+                let dependencies = admitted.prepare(&[]);
+                let preloads = dependencies.public.clone();
                 codes.push(Ok(declaration.code.clone()));
                 plans.push(Some(Plan {
                     metadata: metadata.clone(),
@@ -1347,6 +1312,7 @@ fn prepare_python(
                     adapter: adapter.clone(),
                     declaration,
                     preloads,
+                    dependencies,
                     inputs: manifest.inputs.clone(),
                     sizes: sizes.iter().map(|size| *size as u32).collect(),
                     generation_seed: parsed.generation_seed,
@@ -1372,8 +1338,14 @@ fn prepare_python(
         .files
         .iter()
         .filter(|(path, _)| **path != adapter)
+        .map(|(path, hash)| (path.clone(), hash.clone()))
         .collect();
-    let info = json!({"runtime":metadata,"adapter_build":native::build_identity(),"runtime_files":runtime_files,"correctness_hash_seeds":[0,1],"timing_hash_seed":0,"gc_policy":"normal enabled; private full collection at check-phase boundaries","hard_rss_limit":null});
+    let (paths, graph_info) = graph.snapshot(root, &mut inventory)?;
+    for plan in plans.iter_mut().flatten() {
+        plan.inventory = inventory.clone();
+        plan.dependencies.paths = paths.clone();
+    }
+    let info = json!({"runtime":metadata,"adapter_build":native::build_identity(),"runtime_files":runtime_files,"distributions":graph_info["distributions"],"source_files":graph_info["source_files"],"correctness_hash_seeds":[0,1],"timing_hash_seed":0,"gc_policy":"normal enabled; private full collection at check-phase boundaries","hard_rss_limit":null});
     let version = format!(
         "{:x}",
         sha2::Sha256::digest(

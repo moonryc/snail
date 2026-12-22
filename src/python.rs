@@ -13,6 +13,8 @@ use std::time::Duration;
 
 #[cfg(snail_python_native)]
 pub(crate) mod canonical;
+#[cfg(snail_python_native)]
+pub(crate) mod dependencies;
 pub(crate) mod input_policy;
 pub(crate) mod inputs;
 #[cfg(snail_python_native)]
@@ -392,6 +394,39 @@ impl Metadata {
     ) -> Result<Declaration, Error> {
         self.analyze_request(json!({"source":source,"entry":entry,"packages":packages}))
     }
+    pub(crate) fn analyze_dependency(
+        &self,
+        source: &str,
+        trusted_stdlib: bool,
+    ) -> Result<Vec<Import>, Error> {
+        let answer = probe(
+            &self.selected,
+            ANALYSIS,
+            &[],
+            &json!({"module_source":source,"trusted_stdlib":trusted_stdlib}),
+        )?;
+        if answer["ok"] != true {
+            return Err(Error::new(
+                ExitCode::Unsupported,
+                answer["error"]
+                    .as_str()
+                    .unwrap_or("Python dependency source is unsupported"),
+            ));
+        }
+        let imports: Vec<Import> = serde_json::from_value(answer["imports"].clone())
+            .map_err(|error| Error::internal("decode Python dependency imports", error))?;
+        if imports.len() > 4096
+            || imports.iter().any(|request| {
+                request.module.len() > 1024 || request.names.len() > 4096 || request.level > 256
+            })
+        {
+            return Err(Error::new(
+                ExitCode::Unsupported,
+                "Python dependency import limits exceeded",
+            ));
+        }
+        Ok(imports)
+    }
     pub fn analyze_range(
         &self,
         file: &str,
@@ -433,6 +468,36 @@ mod tests {
             .unwrap();
         assert_eq!(declaration.entry, "f");
         assert!(declaration.receiver.is_none());
+    }
+    #[test]
+    fn dependency_analysis_preserves_relative_module_requests_without_execution() {
+        let runtime = runtime();
+        let imports = runtime
+            .analyze_dependency(
+                "from .values import total\ndef f(xs):\n    return total(xs)\n",
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(imports).unwrap(),
+            json!([{"module":"values","names":["total"],"level":1}])
+        );
+        runtime
+            .analyze_dependency("def f(xs):\n    return isinstance(xs, list)\n", false)
+            .unwrap();
+        runtime
+            .analyze_dependency(
+                "raise RuntimeError('initialization is not discovery')\n",
+                false,
+            )
+            .unwrap();
+        assert!(runtime.analyze_dependency("import gc\n", false).is_err());
+        assert!(
+            runtime
+                .analyze_dependency("def f(xs):\n    return eval(xs)\n", false)
+                .is_err()
+        );
+        runtime.analyze_dependency("import os\n", true).unwrap();
     }
     #[test]
     #[cfg(unix)]

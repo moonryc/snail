@@ -52,7 +52,7 @@ api! {
     settings: unsafe extern "C" fn(Ptr)->*const c_char,
     inc: unsafe extern "C" fn(Ptr), dec: unsafe extern "C" fn(Ptr),
     allow: unsafe extern "C" fn(Ptr,*const c_char)->c_int,
-    preload: unsafe extern "C" fn(Ptr,*const c_char)->c_int,
+    graph: unsafe extern "C" fn(Ptr,*const c_char,*const c_char)->c_int,
     compile: unsafe extern "C" fn(Ptr,*const c_char,*const c_char)->c_int,
     seal: unsafe extern "C" fn(Ptr)->c_int,
     validate: unsafe extern "C" fn(Ptr)->c_int,
@@ -174,6 +174,7 @@ impl Loaded {
         // code addresses, so dlclose would invalidate live native functions.
         Ok(Self(Rc::new(unsafe { Api::load(handle)? })))
     }
+    #[cfg(test)]
     pub(crate) fn initialize(self, metadata: &Metadata, seed: u64) -> Result<Native, Error> {
         self.initialize_with_paths(metadata, seed, &[])
     }
@@ -266,9 +267,22 @@ impl Native {
         let name = cstring(name)?;
         self.check(unsafe { (self.api.allow)(self.state.as_ptr(), name.as_ptr()) })
     }
-    pub(crate) fn preload(&self, name: &str) -> Result<(), Error> {
-        let name = cstring(name)?;
-        self.check(unsafe { (self.api.preload)(self.state.as_ptr(), name.as_ptr()) })
+    pub(crate) fn graph(&self, modules: &[String], stdlib: &[String]) -> Result<(), Error> {
+        fn names(values: &[String]) -> Result<CString, Error> {
+            if values.len() > 4096
+                || values.iter().any(|name| {
+                    name.is_empty() || name.len() > 1024 || name.contains(['\n', '\r', '\0'])
+                })
+            {
+                return Err(unsupported("invalid native Python graph names"));
+            }
+            cstring(&values.join("\n"))
+        }
+        let modules = names(modules)?;
+        let stdlib = names(stdlib)?;
+        self.check(unsafe {
+            (self.api.graph)(self.state.as_ptr(), modules.as_ptr(), stdlib.as_ptr())
+        })
     }
     pub(crate) fn compile(&self, code: &str, entry: &str) -> Result<(), Error> {
         let code = cstring(code)?;
@@ -663,12 +677,12 @@ mod tests {
                 "unicodedata",
             ] {
                 native.allow(name).unwrap();
-                native.preload(name).unwrap();
+                native.graph(&[name.to_string()], &[]).unwrap();
             }
         }
         if matches!(mode.as_str(), "state" | "hooks") {
             native.allow("sys").unwrap();
-            native.preload("sys").unwrap();
+            native.graph(&["sys".into()], &[]).unwrap();
         }
         if mode == "timezone" {
             native.timezone("UTC").unwrap();

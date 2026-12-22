@@ -643,3 +643,18 @@ counterexample failed0/1,0.24 s (compile2.93 s) with the guard removed, and the
 guard was restored before the green run. Metadata/admission9/9,0.78 s
 (compile1.35 s), followed by the changed Python CLI file7/7,68.47 s
 (compile3.71 s). The slowest step is CLI check/sampling across seven serial cases.
+
+Related native bridge after builtin inventory admission:1/1 across the existing
+thirteen isolated fixtures,7.05 s (compile0.09 s). New
+`tests/python_dependencies.rs` supplies ordinary offline distribution/import-root
+mapping and source-stdlib correctness controls. Before graph admission:0/2,
+2.26 s (compile0.43 s); both refusals name the missing mapping/graph. The slowest
+step is selected-interpreter discovery and isolated CLI startup. No install,
+containment fixture, resource-limit change or performance assertion is involved.
+
+Dependency source discovery is AST-only. Its dispatcher-removal counterexample
+failed0/1 in0.19 s (compile4.94 s); restored metadata/admission passed10/10 in
+3.10 s. Changed offline dependency CLI contracts now pass2/2 in12.67 s
+(compile2.15 s), no ignored/skipped tests. Startup keeps the full, already-pinned
+bootstrap codec package instead of shadowing it with a partial snapshot. Installed
+sources/resources use bounded owned snapshots, and source imports remain guarded.

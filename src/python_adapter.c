@@ -12,6 +12,7 @@
 typedef struct {
     PyObject *sys, *builtins, *modules, *original_import;
     PyObject *public_builtins, *sys_facade, *sys_calls, *allowed, *loaded;
+    PyObject *graph_names, *stdlib_names, *trusted_scopes;
     PyObject *gc_enabled, *gc_threshold, *gc_frozen, *perf, *tzset, *time_module;
     PyObject *get_switch, *get_trace, *get_profile;
     PyObject *scope, *function, *result, *exception_type, *exception_value, *exception_args;
@@ -23,7 +24,7 @@ typedef struct {
     PyObject *trace_object_base, *profile_object_base;
     long threshold_base[3];
     Py_ssize_t frozen_base;
-    int enabled_base, recursion_base, sealed, closed, violation, timezone_import;
+    int enabled_base, recursion_base, sealed, closed, violation, timezone_import, bootstrap;
     double switch_base;
     mach_msg_type_number_t threads_base;
     uint64_t elapsed_ns;
@@ -88,6 +89,27 @@ static int banned_module(const char *name) {
         if (strlen(names[i]) == length && !strncmp(name, names[i], length)) return 1;
     return 0;
 }
+static int control_module(const char *name) {
+    static const char *names[]={"gc","atexit","signal","_signal","ctypes","_ctypes","mmap","fcntl","resource","socket","_socket","_posixsubprocess","_multiprocessing","multiprocessing","subprocess",NULL};
+    size_t length=strcspn(name,".");
+    for (size_t i=0;names[i];++i) if (strlen(names[i])==length && !strncmp(name,names[i],length)) return 1;
+    return 0;
+}
+static int scope_member(Sp *s,PyObject *globals,int startup) {
+    if (!PyDict_CheckExact(globals)) return 0;
+    if (startup) {
+        PyObject *name=PyDict_GetItemString(globals,"__name__");
+        if (!name || !PyUnicode_CheckExact(name)) return 0;
+        const char *text=PyUnicode_AsUTF8(name);if (!text) return 0;
+        int bootstrap=!strcmp(text,"_frozen_importlib") || !strcmp(text,"_frozen_importlib_external") || !strcmp(text,"importlib._bootstrap") || !strcmp(text,"importlib._bootstrap_external") || !strcmp(text,"encodings") || !strcmp(text,"codecs");
+        if (!bootstrap && (!s->stdlib_names || PySet_Contains(s->stdlib_names,name)!=1)) return 0;
+        PyObject *module=PyDict_GetItemWithError(s->modules,name);
+        return module && PyModule_CheckExact(module) && PyModule_GetDict(module)==globals;
+    }
+    if (!s->trusted_scopes) return 0;
+    PyObject *key=PyLong_FromVoidPtr(globals); if (!key) return 0;
+    int found=PySet_Contains(s->trusted_scopes,key)==1;Py_DECREF(key);return found;
+}
 static PyObject *guard_import(PyObject *self, PyObject *args) {
     (void)self;
     PyObject *name, *globals = Py_None, *locals = Py_None, *fromlist = Py_None;
@@ -120,17 +142,30 @@ static PyObject *guard_import(PyObject *self, PyObject *args) {
      * submitted function's import surface. */
     if (current->timezone_import && !strcmp(text, "time"))
         return Py_NewRef(current->time_module);
-    if (banned_module(text)) return deny("not supported: prohibited dependency");
-    if (!strcmp(text, "sys")) return Py_NewRef(current->sys_facade);
+    int trusted=scope_member(current,globals,current->bootstrap);
+    if (current->bootstrap) {
+        if (control_module(text) || (banned_module(text) && globals!=Py_None && !trusted)) {
+            char message[1200];snprintf(message,sizeof(message),"not supported: prohibited dependency %s during initialization",text);return deny(message);
+        }
+        if (!strcmp(text,"sys") && globals!=Py_None && !trusted) return Py_NewRef(current->sys_facade);
+        PyObject *key=PyUnicode_FromString(text);if (!key) return NULL;
+        int allowed=trusted || globals==Py_None || (current->graph_names && PySet_Contains(current->graph_names,key)==1);
+        Py_DECREF(key);
+        if (!allowed) {char message[1200];snprintf(message,sizeof(message),"not supported: dependency %s not admitted during initialization",text);return deny(message);}
+        return PyObject_CallObject(current->original_import,args);
+    }
+    if (control_module(text) || (!trusted && banned_module(text))) return deny("not supported: prohibited dependency");
+    if (!trusted && !strcmp(text, "sys")) return Py_NewRef(current->sys_facade);
     PyObject *key = PyUnicode_FromString(text);
     if (!key) return NULL;
     int allowed = PySet_Contains(current->allowed, key);
-    if (allowed != 1) { Py_DECREF(key); return deny("not supported: dependency not admitted"); }
+    if (!trusted && allowed != 1) { Py_DECREF(key); return deny("not supported: dependency not admitted"); }
     if (!current->closed) {
         Py_DECREF(key);
         return PyObject_CallObject(current->original_import, args);
     }
-    PyObject *module = PyDict_GetItemWithError(current->loaded, key);
+    PyObject *table=trusted ? current->modules : current->loaded;
+    PyObject *module = PyDict_GetItemWithError(table, key);
     Py_DECREF(key);
     if (!module) return deny("not supported: dependency not preloaded");
     if (fromlist == Py_None || (PyTuple_CheckExact(fromlist) && PyTuple_GET_SIZE(fromlist) == 0)) {
@@ -138,9 +173,17 @@ static PyObject *guard_import(PyObject *self, PyObject *args) {
         if (length != strlen(text)) {
             key = PyUnicode_FromStringAndSize(text, (Py_ssize_t)length);
             if (!key) return NULL;
-            module = PyDict_GetItemWithError(current->loaded, key);
+            module = PyDict_GetItemWithError(table, key);
             Py_DECREF(key);
             if (!module) return deny("not supported: package root not preloaded");
+        }
+    }
+    if (fromlist!=Py_None && PyTuple_CheckExact(fromlist)) {
+        PyObject *namespace=PyModule_CheckExact(module) ? PyModule_GetDict(module) : NULL;
+        for (Py_ssize_t i=0;i<PyTuple_GET_SIZE(fromlist);++i) {
+            PyObject *name=PyTuple_GET_ITEM(fromlist,i);
+            if (!namespace || !PyUnicode_CheckExact(name) || !PyDict_GetItemWithError(namespace,name))
+                return deny("not supported: incomplete admitted import binding");
         }
     }
     return Py_NewRef(module);
@@ -311,12 +354,72 @@ SP_EXPORT int sp_allow(Sp *s, const char *name) {
     Py_DECREF(key);
     return ok;
 }
-SP_EXPORT int sp_preload(Sp *s, const char *name) {
-    if (!sp_allow(s, name)) return 0;
-    PyObject *module = !strcmp(name, "sys") ? Py_NewRef(s->sys_facade) : PyImport_ImportModule(name);
-    if (!module) { PyErr_Clear(); return fail(s, "not supported: dependency initialization failed"); }
-    Py_DECREF(module);
+static PyObject *name_set(const char *names) {
+    PyObject *result=PySet_New(NULL);if (!result) return NULL;
+    const char *start=names;
+    while (*start) {
+        const char *end=strchr(start,'\n');size_t length=end ? (size_t)(end-start) : strlen(start);
+        if (!length || length>1024) {Py_DECREF(result);return NULL;}
+        PyObject *key=PyUnicode_FromStringAndSize(start,(Py_ssize_t)length);
+        if (!key || PySet_Add(result,key)) {Py_XDECREF(key);Py_DECREF(result);return NULL;}
+        Py_DECREF(key);if (!end) break;start=end+1;
+    }
+    return result;
+}
+SP_EXPORT int sp_graph(Sp *s,const char *modules,const char *stdlib) {
+    if (s->sealed || s->closed || s->error[0]) return fail(s,"invalid dependency graph phase");
+    s->graph_names=name_set(modules);s->stdlib_names=name_set(stdlib);
+    if (!s->graph_names || !s->stdlib_names) return fail(s,"invalid dependency graph names");
+    s->bootstrap=1;
+    const char *start=modules;
+    while (*start) {
+        const char *end=strchr(start,'\n');size_t length=end ? (size_t)(end-start) : strlen(start);
+        char name[1025];memcpy(name,start,length);name[length]=0;
+        /* This private startup API imports the already-admitted root directly;
+         * source-level imports still pass through guard_import. */
+        PyObject *module=PyObject_CallFunction(s->original_import,"s",name);
+        if (!module) {s->bootstrap=0;PyErr_Clear();return fail(s,"not supported: dependency initialization failed");}
+        Py_DECREF(module);if (!end) break;start=end+1;
+    }
+    s->bootstrap=0;
     return !s->violation;
+}
+static int public_value(Sp *s,PyObject *value) {
+    if (PyType_Check(value) && PyType_IsSubtype((PyTypeObject *)value,&PyType_Type)) return 0;
+    static const char *names[]={"type","object","__build_class__","__import__","eval","exec","compile","globals","locals","vars","getattr","setattr","delattr","dir","breakpoint","input","open","print",NULL};
+    PyObject *builtins=PyModule_GetDict(s->builtins);
+    for (size_t i=0;names[i];++i) if (value==PyDict_GetItemString(builtins,names[i])) return 0;
+    return 1;
+}
+static int seal_modules(Sp *s) {
+    s->trusted_scopes=PySet_New(NULL);if (!s->trusted_scopes) return 0;
+    Py_ssize_t position=0;PyObject *key,*module;Py_hash_t hash;
+    while (PyDict_Next(s->modules,&position,&key,&module)) if (PyModule_CheckExact(module)) {
+        PyObject *pointer=PyLong_FromVoidPtr(PyModule_GetDict(module));
+        if (!pointer || PySet_Add(s->trusted_scopes,pointer)) {Py_XDECREF(pointer);return 0;}Py_DECREF(pointer);
+    }
+    position=0;
+    while (_PySet_NextEntry(s->allowed,&position,&key,&hash)) {
+        module=PyDict_GetItemWithError(s->modules,key);const char *name=PyUnicode_AsUTF8(key);
+        PyObject *facade=name && !strcmp(name,"sys") ? Py_NewRef(s->sys_facade) : (name ? PyModule_New(name) : NULL);
+        if (!module || !PyModule_CheckExact(module) || !facade || PyDict_SetItem(s->loaded,key,facade)) {Py_XDECREF(facade);return 0;}Py_DECREF(facade);
+    }
+    position=0;
+    while (PyDict_Next(s->loaded,&position,&key,&module)) {
+        if (module==s->sys_facade) continue;
+        PyObject *original=PyDict_GetItemWithError(s->modules,key);PyObject *source=PyModule_GetDict(original),*target=PyModule_GetDict(module);
+        Py_ssize_t field=0;PyObject *name,*value;
+        while (PyDict_Next(source,&field,&name,&value)) {
+            if (!PyUnicode_CheckExact(name)) return 0;
+            const char *text=PyUnicode_AsUTF8(name);if (!text) return 0;if (text[0]=='_' || !public_value(s,value)) continue;
+            if (PyModule_CheckExact(value)) {
+                PyObject *module_name=PyDict_GetItemString(PyModule_GetDict(value),"__name__");
+                value=module_name ? PyDict_GetItemWithError(s->loaded,module_name) : NULL;if (!value) continue;
+            }
+            if (PyDict_SetItem(target,name,value)) return 0;
+        }
+    }
+    return !PyErr_Occurred();
 }
 SP_EXPORT int sp_compile(Sp *s, const char *source, const char *entry) {
     if (s->sealed || s->error[0]) return fail(s, "adapter already sealed or failed");
@@ -358,16 +461,7 @@ SP_EXPORT int sp_seal(Sp *s) {
     if (!s->builtins_base || !s->public_base || !s->modules_base || !s->scope_base || !s->facade_base
         || !s->attributes_base || !s->trace_base || !s->profile_base || !s->code || PyErr_Occurred())
         return fail(s, "cannot capture immutable interpreter baseline");
-    Py_ssize_t position = 0;
-    PyObject *key;
-    Py_hash_t hash;
-    while (_PySet_NextEntry(s->allowed, &position, &key, &hash)) {
-        PyObject *module = PyDict_GetItemWithError(s->modules, key);
-        const char *name = PyUnicode_AsUTF8(key);
-        if (name && !strcmp(name, "sys")) module = s->sys_facade;
-        if (!module || PyDict_SetItem(s->loaded, key, module))
-            return fail(s, "not supported: incomplete preloaded module graph");
-    }
+    if (!seal_modules(s)) return fail(s,"not supported: incomplete preloaded module graph");
     s->closed = 1;
     s->sealed = 1;
     return 1;
