@@ -16,3 +16,7 @@ pub mod source;
 pub mod syntax;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod uri;
+
+// Unwired until trusted, snapshot-bound schema introspection is implemented.
+#[allow(dead_code)]
+pub(crate) mod admission;
