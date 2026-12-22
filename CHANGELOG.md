@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Document the proposed Python-function and SQLite-query execution contracts;
+  neither backend is implemented by this design document.
+
 ## 1.5.1
 
 Correctness fix. Versions 1.0.0 to 1.5.0 could select a candidate that mutates
