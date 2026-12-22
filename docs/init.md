@@ -46,3 +46,9 @@ array/boolean/custom-type contracts need manual editing of the scaffold.
 Before evaluation: review all types, examples, preconditions, mock contracts,
 SQL template/parameters/scales, and add candidate code. Empty candidates are
 intentional. No candidates are invented or trusted by init.
+
+For TS `code_file` scaffolds, direct runtime package imports are checked from the
+source directory and included in `packages`. Missing packages fail with exit 6
+and `package X not found (looked in: <directory>)`, without writing a scaffold.
+This check resolves metadata only; installed initializers are never executed.
+See [relative source context](relative-imports.md).

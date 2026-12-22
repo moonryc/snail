@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Load bounded, read-only relative TS/JS source modules in the existing isolated
+  realm, preserving native namespaces and live bindings. Refuse cycles and
+  side-effecting module initialization; resolve allowlisted packages per importer.
+- Name missing packages and lookup directories in doctor/init. Scaffold direct
+  runtime package imports without executing installed initializers.
+
 - Add named supplemental workloads with independent correctness, timing and
   confidence results. Require a shared qualifying candidate across generated
   inputs and every real input set, using fresh measurements.

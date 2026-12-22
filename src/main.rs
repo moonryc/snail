@@ -119,7 +119,12 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
                 usage.protect_path(source);
             }
             usage.language = Some(lang.name());
-            let scaffold = snail::init::skeleton(*lang, code_file.as_deref(), lines.as_deref())?;
+            let scaffold = snail::init::skeleton_with_repo(
+                *lang,
+                code_file.as_deref(),
+                lines.as_deref(),
+                cli.repo.as_deref(),
+            )?;
             let mut bytes = serde_json::to_vec_pretty(&scaffold)
                 .map_err(|e| Error::internal("serialize scaffold", e))?;
             bytes.push(b'\n');
@@ -141,12 +146,13 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
             return Ok(());
         }
         Some(Commands::Doctor { json }) => {
-            return snail::doctor::run(
+            return snail::doctor::run_with_repo(
                 cli.workdir.as_deref(),
                 cli.pg_url.as_deref(),
                 cli.pg_allow_remote_plaintext,
                 *json,
                 cli.no_usage_log,
+                cli.repo.as_deref(),
             );
         }
         Some(Commands::DoctorPg) => {

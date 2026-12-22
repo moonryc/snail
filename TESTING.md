@@ -371,3 +371,14 @@ shared database-fixture mutex and a missing-URL diagnostic. It could overlap the
 publication fixture and silently count as passing on macOS. It now shares the
 mutex and reports an exact covered exemption. A failing-before runner contract
 checks PostgreSQL environment guards for captured skip diagnostics.
+
+## Relative source contracts
+
+`tests/relative_imports.rs` checks recursive TS/JS imports, default exports,
+native namespaces/live bindings, importer-local package versions, initialization
+refusals and metadata-only doctor/init diagnostics. Use quick mode for execution
+correctness, not precise timing qualification. Seven contracts took 9.30 s warm;
+the first parser-dependency build took 14.43 s (the slowest phase).
+`src/relative_imports.rs` has two parser/purity contracts (under 0.01 s, 5.93 s
+cold test linking). All fixtures are self-contained; no containment probes are
+part of this test class.

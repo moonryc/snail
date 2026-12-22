@@ -512,3 +512,10 @@ upload step fail explicitly.
 For equal 2–5% relative interval half-widths, the conservative 10% floor means
 roughly 13–19% median gain (about 13.5–18.6%), in addition to the absolute floor.
 This is not a separate raised threshold; it follows from comparing bounds.
+
+### Relative source context
+
+Function `code_file` runs inherit the original file's static imports. Relative
+TS/JS sources must stay inside the repository and pass conservative module-purity
+admission; bare package imports need the exact package allowlist. See
+[relative imports](relative-imports.md) for resolution, limits and diagnostics.

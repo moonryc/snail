@@ -49,10 +49,11 @@ const reply = value => write(stringify(value) + '\n');
 const digestText = text => { const h = createHash('sha256'); hashUpdate(h, text); return hashDigest(h, 'hex'); };
 const digest = value => digestText(stringify(value));
 let violation = null, current = null, sequence = 0;
-let script;
+let script, compiledSource;
 try {
   const strip = require('node:module').stripTypeScriptTypes;
-  script = new Script(`${plan.language === 'ts' ? strip(source, {mode:'strip'}) : source}\n;${plan.entry}`, {filename: process.argv[3]});
+  compiledSource = plan.language === 'ts' ? strip(source, {mode:'strip'}) : source;
+  if(!plan.module_context?.module) script = new Script(`${compiledSource}\n;${plan.entry}`, {filename: process.argv[3]});
 } catch (error) {
   reply({unsupported:error.code === 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX', error:`${error.name}: ${error.message}`});
   exit(0);
@@ -244,6 +245,25 @@ const api = runInContext(bootstrap,context)(bridge,stringify({version,platform,e
 try { api.preload(); } catch (e) { reply({ready:false,error:S(e.message)}); exit(0); }
 if (plan.package_discovery) { reply({loaded:parse(api.loaded())}); exit(0); }
 reply({ready:true});
+// Native namespaces and live bindings stay inside the existing realm. Package
+// imports keep the established realm-local CommonJS loader; no host exports or
+// callbacks are introduced into source modules.
+async function moduleEntry() {
+  const data=plan.module_context, cache=new Map();
+  const root=new vm.SourceTextModule(compiledSource+'\n;export {'+plan.entry+' as __entry};',{context,identifier:data.root});
+  await root.link((name,from)=> {
+    const target=data.imports[from.identifier]?.[name];
+    if(target?.kind!=='relative') throw new E('module is not in the admitted import graph: '+name);
+    if(!cache.has(target.id)) {
+      const item=data.modules[target.id];
+      if(!item) throw new E('relative module missing from source snapshot');
+      cache.set(target.id,new vm.SourceTextModule(item.source,{context,identifier:target.id}));
+    }
+    return cache.get(target.id);
+  });
+  await root.evaluate({timeout:500});
+  return root.namespace.__entry;
+}
 let fn = null;
 const numberEdges = [0,-0,NaN,Infinity,-Infinity,1,-1,N.MAX_SAFE_INTEGER,N.MIN_SAFE_INTEGER,2**53,0.1,-0.1,0.5,-0.5,2**31,-(2**31),(2**31)-1,-(2**31)-1];
 const numberDomains = {any:numberEdges,finite:[],integer:[]};
@@ -553,7 +573,7 @@ async function diagnosticInvoke(args) { if(diagnosticName && currentCase!==diagn
 function progress(name,size_index=null) {currentCase=name;reply({nonce:activeRequest.nonce,op:'progress',case:name,size_index});}
 async function check() {
   recordUniqueProbes=true;
-  if(!fn) fn=runScript(script,context,{timeout:500});
+  if(!fn) fn=plan.module_context?.module?await moduleEntry():runScript(script,context,{timeout:500});
   if(typeof fn !== 'function') throw new E('entry must be a function');
   const checks=[];
   const zones=['UTC','America/New_York'];

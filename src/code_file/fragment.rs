@@ -22,6 +22,10 @@ fn invalid() -> Error {
     )
 }
 impl Fragment {
+    pub fn is_method(&self) -> bool {
+        self.method.is_some()
+    }
+
     pub fn parse(source: &str, prefix: &str, entry: Option<&str>) -> Result<Self, Error> {
         let masked = mask_js(source).ok_or_else(invalid)?;
         let mut inner = masked.trim_start();

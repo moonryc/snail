@@ -37,6 +37,16 @@ pub fn run(
     json_output: bool,
     no_usage: bool,
 ) -> Result<(), Error> {
+    run_with_repo(workdir, pg_url, allow_remote, json_output, no_usage, None)
+}
+pub fn run_with_repo(
+    workdir: Option<&Path>,
+    pg_url: Option<&str>,
+    allow_remote: bool,
+    json_output: bool,
+    no_usage: bool,
+    repo: Option<&Path>,
+) -> Result<(), Error> {
     let temporary = if workdir.is_none() {
         let base = std::env::temp_dir();
         let path = (0..100)
@@ -50,6 +60,32 @@ pub fn run(
     let root = workdir.unwrap_or_else(|| &temporary.as_ref().unwrap().0);
     let workspace = crate::report::Workspace::create(root);
     let mut checks = Vec::new();
+    if let Some(repo) = repo {
+        match crate::packages::declared(repo)
+            .and_then(|names| crate::packages::presence(repo, &names))
+        {
+            Ok(missing) if missing.is_empty() => checks.push(check(
+                "packages",
+                true,
+                "declared dependencies resolve (metadata only)",
+            )),
+            Ok(missing) => {
+                for detail in missing {
+                    checks.push(Check {
+                        check: "packages",
+                        status: "failed",
+                        detail,
+                    });
+                }
+            }
+            Err(error) => checks.push(Check {
+                check: "packages",
+                status: "failed",
+                detail: error.to_string(),
+            }),
+        }
+    }
+
     let writable = workspace.as_ref().is_ok_and(|w| {
         let path = w
             .root()
