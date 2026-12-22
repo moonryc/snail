@@ -6,10 +6,14 @@
 //! only after installing and verifying the documented per-worker capabilities.
 
 use super::snapshot::OwnedSnapshot;
+use std::marker::PhantomData;
+use std::rc::Rc;
 
 pub struct Ready<'a> {
     snapshot: &'a OwnedSnapshot,
     _private: (),
+    // A future thread-scoped boundary must not be transferable to another thread.
+    _not_send_or_sync: PhantomData<Rc<()>>,
 }
 
 impl<'a> Ready<'a> {
