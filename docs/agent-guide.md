@@ -29,7 +29,28 @@ Full docs: [Quick start](../README.md), [manifest](manifest.md), [SQL](sql.md), 
 More: [exit codes](exit-codes.md), [execution and limits](execution.md), [reports](report.md), [cache](cache.md), [adoption](adoption.md).
 
 ## When to use
-Run snail on performance-sensitive TS/JS/SQL you write or change: loops over large data, large or frequent queries, and code a review flagged as slow. Also run it when the owner asks for speed. Skip it for other code.
+Run snail on performance-sensitive TS/JS, Python or SQL you write or change: loops over large data, large or frequent queries, and code a review flagged as slow. Also run it when the owner asks for speed. Skip it for other code.
+
+### Python example
+
+Name the interpreter in the manifest (a CPython 3.12 executable or a venv made from it), then check it once with
+`snail doctor --interpreter PATH --json`.
+
+```json
+{
+  "version": 1,
+  "language": "python",
+  "original": {"code": "def total(xs: 'list[int]'):\n    out = 0\n    for x in xs:\n        out = out + x * x\n    return out\n", "entry": "total"},
+  "candidates": [{"id": "gen", "source": "agent", "code": "def total(xs: 'list[int]'):\n    return sum(x * x for x in xs)\n"}],
+  "inputs": {"cases": [{"args": [[1, 2, 3]]}, {"args": [[]]}],
+             "types": [{"type": "array", "items": {"type": "number", "domain": "integer"}}],
+             "generated_sizes": [10, 100, 1000]},
+  "python": {"interpreter": "./.venv/bin/python3"}
+}
+```
+
+Run it with `snail --workdir DIR < manifest.json`. snail keeps the original when no candidate is clearly faster;
+here the generator expression is not, so the loop is printed.
 
 ## Input limits
 
