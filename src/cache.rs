@@ -85,17 +85,21 @@ pub fn keys(parsed: &ParsedManifest, runtime: &str, data: Option<&str>, mode: Mo
     let m = &parsed.manifest;
     // Hash shared, potentially MiB-sized input material once, not once per
     // variant. This keeps key construction within the same quick wall budget.
+    let mut context = json!({
+        "tool":env!("CARGO_PKG_VERSION"), "language":m.language, "runtime":runtime,
+        "entry":m.original.entry, "baseline":hash(m.original.code.as_bytes()),
+        "inputs":m.inputs, "seed":parsed.generation_seed, "mocks":m.mocks,
+        "thresholds":[m.thresholds.min_relative_gain,m.thresholds.min_absolute_gain_us],
+        "mode":mode, "postgres":m.postgres, "data":data,
+        "repo":m.repo, "known_fixes":m.known_fixes,
+        "imports":m.imports, "packages":m.packages, "resolved_packages":parsed.resolved_packages.provenance
+    });
+    if let Some(python) = &m.python {
+        context["python"] = serde_json::to_value(python).expect("serializable Python options");
+    }
     let common = hash(
-        &crate::json_input::canonical(&json!({
-            "tool":env!("CARGO_PKG_VERSION"), "language":m.language, "runtime":runtime,
-            "entry":m.original.entry, "baseline":hash(m.original.code.as_bytes()),
-            "inputs":m.inputs, "seed":parsed.generation_seed, "mocks":m.mocks,
-            "thresholds":[m.thresholds.min_relative_gain,m.thresholds.min_absolute_gain_us],
-            "mode":mode, "postgres":m.postgres, "data":data,
-            "repo":m.repo, "known_fixes":m.known_fixes,
-            "imports":m.imports, "packages":m.packages, "resolved_packages":parsed.resolved_packages.provenance
-        }),m.language=="python")
-        .expect("serializable cache context"),
+        &crate::json_input::canonical(&context, m.language == "python")
+            .expect("serializable cache context"),
     );
     std::iter::once((&m.original.code, false))
         .chain(m.candidates.iter().map(|c| (&c.code, c.sql_pack)))

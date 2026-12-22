@@ -584,3 +584,9 @@ last-value-wins configuration, selected-prefix retention and stale configuration
 refusal. Focused1/1,0.66 s and1/1,0.44 s; related metadata/admission9/9,
 0.73 s. Compilation1.74 s,0.09 s,0.10 s. Configuration identity hashes exact
 UTF-8 bytes, including newline spelling; the bound is64 KiB of bytes.
+
+Optional Python interpreter settings have a dedicated strict type. Cache context
+includes them only when present. The independent historical cache/hash reference
+remains unchanged:1/1,0.01 s (compile4.00 s). Related manifest contracts18/18,
+0.05 s (compile0.10 s). Source-based relative interpreter paths are rebased to the
+manifest directory without rewriting its raw identity material.

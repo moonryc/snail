@@ -13,6 +13,7 @@ pub struct Manifest {
     #[serde(default)]
     pub known_fixes: crate::known_fixes::Options,
     pub postgres: Option<crate::sql::PostgresOptions>,
+    pub python: Option<crate::python::Options>,
     pub version: u32,
     pub language: String,
     pub runtime: Option<Runtime>,
@@ -334,9 +335,15 @@ pub fn parse(input: &[u8]) -> Result<ParsedManifest, Error> {
 pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedManifest, Error> {
     let mut value = crate::json_input::parse(input)?;
     let code_files = crate::code_file::resolve(&mut value, base)?;
-    let manifest: Manifest = serde_json::from_value(value.clone())
+    let mut manifest: Manifest = serde_json::from_value(value.clone())
         .map_err(|e| Error::invalid(format!("invalid manifest: {e}")))?;
     manifest.validate()?;
+    if let Some(python) = &mut manifest.python
+        && python.interpreter.is_relative()
+        && python.interpreter.components().count() > 1
+    {
+        python.interpreter = base.join(&python.interpreter);
+    }
     // Hash explicit fields, not defaults added by deserialization. Configuration
     // is canonical; Python literal dictionary order is part of the input.
     let hash_value = if code_files.is_empty() {
@@ -369,6 +376,14 @@ pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedMan
 impl Manifest {
     pub fn validate(&self) -> Result<(), Error> {
         crate::workload::validate(&self.workload)?;
+        if let Some(python) = &self.python {
+            if self.language != "python" {
+                return Err(Error::invalid("python options require language:python"));
+            }
+            if python.interpreter.as_os_str().is_empty() {
+                return Err(Error::invalid("python.interpreter must not be empty"));
+            }
+        }
         crate::readonly_links::validate_paths(&self.link_readonly)?;
         if self.language == "sql" && !self.link_readonly.is_empty() {
             return Err(Error::invalid(
