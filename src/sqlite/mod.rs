@@ -1,3 +1,4 @@
 //! Foundations for a future SQLite backend. This module does not enable execution.
 
 pub mod parameters;
+pub mod syntax;
