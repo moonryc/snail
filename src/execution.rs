@@ -1439,6 +1439,10 @@ pub fn evaluate_cached<'a>(
             break;
         }
         for size_index in 0..size_count {
+            if Instant::now() >= sampling_deadline {
+                budget_capped = true;
+                break 'sampling;
+            }
             if let Some(batch) = workload_batch {
                 iterations[size_index] = batch.iterations(iterations[size_index]);
             }
@@ -1448,8 +1452,11 @@ pub fn evaluate_cached<'a>(
                 "{}, variant original, size index {size_index}, case batch:{round} oracle",
                 if round < 2 { "calibration" } else { "timing" }
             );
+            // The soft cutoff stops new work. Finish admitted protocol exchanges
+            // within the unchanged hard deadline, avoiding a late reply poisoning
+            // the reserved post-timing checks.
             let expected = match workers[0].as_mut().ok_or("baseline worker unavailable".to_owned()).and_then(|w| {
-                w.request(json!({"op":"oracle","index":size_index,"batch":round,"count":iterations[size_index]}),sampling_deadline)
+                w.request(json!({"op":"oracle","index":size_index,"batch":round,"count":iterations[size_index]}),deadline)
             }) {
                 Ok(value) => value["hashes"].as_array().unwrap().clone(),
                 Err(reason) => {
@@ -1477,7 +1484,7 @@ pub fn evaluate_cached<'a>(
                     continue;
                 }
                 if let Some(worker) = &mut workers[index] {
-                    match sample_batch(worker, size_index, round, &expected, sampling_deadline)
+                    match sample_batch(worker, size_index, round, &expected, deadline)
                         .map_err(|reason| format!("{sampling_location}: {reason}"))
                     {
                         Ok((us, wall_per_call)) => {
@@ -1629,8 +1636,9 @@ pub fn evaluate_cached<'a>(
             let mut previous_pair = Duration::ZERO;
             let mut confirmation_budget = false;
             for round in 0..rounds {
-                if sampling_deadline.saturating_duration_since(Instant::now())
-                    < previous_pair.mul_f64(1.4)
+                if Instant::now() >= sampling_deadline
+                    || sampling_deadline.saturating_duration_since(Instant::now())
+                        < previous_pair.mul_f64(1.4)
                 {
                     confirmation_budget = true;
                     break;
@@ -1639,7 +1647,7 @@ pub fn evaluate_cached<'a>(
                 let batch = 100_000 + index * (selection::MAX_PRECISE_ROUNDS + 2) + round;
                 let mut pair_times = [0.0_f64; 2];
                 let mut slowest_wall = 0.0_f64;
-                let expected=workers[0].as_mut().unwrap().request(json!({"op":"oracle","index":size_index,"batch":batch,"count":iterations[size_index]}),sampling_deadline).map_err(|e|(0,e))?["hashes"].as_array().unwrap().clone();
+                let expected=workers[0].as_mut().unwrap().request(json!({"op":"oracle","index":size_index,"batch":batch,"count":iterations[size_index]}),deadline).map_err(|e|(0,e))?["hashes"].as_array().unwrap().clone();
                 let order = if round % 2 == 0 {
                     [0, index]
                 } else {
@@ -1651,7 +1659,7 @@ pub fn evaluate_cached<'a>(
                         size_index,
                         batch,
                         &expected,
-                        sampling_deadline,
+                        deadline,
                     )
                     .map_err(|e| (i, e))?;
                     pair_times[usize::from(i != 0)] = time;

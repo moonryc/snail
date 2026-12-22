@@ -112,3 +112,21 @@ fn mutation_during_timed_calls_is_checked() {
             > 0
     );
 }
+
+#[test]
+fn owned_mock_argument_state_is_compared() {
+    let root = tempfile::tempdir().unwrap();
+    let mut input = plan(
+        json!({"code":"function f(x, load) { return x; }","entry":"f"}),
+        "function f(x, load) { load.note=1; return x; }",
+    );
+    input["mocks"] = json!([{"name":"load","returns":0}]);
+    let report = run(root.path(), &input);
+    assert_eq!(report["candidates"][0]["status"], "failed");
+    assert!(
+        report["candidates"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("mutates its arguments differently")
+    );
+}

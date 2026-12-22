@@ -145,7 +145,10 @@ equivalent mutation by both variants is allowed. Pre-call identity anchors detec
 replacement of input nodes by equal-looking copies. The joint argument/result
 graph preserves shared references and return-to-input aliasing: returning an
 input is not equivalent to returning its copy. Input preparation and all graph
-encoding/comparison stay outside the call's clock.
+encoding/comparison stay outside the call's clock. Argument graphs are hashed
+in bounded chunks rather than materialized as another input-sized tree. The
+only admitted function arguments are the tool-owned mock spies; their identity,
+slot and own-property state are included.
 
 For argument graphs, own-property order, data descriptors, nonenumerable/extra
 properties, extensibility, Date state and supported prototype kinds are included.
