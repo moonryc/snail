@@ -1,6 +1,7 @@
 # Trusted, metadata-only parser. This process never executes submitted source.
 import ast
 import builtins
+import codecs
 import copy
 import io
 import json
@@ -166,13 +167,20 @@ def dedent_tokens(source, indent):
                    for index, line in enumerate(source.splitlines(keepends=True), 1))
 
 
+def utf8_source(text):
+    encoding, _ = tokenize.detect_encoding(io.BytesIO(text.encode('utf-8')).readline)
+    if codecs.lookup(encoding).name not in {'utf-8', 'utf-8-sig'}:
+        refuse('source encoding must be UTF-8')
+    return text[1:] if text.startswith('\ufeff') else text
+
+
 def analyze(request):
     source = request['source']
     if len(source.encode()) > 256 * 1024:
         refuse('declaration exceeds 256 KiB')
     # File selection is parsed in its original context, never by dedenting a
     # string literal or by executing the surrounding module/class body.
-    full = request.get('file', source)
+    full = utf8_source(request.get('file', source))
     tree = ast.parse(full, filename='<source>')
     start, end = request.get('start', 1), request.get('end', len(full.splitlines()))
     matches = []
@@ -390,7 +398,7 @@ def restore(request):
 
 
 def dependency(request):
-    source = request['module_source']
+    source = utf8_source(request['module_source'])
     if len(source.encode('utf-8')) > 8 * 1024 * 1024:
         refuse('dependency source exceeds 8 MiB')
     tree = ast.parse(source, type_comments=True)

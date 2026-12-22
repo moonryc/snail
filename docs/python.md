@@ -36,6 +36,8 @@ annotations; bare annotations such as `int` or `list[int]` are refused.
 
 ## Source and dependencies
 
+Source files and dependency snapshots must use UTF-8; conflicting encoding
+declarations are refused, and a UTF-8 byte-order marker is supported.
 Source-range selection uses AST/token positions to identify one complete
 function or method and attached decorators. Only synchronous functions and
 methods with an unused receiver are supported; only the builtin `staticmethod`

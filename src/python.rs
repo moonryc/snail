@@ -759,4 +759,35 @@ mod tests {
                 .is_err()
         );
     }
+    #[test]
+    fn source_encoding_declarations_must_agree_with_utf8_snapshots() {
+        let metadata = runtime();
+        let source = "# coding: latin-1\ndef f(xs):\n    return 'caf\u{e9}'\n";
+        let error = metadata
+            .analyze_range(source, 2, 3, Some("f"), &[])
+            .expect_err("non-UTF8 source encoding was admitted");
+        assert_eq!(error.code, ExitCode::Unsupported);
+        assert!(error.to_string().contains("UTF-8"));
+        let error = metadata
+            .analyze_dependency(source, false)
+            .expect_err("non-UTF8 dependency encoding was admitted");
+        assert_eq!(error.code, ExitCode::Unsupported);
+        assert!(error.to_string().contains("UTF-8"));
+        for source in [
+            "# coding: utf-8\ndef f(xs):\n    return 'caf\u{e9}'\n",
+            "\u{feff}def f(xs):\n    return 'caf\u{e9}'\n",
+        ] {
+            let start = if source.starts_with('#') { 2 } else { 1 };
+            let declaration = metadata
+                .analyze_range(source, start, source.lines().count(), Some("f"), &[])
+                .unwrap();
+            assert!(declaration.code.contains("caf\u{e9}"));
+            assert!(
+                metadata
+                    .analyze_dependency(source, false)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
 }
