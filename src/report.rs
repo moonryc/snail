@@ -158,6 +158,13 @@ pub struct RuntimeVersions<'a> {
 }
 
 impl<'a> Report<'a> {
+    pub fn validate_runtime_sources(&self) -> Result<(), Error> {
+        #[cfg(snail_python_native)]
+        if let Some(info) = &self.python {
+            crate::python::dependencies::verify_originals(info)?;
+        }
+        Ok(())
+    }
     pub(crate) fn refresh_timing_sources(&mut self, cache: &crate::cache::Session) {
         for (offset, c) in self.candidates.iter_mut().enumerate() {
             c.timings = if !cache.hit(offset + 1) {

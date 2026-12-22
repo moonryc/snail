@@ -139,3 +139,57 @@ fn source_standard_library_imports_are_prepared_before_calls() {
     );
     passed(&output, &report);
 }
+
+#[test]
+fn package_exception_owner_is_not_the_same_as_a_builtin_name() {
+    let _serial = EXECUTION.lock().unwrap_or_else(|error| error.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let interpreter = environment(root.path(), &runtime());
+    std::fs::write(
+        root.path()
+            .join("environment/lib/python3.12/site-packages/example_tools/__init__.py"),
+        "class ValueError(Exception):\n    pass\ndef fail(xs):\n    if not xs or xs[0] == 1:\n        raise ValueError('sample')\n    return len(xs)\n",
+    )
+    .unwrap();
+    let (output, report) = run(
+        root.path(),
+        &interpreter,
+        &["example-tools"],
+        "def f(xs):\n    from example_tools import fail\n    return fail(xs)\n",
+        "def f(xs):\n    if not xs or xs[0] == 1:\n        raise ValueError('sample')\n    return len(xs)\n",
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        report["candidates"][0]["status"],
+        "failed",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        report["candidates"][0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("mismatch")),
+        "{}",
+        report["decision"]
+    );
+}
+
+#[test]
+fn matching_package_exception_classes_remain_comparable() {
+    let _serial = EXECUTION.lock().unwrap_or_else(|error| error.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let interpreter = environment(root.path(), &runtime());
+    std::fs::write(root.path().join("environment/lib/python3.12/site-packages/example_tools/__init__.py"),"class ExampleError(Exception):\n    pass\ndef evaluate(xs):\n    if not xs or xs[0] == 1:\n        raise ExampleError('sample')\n    return len(xs)\n").unwrap();
+    let (output, report) = run(
+        root.path(),
+        &interpreter,
+        &["example-tools"],
+        "def f(xs):\n    from example_tools import evaluate\n    return evaluate(xs)\n",
+        "def f(xs):\n    import example_tools\n    return example_tools.evaluate(xs)\n",
+    );
+    passed(&output, &report);
+}

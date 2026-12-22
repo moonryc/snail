@@ -314,6 +314,7 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
             );
         }
     }
+    report.validate_runtime_sources()?;
     let mut report_document = serde_json::to_vec_pretty(&report)
         .map_err(|e| Error::internal("cannot serialize report", e))?;
     report_document.push(b'\n');

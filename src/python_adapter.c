@@ -19,7 +19,7 @@ typedef struct {
     PyObject *builtins_base, *public_base, *modules_base, *scope_base, *facade_base;
     PyObject *defaults, *kwdefaults, *kwdefaults_base, *attributes, *attributes_base;
     PyObject *annotations, *annotations_base, *code;
-    PyObject *trace_base, *profile_base, *exception_types;
+    PyObject *trace_base, *profile_base, *exception_types, *exception_names, *exception_metadata;
     Py_tracefunc trace_function_base, profile_function_base;
     PyObject *trace_object_base, *profile_object_base;
     long threshold_base[3];
@@ -243,6 +243,33 @@ static int scalar_state(Sp *s, int *enabled, long threshold[3], Py_ssize_t *froz
     Py_XDECREF(a); Py_XDECREF(b); Py_XDECREF(c); Py_XDECREF(d);
     return ok;
 }
+/* Read exact type storage, never a candidate-controlled class attribute hook. */
+static int pin_exception(Sp *s,PyObject *value,const char *module,int require_owner) {
+    if (!PyType_Check(value) || !PyType_IsSubtype((PyTypeObject *)value,(PyTypeObject *)PyExc_BaseException)) return 1;
+    if (require_owner) {
+        PyObject *namespace=PyType_GetDict((PyTypeObject *)value);
+        if (!namespace || !PyDict_CheckExact(namespace)) return 0;
+        PyObject *owner=PyDict_GetItemString(namespace,"__module__");
+        PyObject *expected=PyUnicode_FromString(module);if (!expected) return 0;
+        int same=owner && PyUnicode_CheckExact(owner) && PyUnicode_Compare(owner,expected)==0;
+        Py_DECREF(expected);if (!same) return !PyErr_Occurred();
+    }
+    PyObject *key=PyLong_FromVoidPtr(value);if (!key) return 0;
+    if (PyDict_Contains(s->exception_names,key)==1) {Py_DECREF(key);return 1;}
+    PyObject *qualname=PyType_GetQualName((PyTypeObject *)value);
+    PyObject *name=qualname && PyUnicode_CheckExact(qualname) && PyUnicode_GetLength(qualname)<=1024 ? PyUnicode_FromFormat("%s.%U",module,qualname) : NULL;
+    Py_XDECREF(qualname);
+    Py_ssize_t length=0;const char *text=name ? PyUnicode_AsUTF8AndSize(name,&length) : NULL;
+    int okay=text && !memchr(text,0,(size_t)length) && PyList_Append(s->exception_types,value)==0 && PyDict_SetItem(s->exception_names,key,name)==0;
+    if (okay && PyType_HasFeature((PyTypeObject *)value,Py_TPFLAGS_HEAPTYPE)) {
+        PyTypeObject *type=(PyTypeObject *)value;PyObject *namespace=PyType_GetDict(type);
+        PyObject *owner=namespace ? PyDict_GetItemString(namespace,"__module__") : NULL;
+        PyObject *qual=((PyHeapTypeObject *)type)->ht_qualname;
+        PyObject *record=PyTuple_Pack(5,value,owner ? owner : Py_None,qual ? qual : Py_None,type->tp_mro ? type->tp_mro : Py_None,type->tp_bases ? type->tp_bases : Py_None);
+        okay=record && PyList_Append(s->exception_metadata,record)==0;Py_XDECREF(record);
+    }
+    Py_XDECREF(name);Py_DECREF(key);return okay;
+}
 SP_EXPORT Sp *sp_create(const char *program, const char *home, const char *stdlib,
                        const char *prefix, const char *base_program,
                        const char *const *paths, size_t path_count, uint64_t seed) {
@@ -301,9 +328,11 @@ SP_EXPORT Sp *sp_create(const char *program, const char *home, const char *stdli
     s->public_builtins = PyDict_New(); s->sys_facade = PyModule_New("sys");
     s->sys_calls = PyDict_New(); s->allowed = PySet_New(NULL); s->loaded = PyDict_New();
     s->exception_types = PyList_New(0);
+    s->exception_names = PyDict_New();
+    s->exception_metadata = PyList_New(0);
     if (!s->sys || !s->builtins || !s->gc_enabled || !s->gc_threshold || !s->gc_frozen || !s->perf
         || !s->get_switch || !s->get_trace || !s->get_profile || !s->tzset || !s->time_module || !s->public_builtins || !s->sys_facade
-        || !s->sys_calls || !s->allowed || !s->loaded || !s->exception_types)
+        || !s->sys_calls || !s->allowed || !s->loaded || !s->exception_types || !s->exception_names || !s->exception_metadata)
         { fail(s, "cannot initialize private runtime controls"); return s; }
     PyObject *builtins = PyModule_GetDict(s->builtins);
     s->original_import = Py_NewRef(PyDict_GetItemString(builtins, "__import__"));
@@ -320,7 +349,7 @@ SP_EXPORT Sp *sp_create(const char *program, const char *home, const char *stdli
     PyObject *key, *value;
     while (PyDict_Next(builtins, &position, &key, &value)) {
         if (PyType_Check(value) && PyType_IsSubtype((PyTypeObject *)value, (PyTypeObject *)PyExc_BaseException)) {
-            if (PyList_Append(s->exception_types, value) || PyDict_SetItem(s->public_builtins, key, value))
+            if (!pin_exception(s,value,"builtins",0) || PyDict_SetItem(s->public_builtins, key, value))
                 { fail(s, "cannot pin builtin exception identities"); return s; }
         }
     }
@@ -385,7 +414,7 @@ SP_EXPORT int sp_graph(Sp *s,const char *modules,const char *stdlib) {
     return !s->violation;
 }
 static int public_value(Sp *s,PyObject *value) {
-    if (PyType_Check(value) && PyType_IsSubtype((PyTypeObject *)value,&PyType_Type)) return 0;
+    if (PyType_Check(value) && (Py_TYPE(value)!=&PyType_Type || PyType_IsSubtype((PyTypeObject *)value,&PyType_Type))) return 0;
     static const char *names[]={"type","object","__build_class__","__import__","eval","exec","compile","globals","locals","vars","getattr","setattr","delattr","dir","breakpoint","input","open","print",NULL};
     PyObject *builtins=PyModule_GetDict(s->builtins);
     for (size_t i=0;names[i];++i) if (value==PyDict_GetItemString(builtins,names[i])) return 0;
@@ -397,6 +426,12 @@ static int seal_modules(Sp *s) {
     while (PyDict_Next(s->modules,&position,&key,&module)) if (PyModule_CheckExact(module)) {
         PyObject *pointer=PyLong_FromVoidPtr(PyModule_GetDict(module));
         if (!pointer || PySet_Add(s->trusted_scopes,pointer)) {Py_XDECREF(pointer);return 0;}Py_DECREF(pointer);
+        if (s->graph_names && PySet_Contains(s->graph_names,key)==1) {
+            const char *owner=PyUnicode_CheckExact(key) ? PyUnicode_AsUTF8(key) : NULL;
+            if (!owner) return 0;
+            Py_ssize_t item=0;PyObject *name,*value;
+            while (PyDict_Next(PyModule_GetDict(module),&item,&name,&value)) if (!pin_exception(s,value,owner,1)) return 0;
+        }
     }
     position=0;
     while (_PySet_NextEntry(s->allowed,&position,&key,&hash)) {
@@ -468,6 +503,14 @@ SP_EXPORT int sp_seal(Sp *s) {
 }
 SP_EXPORT int sp_validate(Sp *s) {
     if (!s->sealed || s->error[0] || s->violation) return fail(s, "interpreter policy violation");
+    for (Py_ssize_t i=0;i<PyList_GET_SIZE(s->exception_metadata);++i) {
+        PyObject *record=PyList_GET_ITEM(s->exception_metadata,i);PyTypeObject *type=(PyTypeObject *)PyTuple_GET_ITEM(record,0);
+        PyObject *namespace=PyType_GetDict(type);PyObject *owner=namespace ? PyDict_GetItemString(namespace,"__module__") : NULL;
+        PyObject *qual=((PyHeapTypeObject *)type)->ht_qualname;
+        if ((owner ? owner : Py_None)!=PyTuple_GET_ITEM(record,1) || (qual ? qual : Py_None)!=PyTuple_GET_ITEM(record,2)
+            || (type->tp_mro ? type->tp_mro : Py_None)!=PyTuple_GET_ITEM(record,3) || (type->tp_bases ? type->tp_bases : Py_None)!=PyTuple_GET_ITEM(record,4))
+            return fail(s,"Python exception class identity changed");
+    }
     int enabled; long threshold[3]; Py_ssize_t frozen; double interval;
     mach_msg_type_number_t count;
     if (!scalar_state(s, &enabled, threshold, &frozen, &interval) || !threads(&count))
@@ -545,7 +588,7 @@ SP_EXPORT int sp_invoke(Sp *s, PyObject *args) {
         for (Py_ssize_t i = 0; i < PyList_GET_SIZE(s->exception_types); ++i)
             if (PyList_GET_ITEM(s->exception_types, i) == s->exception_type) { pinned = 1; break; }
         if (!pinned) return fail(s, "not supported: exception class identity");
-        if (s->exception_type == PyExc_RecursionError || s->exception_type == PyExc_MemoryError)
+        if (PyType_IsSubtype((PyTypeObject *)s->exception_type,(PyTypeObject *)PyExc_RecursionError) || PyType_IsSubtype((PyTypeObject *)s->exception_type,(PyTypeObject *)PyExc_MemoryError))
             return fail(s, "Python invocation exceeded an interpreter resource limit");
         if (!s->exception_value || Py_TYPE(s->exception_value) != (PyTypeObject *)s->exception_type)
             return fail(s, "not supported: exception value");
@@ -559,7 +602,10 @@ SP_EXPORT uint64_t sp_elapsed_ns(Sp *s) { return s->elapsed_ns; }
 SP_EXPORT int sp_raised(Sp *s) { return s->result == NULL; }
 SP_EXPORT PyObject *sp_result(Sp *s) { return Py_XNewRef(s->result ? s->result : s->exception_args); }
 SP_EXPORT const char *sp_exception_name(Sp *s) {
-    return s->exception_type ? ((PyTypeObject *)s->exception_type)->tp_name : NULL;
+    if (!s->exception_type) return NULL;
+    PyObject *key=PyLong_FromVoidPtr(s->exception_type);if (!key) return NULL;
+    PyObject *name=PyDict_GetItemWithError(s->exception_names,key);Py_DECREF(key);
+    return name && PyUnicode_CheckExact(name) ? PyUnicode_AsUTF8(name) : NULL;
 }
 SP_EXPORT int sp_collect(Sp *s) {
     if (!sp_validate(s)) return 0;

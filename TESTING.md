@@ -658,3 +658,17 @@ failed0/1 in0.19 s (compile4.94 s); restored metadata/admission passed10/10 in
 (compile2.15 s), no ignored/skipped tests. Startup keeps the full, already-pinned
 bootstrap codec package instead of shadowing it with a partial snapshot. Installed
 sources/resources use bounded owned snapshots, and source imports remain guarded.
+
+Python dependency outcomes retain exception class ownership as well as qualified
+names. The module-name-removal counterexample falsely admitted the wrong candidate
+and failed0/1 in6.98 s (compile2.74 s); restored controls pass4/4 in25.66 s
+(compile2.50 s). Matching package exceptions remain comparable. Class metadata
+and bases are pinned without attribute hooks; resource-error subclasses cannot
+qualify. Use the3.12 type-dictionary API for managed static builtin types.
+Original source/runtime hashes are checked before result emission. Its no-op
+counterexample failed0/1 in<0.01 s (compile3.08 s); restored1/1 in0.01 s.
+Runtime inventory keys are canonical, while selected-environment identity retains
+its explicit configuration paths. Related checks: metadata10/10,3.09 s; native
+bridge13 fixtures in1/1,7.11 s; CLI7/7,71.96 s; restored owner proof1/1,6.87 s.
+All counts exclude filtered tests and contain no ignored/skipped cases. Startup
+and isolated CLI execution remain the dominant steps; no timing-policy changes.

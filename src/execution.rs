@@ -1270,6 +1270,8 @@ fn prepare_python(
     let directory = RunDirectory::create(workspace.root())?;
     let root = &directory.0;
     let adapter = native::extract(root)?;
+    let adapter = std::fs::canonicalize(&adapter)
+        .map_err(|error| Error::internal("resolve Python adapter", error))?;
     let _loaded = native::Loaded::open(&metadata, &adapter)?;
     let mut inventory = Inventory::runtime(&metadata)?;
     inventory.add_file(&adapter)?;
@@ -1648,6 +1650,7 @@ pub fn evaluate_cached<'a>(
                 if let Some(details) = &mut report.execution {
                     details.total_wall_ms = start.elapsed().as_secs_f64() * 1000.0;
                 }
+                report.validate_runtime_sources()?;
                 return Ok(report);
             }
             Err(reason) => {
@@ -1693,6 +1696,7 @@ pub fn evaluate_cached<'a>(
             candidate.reason = Some(reason.into());
             candidate.not_selected_reason = Some(reason.into());
         }
+        report.validate_runtime_sources()?;
         return Ok(report);
     }
     for index in 1..workers.len() {
@@ -2286,6 +2290,7 @@ pub fn evaluate_cached<'a>(
         if let Some(details) = &mut report.execution {
             details.total_wall_ms = start.elapsed().as_secs_f64() * 1000.0;
         }
+        report.validate_runtime_sources()?;
         return Ok(report);
     }
     fn measurements(
@@ -2477,6 +2482,7 @@ pub fn evaluate_cached<'a>(
         details.total_wall_ms = start.elapsed().as_secs_f64() * 1000.0;
     }
     report.refresh_timing_sources(&cache);
+    report.validate_runtime_sources()?;
     cache.store(&report);
     Ok(report)
 }

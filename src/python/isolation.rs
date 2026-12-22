@@ -35,7 +35,7 @@ pub(crate) struct Inventory {
 impl Inventory {
     pub(crate) fn runtime(metadata: &Metadata) -> Result<Self, Error> {
         let mut inventory = Self {
-            files: metadata.file_hashes.clone(),
+            files: BTreeMap::new(),
             directories: BTreeSet::new(),
             executable_files: metadata
                 .native
@@ -44,6 +44,16 @@ impl Inventory {
                 .chain([metadata.library.clone()])
                 .collect(),
         };
+        for (path, expected) in &metadata.file_hashes {
+            let path = path
+                .canonicalize()
+                .map_err(|error| Error::internal("resolve Python runtime inventory", error))?;
+            if let Some(previous) = inventory.files.insert(path, expected.clone())
+                && previous != *expected
+            {
+                return Err(Error::invalid("ambiguous Python runtime file identity"));
+            }
+        }
         for name in [
             "_collections_abc.py",
             "abc.py",

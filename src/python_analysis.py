@@ -332,9 +332,9 @@ def dependency(request):
         refuse('dependency source exceeds 8 MiB')
     tree = ast.parse(source, type_comments=True)
     if not request.get('trusted_stdlib', False):
-        package_denied = DENIED | {'ABCMeta', 'EnumMeta', 'EnumType', 'modules', 'meta_path', 'path_hooks', 'path_importer_cache', 'stdin', 'stdout', 'stderr'}
+        package_denied = DENIED | {'__build_class__', 'ABCMeta', 'EnumMeta', 'EnumType', 'Enum', 'IntEnum', 'StrEnum', 'Flag', 'IntFlag', 'ReprEnum', 'RegexFlag', 'modules', 'meta_path', 'path_hooks', 'path_importer_cache', 'stdin', 'stdout', 'stderr'}
         for item in ast.walk(tree):
-            if isinstance(item, ast.Name) and isinstance(item.ctx, (ast.Store, ast.Del)) and item.id in {'__name__', '__package__', '__spec__', '__loader__', '__file__', '__builtins__'}:
+            if isinstance(item, ast.Name) and isinstance(item.ctx, (ast.Store, ast.Del)) and item.id in {'__name__', '__package__', '__spec__', '__loader__', '__file__', '__builtins__', '__module__', '__qualname__'}:
                 refuse('dependency interpreter context mutation')
             if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == '__del__':
                 refuse('__del__ deferred finalization')

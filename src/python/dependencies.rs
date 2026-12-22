@@ -806,3 +806,79 @@ impl Admitted {
         }
     }
 }
+
+/// Refuse stale runtime/source identities before results leave the process.
+pub(crate) fn verify_originals(info: &serde_json::Value) -> Result<(), Error> {
+    for field in ["runtime_files", "source_files"] {
+        let files = info[field]
+            .as_object()
+            .filter(|files| files.len() <= MAX_FILES)
+            .ok_or_else(|| Error::invalid("invalid Python dependency identity"))?;
+        for (name, expected) in files {
+            let stale = || {
+                Error::invalid(format!(
+                    "Python dependency changed since preparation: {name}"
+                ))
+            };
+            let expected = expected
+                .as_str()
+                .filter(|hash| {
+                    hash.len() == 64
+                        && hash
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
+                .ok_or_else(stale)?;
+            let path = Path::new(name);
+            if !path.is_absolute() || path.canonicalize().map_err(|_| stale())? != path {
+                return Err(stale());
+            }
+            let data = super::isolation::read_bounded(path).map_err(|_| stale())?;
+            if format!("{:x}", Sha256::digest(data)) != expected {
+                return Err(stale());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dependency_identity_rejects_changed_or_missing_originals() {
+        struct Temporary(PathBuf);
+        impl Drop for Temporary {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Temporary(std::env::temp_dir().join(format!(
+                "snail-source-identity-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )));
+        std::fs::create_dir(&root.0).unwrap();
+        let path = root.0.canonicalize().unwrap().join("values.py");
+        std::fs::write(&path, "VALUE = 1\n").unwrap();
+        let hash = format!("{:x}", Sha256::digest(b"VALUE = 1\n"));
+        for field in ["runtime_files", "source_files"] {
+            let mut info = serde_json::json!({"runtime_files":{},"source_files":{}});
+            info[field] = serde_json::json!({path.to_str().unwrap():hash});
+            verify_originals(&info).unwrap();
+            std::fs::write(&path, "VALUE = 2\n").unwrap();
+            let error = verify_originals(&info).unwrap_err();
+            assert_eq!(error.code, ExitCode::InvalidManifest);
+            assert!(error.to_string().contains("changed since preparation"));
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(
+                verify_originals(&info).unwrap_err().code,
+                ExitCode::InvalidManifest
+            );
+            std::fs::write(&path, "VALUE = 1\n").unwrap();
+        }
+    }
+}
