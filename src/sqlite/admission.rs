@@ -2,7 +2,7 @@
 //!
 //! This module cannot construct production schema facts yet. A future trusted
 //! introspector must build them from the same revalidated owned immutable
-//! snapshot, including source/copy identity, table kinds, column nullability
+//! snapshot, including source/copy identity, ordinary/view/virtual/shadow table kinds, column nullability
 //! and collations, ordinary-versus-generated/hidden columns, and complete
 //! non-partial/non-expression unique indexes.
 //! Caller-supplied declarations and deserialization must never supply facts.
@@ -41,7 +41,7 @@ struct UniqueKey {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum TableKind { Ordinary, View, Virtual }
+enum TableKind { Ordinary, View, Virtual, Shadow }
 
 #[derive(Clone, Debug)]
 struct Table {
@@ -85,7 +85,7 @@ fn table<'a>(schema: &'a VerifiedSchema, name: &str) -> Result<&'a Table, &'stat
     let mut matching = schema.tables.iter().filter(|t| equal(&t.name, name));
     let found = matching.next().ok_or("table is absent from verified snapshot schema")?;
     if matching.next().is_some() { return Err("ambiguous verified table name"); }
-    if found.kind != TableKind::Ordinary { return Err("views and virtual tables are not admitted"); }
+    if found.kind != TableKind::Ordinary { return Err("views, virtual tables and shadow tables are not admitted"); }
     Ok(found)
 }
 
@@ -322,7 +322,7 @@ mod tests {
             "PRAGMA user_version", "SELECT id FROM pages ORDER BY id LIMIT random()",
         ] { assert!(analyze(sql, &schema).is_err(), "{sql}"); }
         assert_eq!(analyze("WITH q AS (SELECT id FROM pages) SELECT id FROM q", &schema).unwrap_err(), "CTEs require separately verified scope admission");
-        for kind in [TableKind::View, TableKind::Virtual] {
+        for kind in [TableKind::View, TableKind::Virtual, TableKind::Shadow] {
             let mut unsafe_schema = schema.clone(); unsafe_schema.tables[0].kind = kind;
             assert!(analyze("SELECT id FROM pages", &unsafe_schema).is_err());
         }
