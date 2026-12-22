@@ -3,8 +3,7 @@
 
 use std::cmp::Ordering;
 
-const MAX_ROWS: usize = 200_000;
-const MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
+use super::resources::{MAX_RESULT_BYTES, MAX_RESULT_ROWS};
 
 /// Storage classes are intentionally not coerced across kinds.
 #[derive(Clone, Debug)]
@@ -58,7 +57,7 @@ fn row_cmp(a: &[Cell], b: &[Cell]) -> Ordering {
 
 impl ResultSet {
     fn validate(&self) -> Result<(), &'static str> {
-        if self.rows.len() > MAX_ROWS {
+        if self.rows.len() > MAX_RESULT_ROWS {
             return Err("SQLite result row limit exceeded");
         }
         let mut bytes = 0usize;

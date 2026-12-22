@@ -9,8 +9,6 @@ use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
 use std::ops::ControlFlow;
 
-const MAX_SQL_BYTES: usize = 256 * 1024;
-
 /// Refuse oversized, malformed, multiple, and non-query statements.
 /// This deliberately establishes no authorization to execute the statement.
 pub fn precheck(sql: &str) -> Result<(), &'static str> {
@@ -28,7 +26,7 @@ pub struct SyntaxFacts {
 /// Find limit/offset clauses in the complete parsed query, including CTEs and
 /// subqueries. The caller must refuse unproved subsets, including nested ones.
 pub fn inspect(sql: &str) -> Result<SyntaxFacts, &'static str> {
-    if sql.len() > MAX_SQL_BYTES {
+    if sql.len() > super::resources::MAX_SQL_BYTES as usize {
         return Err("SQLite statement exceeds syntax limit");
     }
     // Some dialect-parser paths can panic on malformed input. An untrusted
