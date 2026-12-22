@@ -12,12 +12,10 @@ fn main() {
         "SQLITE_MAX_COLUMN",
     ] {
         println!("cargo:rerun-if-env-changed={name}");
-        if let Some(value) = std::env::var_os(name) {
-            assert!(
-                name == "LIBSQLITE3_SYS_USE_PKG_CONFIG" && value == "0",
-                "SQLite build overrides are unsupported: unset {name}"
-            );
-        }
+        assert!(
+            std::env::var_os(name).is_none(),
+            "SQLite build overrides are unsupported: unset {name}"
+        );
     }
     println!("cargo:rustc-check-cfg=cfg(snail_python_native)");
     println!("cargo:rerun-if-changed=src/python_adapter.c");
