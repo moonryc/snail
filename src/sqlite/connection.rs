@@ -17,8 +17,10 @@ use std::time::{Duration, Instant};
 use libsqlite3_sys as ffi;
 
 mod catalog;
+mod prepared;
 mod statement;
 pub(crate) use catalog::Catalog;
+pub(crate) use prepared::Prepared;
 
 use super::{authorization, boundary, resources, runtime, uri};
 
@@ -57,6 +59,19 @@ struct AuthorizationScope<'a> {
     previous: authorization::Scope,
 }
 
+struct CandidateTableScope<'a> {
+    state: &'a AuthorizerState,
+}
+impl Drop for CandidateTableScope<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut tables) = self.state.ordinary_tables.try_borrow_mut() {
+            tables.clear();
+        } else {
+            self.state.poisoned.set(true);
+        }
+    }
+}
+
 impl AuthorizerState {
     fn new() -> Self {
         Self {
@@ -64,6 +79,35 @@ impl AuthorizerState {
             poisoned: Cell::new(false),
             ordinary_tables: RefCell::new(Vec::new()),
         }
+    }
+
+    // The only production caller must first validate opaque catalog facts and
+    // the current snapshot. Keep this guard through VM finalization/reprepare.
+    fn candidate(&self, table: &str) -> Result<CandidateTableScope<'_>, &'static str> {
+        if self.poisoned.get()
+            || self.scope.get() != authorization::Scope::Candidate
+            || table.is_empty()
+            || table.contains('\0')
+            || table.len() > resources::MAX_SQL_BYTES as usize
+        {
+            return Err("invalid SQLite candidate table scope");
+        }
+        let mut tables = self
+            .ordinary_tables
+            .try_borrow_mut()
+            .map_err(|_| "busy SQLite candidate table scope")?;
+        if !tables.is_empty() {
+            return Err("overlapping SQLite candidate statements");
+        }
+        let mut name = String::new();
+        name.try_reserve_exact(table.len())
+            .map_err(|_| "SQLite candidate table allocation failed")?;
+        name.push_str(table);
+        tables
+            .try_reserve_exact(1)
+            .map_err(|_| "SQLite candidate table allocation failed")?;
+        tables.push(name);
+        Ok(CandidateTableScope { state: self })
     }
 
     fn enter(&self, scope: authorization::Scope) -> Result<AuthorizationScope<'_>, &'static str> {
@@ -408,7 +452,10 @@ impl<'a> Connection<'a> {
     /// Install a non-increasing operation deadline; the parent wall deadline,
     /// interrupt and worker termination remain mandatory independent backstops.
     pub fn deadline(&self, timeout_ms: u64) -> Result<DeadlineGuard<'_, 'a>, &'static str> {
-        if timeout_ms == 0 || timeout_ms > resources::STATEMENT_TIMEOUT_MS {
+        if self.authorization.poisoned.get()
+            || timeout_ms == 0
+            || timeout_ms > resources::STATEMENT_TIMEOUT_MS
+        {
             return Err("invalid SQLite operation deadline");
         }
         let deadline = Instant::now()
@@ -490,6 +537,37 @@ impl Drop for DeadlineGuard<'_, '_> {
 #[cfg(test)]
 mod authorization_scope_tests {
     use super::*;
+
+    #[test]
+    fn candidate_scope_pins_one_table_and_allows_only_private_driver_overrides() {
+        let state = AuthorizerState::new();
+        let candidate = state.candidate("records").unwrap();
+        assert_eq!(&*state.ordinary_tables.borrow(), &["records"]);
+        assert!(state.candidate("other").is_err());
+        assert!(state.enter(authorization::Scope::Catalog).is_err());
+        {
+            let _driver = state.enter(authorization::Scope::Begin).unwrap();
+            assert!(state.candidate("other").is_err());
+            assert_eq!(state.scope.get(), authorization::Scope::Begin);
+            assert_eq!(&*state.ordinary_tables.borrow(), &["records"]);
+        }
+        assert_eq!(state.scope.get(), authorization::Scope::Candidate);
+        drop(candidate);
+        assert!(state.ordinary_tables.borrow().is_empty());
+        assert!(state.enter(authorization::Scope::Catalog).is_ok());
+    }
+
+    #[test]
+    fn candidate_scope_cleanup_conflict_poison_is_permanent() {
+        let state = AuthorizerState::new();
+        let candidate = state.candidate("records").unwrap();
+        let busy = state.ordinary_tables.borrow_mut();
+        drop(candidate);
+        drop(busy);
+        assert!(state.poisoned.get());
+        assert!(state.candidate("records").is_err());
+        assert!(state.enter(authorization::Scope::Rollback).is_err());
+    }
 
     #[test]
     fn scope_restores_candidate_mode_on_error_without_opening_sqlite() {

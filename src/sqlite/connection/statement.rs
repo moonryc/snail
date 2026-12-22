@@ -5,7 +5,7 @@ use crate::sqlite::result::{Cell as Value, ResultSet};
 // Its connection borrow prevents checked close while a VM remains live.
 pub(super) struct RawStatement<'connection, 'ready> {
     pub(super) raw: *mut ffi::sqlite3_stmt,
-    connection: &'connection Connection<'ready>,
+    pub(super) connection: &'connection Connection<'ready>,
 }
 
 impl<'ready> Connection<'ready> {

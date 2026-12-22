@@ -858,3 +858,13 @@ The catalog and future query path share checked native statement ownership and
 typed materialization. Refactor controls: 47/47, 42.72 s; routing/bootstrap: 4/4,
 2.04 s; fresh CLI: 40.40 s. Slowest step: unit compilation, 41.39 s. These are
 unchanged catalog controls, not evidence that user statements are enabled.
+
+## Admitted prepared-batch contracts
+
+Pure candidate-table scope controls pin one admitted table through VM lifetime,
+exclude overlapping catalog/candidate scopes, restore private driver overrides,
+and poison cleanup conflicts. Missing-API red: 5.66 s; changed controls: 2/2,
+54.23 s; related SQLite units: 49/49, 0.95 s; routing/bootstrap: 4/4, 1.83 s.
+Slowest step: unit compilation, 53.69 s. The prepared/typed-binding/read-transaction
+APIs compile with these controls, but actual user-query execution is not yet
+exercised or enabled. No harness constructs a readiness token or installs policy.
