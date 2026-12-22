@@ -143,7 +143,13 @@ no host resolver is exposed. A throwing `then` accessor is unsupported.
 Every checked and timed call also compares the argument graph **after the call**.
 After settlement, a host event-loop turn drains queued microtasks before hashing
 the outcome. Existing request/wall deadlines still bound non-settling queues;
-this drain is outside the invocation clock.
+this drain is outside the invocation clock. Checked inputs are retained through
+each check phase and their argument graphs are hashed again after a 75 ms quiet
+period, detecting later mutation of earlier checked inputs. This finite period
+is not an exhaustive background-work guarantee and does not extend deadlines.
+`Atomics.wait`, `Atomics.waitAsync`, `SharedArrayBuffer`, `FinalizationRegistry`
+and `WeakRef` are refused with named errors, including caught access attempts;
+they can schedule or retain work outside the tracked timer model.
 Different argument mutation fails with `mutates its arguments differently`;
 equivalent mutation by both variants is allowed. Pre-call identity anchors detect
 replacement of input nodes by equal-looking copies. The joint argument/result

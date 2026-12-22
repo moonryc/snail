@@ -6,7 +6,8 @@
   Refuse candidates that mutate arguments differently, including equal-looking
   node replacements; preserve shared references and return/input aliasing.
   Drain queued microtasks after settlement before hashing outcomes, so deferred
-  mutation cannot escape the comparison.
+  mutation cannot escape the comparison. Refuse host-scheduling primitives and
+  recheck retained arguments after an end-of-phase quiet period.
 
 ## 1.5.0
 

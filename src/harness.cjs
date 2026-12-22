@@ -84,6 +84,13 @@ const bootstrap = `((bridge, info, factories) => {
   const packageErrors = new WeakSet();
   const weakAdd = Function.prototype.call.bind(WeakSet.prototype.add), weakHas = Function.prototype.call.bind(WeakSet.prototype.has);
   function packageFailure(message) { const error=new ErrorCtor(message); weakAdd(packageErrors,error); return error; }
+  // These primitives can schedule work outside the tracked realm timers.
+  for(const name of ['SharedArrayBuffer','FinalizationRegistry','WeakRef']) {
+    define(globalThis,name,{get:()=>deny('host scheduling primitive: '+name),configurable:false});
+  }
+  for(const name of ['wait','waitAsync']) {
+    define(Atomics,name,{get:()=>deny('host scheduling primitive: Atomics.'+name),configurable:false});
+  }
   const runtime = parse(info), cache = Object.create(null);
   const own = Object.hasOwn, descriptors = runtime.modules;
   function load(id) {
@@ -642,9 +649,14 @@ function leaves(t,path,out) {
     push(out,{path,value:'<end object>'});
   } else push(out,{path,value:stringSlice(readable(t),0,200),hash:digest(t)});
 }
+let checkSnapshots=null;
 function checked(name,run) {
   if(run===null) return {name,kind:'skipped',hash:outcomeHash({result:null,calls:[],arguments:digest(null)}),preview:"skipped diagnostic",detail:null};
   const value=outcome(run);
+  if(checkSnapshots) {
+    push(checkSnapshots,{name,args:run.args,graph:run.graph,hash:value.arguments,size_index:currentSizeIndex});
+    run.graph.visited=null; // Do not retain return-only nodes through the quiet period.
+  }
   const text=stringify(value);
   const detail=diagnosticName===name || text.length<=4096;
   if(detail) {
@@ -662,30 +674,49 @@ function checked(name,run) {
   return {name,kind:run.kind,hash:outcomeHash(value),preview:stringSlice(readable(value.result[1]),0,160),detail:detail && !diagnosticName ? diagnosticLeaves : null};
 }
 let activeRequest=null;
-let currentCase=null;
+let currentCase=null,currentSizeIndex=null;
 async function diagnosticInvoke(args) { if(diagnosticName && currentCase!==diagnosticName) return null; return invoke(args); }
-function progress(name,size_index=null) {currentCase=name;reply({nonce:activeRequest.nonce,op:'progress',case:name,size_index});}
-async function check() {
-  recordUniqueProbes=true;
-  if(!fn) fn=plan.module_context?.module?await moduleEntry():runScript(script,context,{timeout:500});
-  if(typeof fn !== 'function') throw new E('entry must be a function');
-  const checks=[];
-  const zones=['UTC','America/New_York'];
-  for(let zone=0;zone<zones.length;zone++) {
-    const tz=zones[zone];environment.TZ=tz;
-    for(let i=0;i<plan.inputs.cases.length;i++) {const c=plan.inputs.cases[i];progress(`${tz}:explicit:${i}`);push(checks,checked(`${tz}:explicit:${i}`,await diagnosticInvoke(c.args)));}
-    if(!plan.workload && types.length) for(let i=0;i<33;i++) {progress(`${tz}:edge:${i}`);push(checks,checked(`${tz}:edge:${i}`,await diagnosticInvoke(generatedArgs(i,12,true))));}
-    if(!plan.workload && types.length) for(let i=0;i<16;i++) {progress(`${tz}:seeded:${i}`);push(checks,checked(`${tz}:seeded:${i}`,await diagnosticInvoke(generatedArgs(random(i)%10000,1+random(i+16)%16,false,false,null,i))));}
-    for(let i=0;!plan.workload && i<coveragePlans.length;i++) {
-      const c=coveragePlans[i],name=`${tz}:${c.array?'nested-array':c.string?'sample':c.enum?'enum':c.pattern?'pattern':'wrapper'}:${i}:${c.length??c.branch??'literal'}`;
-      progress(name);
-      push(checks,checked(name,await diagnosticInvoke(generatedArgs(i,4,false,false,c))));
-    }
+function progress(name,size_index=null) {currentCase=name;currentSizeIndex=size_index;reply({nonce:activeRequest.nonce,op:'progress',case:name,size_index});}
+async function quietArguments(snapshots) {
+  // A finite end-of-phase quiet period supplements primitive refusal. It does
+  // not extend any request deadline and is never inside an invocation clock.
+  await new PromiseCtor(resolve=>hostSetTimeout(resolve,75));
+  await new PromiseCtor(resolve=>hostSetImmediate(resolve));
+  for(const snapshot of snapshots) {
+    progress(snapshot.name,snapshot.size_index);
+    let actual;
+    snapshot.graph.visited=new SetCtor();
+    try {actual=argumentHash(snapshot.args,snapshot.graph);}
+    catch(error) {throw new E('mutates its arguments differently after call: '+snapshot.name+'; '+error.message);}
+    finally {snapshot.graph.visited=null;}
+    if(actual!==snapshot.hash) throw new E('mutates its arguments differently after call: '+snapshot.name);
   }
-  environment.TZ='UTC';
-  for(let i=0;i<plan.sizes.length;i++) {progress(`size:${plan.sizes[i]}`,i);push(checks,checked(`size:${plan.sizes[i]}`,await diagnosticInvoke(batchArgs(i,0,0))));}
-  recordUniqueProbes=false;
-  return {checks,input_types:types,scaling};
+}
+async function check() {
+  checkSnapshots=[];
+  try {
+    recordUniqueProbes=true;
+    if(!fn) fn=plan.module_context?.module?await moduleEntry():runScript(script,context,{timeout:500});
+    if(typeof fn !== 'function') throw new E('entry must be a function');
+    const checks=[];
+    const zones=['UTC','America/New_York'];
+    for(let zone=0;zone<zones.length;zone++) {
+      const tz=zones[zone];environment.TZ=tz;
+      for(let i=0;i<plan.inputs.cases.length;i++) {const c=plan.inputs.cases[i];progress(`${tz}:explicit:${i}`);push(checks,checked(`${tz}:explicit:${i}`,await diagnosticInvoke(c.args)));}
+      if(!plan.workload && types.length) for(let i=0;i<33;i++) {progress(`${tz}:edge:${i}`);push(checks,checked(`${tz}:edge:${i}`,await diagnosticInvoke(generatedArgs(i,12,true))));}
+      if(!plan.workload && types.length) for(let i=0;i<16;i++) {progress(`${tz}:seeded:${i}`);push(checks,checked(`${tz}:seeded:${i}`,await diagnosticInvoke(generatedArgs(random(i)%10000,1+random(i+16)%16,false,false,null,i))));}
+      for(let i=0;!plan.workload && i<coveragePlans.length;i++) {
+        const c=coveragePlans[i],name=`${tz}:${c.array?'nested-array':c.string?'sample':c.enum?'enum':c.pattern?'pattern':'wrapper'}:${i}:${c.length??c.branch??'literal'}`;
+        progress(name);
+        push(checks,checked(name,await diagnosticInvoke(generatedArgs(i,4,false,false,c))));
+      }
+    }
+    environment.TZ='UTC';
+    for(let i=0;i<plan.sizes.length;i++) {progress(`size:${plan.sizes[i]}`,i);push(checks,checked(`size:${plan.sizes[i]}`,await diagnosticInvoke(batchArgs(i,0,0))));}
+    recordUniqueProbes=false;
+    await quietArguments(checkSnapshots);
+    return {checks,input_types:types,scaling};
+  } finally {checkSnapshots=null;recordUniqueProbes=false;}
 }
 // Different deterministic content per batch AND per call, identical across
 // workers. No retained-input cache hits at the three-size benchmark boundary.
