@@ -471,6 +471,22 @@ impl Drop for Worker {
     }
 }
 
+fn post_check_reserve(primary: &[Duration], active: &[bool]) -> Duration {
+    let total: f64 = primary
+        .iter()
+        .zip(active)
+        .filter(|(_, active)| **active)
+        .map(|(duration, _)| duration.as_secs_f64())
+        .sum();
+    Duration::from_secs_f64(total * 1.25 + 0.1)
+}
+
+const CHECKS_EXHAUSTED: &str = "quick budget reached: correctness checks consumed the budget; calibration and sampling never started";
+
+fn checks_budget_reason(exhausted: bool) -> Option<&'static str> {
+    exhausted.then_some(CHECKS_EXHAUSTED)
+}
+
 fn baseline_incomplete_reason(status: Option<&str>, budget: bool, location: &str) -> String {
     if let Some(reason) = status.filter(|reason| reason.starts_with("post-timing checks")) {
         return reason.to_owned();
@@ -1442,6 +1458,8 @@ pub fn evaluate_cached<'a>(
     let mut workers: Vec<Option<Worker>> = Vec::new();
     let original_unresolved = Arc::new(AtomicBool::new(false));
     let mut checks: Vec<Option<Vec<Value>>> = Vec::new();
+    let mut primary_check_costs = vec![Duration::ZERO; codes.len()];
+    let mut checks_exhausted_budget = false;
     for (index, code) in codes.iter().enumerate() {
         let error = if index > 0 {
             admission_errors[index - 1].clone()
@@ -1543,8 +1561,11 @@ pub fn evaluate_cached<'a>(
                         variant_name(parsed, index)
                     )
                 });
+            let primary_cost = validation_start.elapsed();
+            primary_check_costs[index] = primary_cost;
+            checks_exhausted_budget |= matches!(mode, Mode::Quick) && Instant::now() >= deadline;
             if let Some(details) = &mut report.execution {
-                details.validation_ms += validation_start.elapsed().as_secs_f64() * 1000.0;
+                details.validation_ms += primary_cost.as_secs_f64() * 1000.0;
             }
             let result = checked?;
             if let Some(seed) = backend.second_seed() {
@@ -1574,7 +1595,10 @@ pub fn evaluate_cached<'a>(
                     details.startup_ms += secondary_start.elapsed().as_secs_f64() * 1000.0;
                 }
                 let seed_start = Instant::now();
-                let repeated = secondary.request(json!({"op":"check"}), deadline)?;
+                let repeated = secondary.request(json!({"op":"check"}), deadline);
+                checks_exhausted_budget |=
+                    matches!(mode, Mode::Quick) && Instant::now() >= deadline;
+                let repeated = repeated?;
                 if let Some(details) = &mut report.execution {
                     details.validation_ms += seed_start.elapsed().as_secs_f64() * 1000.0;
                 }
@@ -1633,14 +1657,17 @@ pub fn evaluate_cached<'a>(
                 }
                 report.quick_budget_reached =
                     matches!(mode, Mode::Quick) && Instant::now() >= deadline;
-                report.decision =
-                    selection::Decision::original(if original_unresolved.load(Ordering::Relaxed) {
+                report.decision = selection::Decision::original(
+                    if original_unresolved.load(Ordering::Relaxed) {
                         "original has an unresolved name: the measured context is incomplete"
                     } else if report.quick_budget_reached {
-                        "quick budget reached: correctness checks incomplete; original retained"
+                        checks_budget_reason(checks_exhausted_budget).unwrap_or(
+                            "quick budget reached: correctness checks incomplete; original retained",
+                        )
                     } else {
                         "baseline_execution_failed"
-                    });
+                    },
+                );
                 report.original_measurements.edge_cases_failed.push(reason);
                 for c in &mut report.candidates {
                     c.status = "not evaluated";
@@ -1810,12 +1837,9 @@ pub fn evaluate_cached<'a>(
         .iter()
         .map(|size| 8_usize.min((100_000 / size).max(1) as usize))
         .collect();
-    let validation_reserve = Duration::from_secs_f64(
-        report.execution.as_ref().unwrap().validation_ms / 1000.0
-            * workers.iter().filter(|w| w.is_some()).count() as f64
-            / count as f64
-            * 1.25
-            + 0.1,
+    let validation_reserve = post_check_reserve(
+        &primary_check_costs,
+        &workers.iter().map(Option::is_some).collect::<Vec<_>>(),
     );
     let sampling_deadline = deadline
         .checked_sub(validation_reserve + Duration::from_millis(200))
@@ -2416,11 +2440,15 @@ pub fn evaluate_cached<'a>(
         });
     }
     if !baseline_eligible || report.original_measurements.timings_per_size.len() != size_count {
-        let reason = baseline_incomplete_reason(
-            report.original_measurements.sampling_status.as_deref(),
-            budget_capped,
-            &sampling_location,
-        );
+        let reason = checks_budget_reason(checks_exhausted_budget)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                baseline_incomplete_reason(
+                    report.original_measurements.sampling_status.as_deref(),
+                    budget_capped,
+                    &sampling_location,
+                )
+            });
         report.decision =
             selection::Decision::original(&format!("baseline_timing_incomplete: {reason}"));
     } else {
@@ -2487,15 +2515,23 @@ pub fn evaluate_cached<'a>(
     if budget_capped {
         report.quick_budget_reached = matches!(mode, Mode::Quick);
         if baseline_eligible && !report.original_measurements.from_cache {
-            report.original_measurements.sampling_status = Some(format!(
-                "{sampling_location}: quick budget reached / wall budget cap; retained complete rounds"
-            ));
+            report.original_measurements.sampling_status = Some(if checks_exhausted_budget {
+                CHECKS_EXHAUSTED.to_owned()
+            } else {
+                format!(
+                    "{sampling_location}: quick budget reached / wall budget cap; retained complete rounds"
+                )
+            });
         }
         for candidate in &mut report.candidates {
             if candidate.status == "passed" && !candidate.measurements.from_cache {
-                candidate.measurements.sampling_status = Some(format!(
-                    "{sampling_location}: quick budget reached / wall budget cap; retained complete rounds"
-                ));
+                candidate.measurements.sampling_status = Some(if checks_exhausted_budget {
+                    CHECKS_EXHAUSTED.to_owned()
+                } else {
+                    format!(
+                        "{sampling_location}: quick budget reached / wall budget cap; retained complete rounds"
+                    )
+                });
             }
         }
     }
@@ -3712,6 +3748,28 @@ mod tests {
         }
     }
     // End-to-end positive counterpart: tests/python.rs normal-size precise wins.
+    #[test]
+    fn primary_active_check_reserve_and_exhaustion_reason() {
+        use std::time::Duration;
+        let primary = [
+            Duration::from_millis(100),
+            Duration::from_millis(900),
+            Duration::from_millis(300),
+        ];
+        assert_eq!(
+            super::post_check_reserve(&primary, &[true, false, true]),
+            Duration::from_millis(600)
+        );
+        assert_eq!(
+            super::post_check_reserve(&primary, &[false, false, false]),
+            Duration::from_millis(100)
+        );
+        let reason = super::checks_budget_reason(true).unwrap();
+        assert!(reason.contains("correctness checks consumed the budget"));
+        assert!(reason.contains("calibration and sampling never started"));
+        assert_eq!(super::checks_budget_reason(false), None);
+    }
+
     #[test]
     fn native_selection_requires_independent_parent_wall_gain() {
         let timing = |value| Timing {
