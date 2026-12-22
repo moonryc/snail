@@ -178,12 +178,66 @@ fn small_python_body_wins_are_selected_at_normal_sizes() {
 }
 #[test]
 fn cyclic_garbage_cost_cannot_be_shifted_out_of_python_measurements() {
-    let (output, report) = run_inputs(
-        json!({"code":"def f(value):\n    total = 0\n    for index in range(32768):\n        total += index\n    return value\n", "entry":"f"}),
-        "def f(value):\n    cycle = [None] * 1024000\n    cycle.append(cycle)\n    return value\n",
-        "precise",
-        json!({"cases":[{"args":[7]}],"types":[{"type":"number","domain":"integer"}],"seed":11}),
-    );
+    // Calibrate only the fixture's inert loop, using the same native path and
+    // batch policy as the assertion run. Never choose a layout from its verdict.
+    let mut iterations = 32768_u64;
+    let mut attempts = 0;
+    let (output, report) = loop {
+        attempts += 1;
+        let original = format!(
+            "def f(value):\n    total = 0\n    for index in range({iterations}):\n        total += index\n    return value\n"
+        );
+        let (output, report) = run_inputs(
+            json!({"code":original, "entry":"f"}),
+            "def f(value):\n    cycle = [None] * 1024000\n    cycle.append(cycle)\n    return value\n",
+            "precise",
+            json!({"cases":[{"args":[7]}],"types":[{"type":"number","domain":"integer"}],"seed":11}),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            matches!(
+                report["candidates"][0]["status"].as_str(),
+                Some("passed" | "winner")
+            ),
+            "{report}"
+        );
+        complete_precise_samples(&report, &[10]);
+        let original = report["original_measurements"]["timings_per_size"][0]["median_us"]
+            .as_f64()
+            .unwrap();
+        let measured = &report["candidates"][0]["measurements"];
+        let candidate = measured["timings_per_size"][0]["median_us"]
+            .as_f64()
+            .unwrap();
+        let finalization = measured["native_gain_floor"]["excess_by_phase_us"]["finalization"]
+            .as_f64()
+            .unwrap();
+        let gain = original - candidate;
+        let layout = candidate <= original * 0.8 && gain <= finalization * 0.5;
+        eprintln!(
+            "cyclic garbage calibration {attempts}: iterations={iterations} original_us={original:.3} candidate_us={candidate:.3} finalization_excess_us={finalization:.3} layout={layout}"
+        );
+        if layout || attempts == 4 {
+            assert!(
+                layout,
+                "unable to establish cyclic-garbage fixture body/cleanup separation: {report}"
+            );
+            break (output, report);
+        }
+        assert!(
+            original > 0.0 && candidate > 0.0 && finalization > 0.0,
+            "{report}"
+        );
+        let target = candidate + (candidate * 0.5).min(finalization * 0.25);
+        let desired = (iterations as f64 * target / original).ceil();
+        assert!((1024.0..=8_388_608.0).contains(&desired), "{report}");
+        // Damping accommodates the allocator's response to a changed batch size.
+        iterations = (iterations + desired as u64).div_ceil(2);
+    };
     assert!(
         output.status.success(),
         "{}",
@@ -233,6 +287,9 @@ fn cyclic_garbage_cost_cannot_be_shifted_out_of_python_measurements() {
     assert!(
         parent - candidate >= charged * 0.75 && parent - candidate <= charged * 1.25,
         "{report}"
+    );
+    eprintln!(
+        "cyclic garbage accounting: original_us={original:.3} candidate_us={candidate:.3} finalization_excess_us={finalization:.3} parent_us={parent:.3}"
     );
 }
 #[test]
