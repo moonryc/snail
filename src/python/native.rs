@@ -55,6 +55,7 @@ api! {
     compile: unsafe extern "C" fn(Ptr,*const c_char,*const c_char)->c_int,
     seal: unsafe extern "C" fn(Ptr)->c_int,
     validate: unsafe extern "C" fn(Ptr)->c_int,
+    timezone: unsafe extern "C" fn(Ptr,*const c_char)->c_int,
     invoke: unsafe extern "C" fn(Ptr,Ptr)->c_int,
     collect: unsafe extern "C" fn(Ptr)->c_int,
     elapsed_ns: unsafe extern "C" fn(Ptr)->u64,
@@ -243,6 +244,10 @@ impl Native {
     }
     pub(crate) fn collect(&self) -> Result<(), Error> {
         self.check(unsafe { (self.api.collect)(self.state.as_ptr()) })
+    }
+    pub(crate) fn timezone(&self, zone: &str) -> Result<(), Error> {
+        let zone = cstring(zone)?;
+        self.check(unsafe { (self.api.timezone)(self.state.as_ptr(), zone.as_ptr()) })
     }
     pub(crate) fn invoke(&self, args: &Object) -> Result<Invocation, Error> {
         self.check(unsafe { (self.api.invoke)(self.state.as_ptr(), args.pointer.as_ptr()) })?;
@@ -672,6 +677,8 @@ mod tests {
             return;
         }
         if mode == "values" {
+            native.timezone("America/New_York").unwrap();
+            native.timezone("UTC").unwrap();
             use crate::python::inputs::Literal;
             let literal = Literal::Object(vec![
                 ("z".into(), Literal::Integer("1".into())),

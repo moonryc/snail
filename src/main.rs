@@ -354,6 +354,9 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
 }
 
 fn main() -> std::process::ExitCode {
+    if let Some(code) = snail::python::worker_dispatch() {
+        return std::process::ExitCode::from(code);
+    }
     let start = std::time::Instant::now();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,

@@ -12,7 +12,7 @@
 typedef struct {
     PyObject *sys, *builtins, *modules, *original_import;
     PyObject *public_builtins, *sys_facade, *sys_calls, *allowed, *loaded;
-    PyObject *gc_enabled, *gc_threshold, *gc_frozen, *perf;
+    PyObject *gc_enabled, *gc_threshold, *gc_frozen, *perf, *tzset;
     PyObject *get_switch, *get_trace, *get_profile;
     PyObject *scope, *function, *result, *exception_type, *exception_value, *exception_args;
     PyObject *builtins_base, *public_base, *modules_base, *scope_base, *facade_base;
@@ -231,6 +231,7 @@ SP_EXPORT Sp *sp_create(const char *program, const char *home, const char *stdli
     PyObject *gc = PyImport_ImportModule("gc"), *time = PyImport_ImportModule("time");
     s->gc_enabled = attribute(gc, "isenabled"); s->gc_threshold = attribute(gc, "get_threshold");
     s->gc_frozen = attribute(gc, "get_freeze_count"); s->perf = attribute(time, "perf_counter_ns");
+    s->tzset = attribute(time, "tzset");
     s->get_switch = attribute(s->sys, "getswitchinterval");
     s->get_trace = attribute(s->sys, "gettrace"); s->get_profile = attribute(s->sys, "getprofile");
     s->modules = Py_NewRef(PyImport_GetModuleDict());
@@ -238,7 +239,7 @@ SP_EXPORT Sp *sp_create(const char *program, const char *home, const char *stdli
     s->sys_calls = PyDict_New(); s->allowed = PySet_New(NULL); s->loaded = PyDict_New();
     s->exception_types = PyList_New(0);
     if (!s->sys || !s->builtins || !s->gc_enabled || !s->gc_threshold || !s->gc_frozen || !s->perf
-        || !s->get_switch || !s->get_trace || !s->get_profile || !s->public_builtins || !s->sys_facade
+        || !s->get_switch || !s->get_trace || !s->get_profile || !s->tzset || !s->public_builtins || !s->sys_facade
         || !s->sys_calls || !s->allowed || !s->loaded || !s->exception_types)
         { fail(s, "cannot initialize private runtime controls"); return s; }
     PyObject *builtins = PyModule_GetDict(s->builtins);
@@ -382,6 +383,15 @@ SP_EXPORT int sp_validate(Sp *s) {
     Py_XDECREF(attrs);
     if (!unchanged) return fail(s, "not supported: function attribute state changed");
     return 1;
+}
+SP_EXPORT int sp_timezone(Sp *s, const char *zone) {
+    if (strcmp(zone, "UTC") && strcmp(zone, "America/New_York")) return fail(s, "unsupported correctness timezone");
+    if (s->sealed && sp_validate(s)) return -1;
+    if (setenv("TZ", zone, 1)) return fail(s, "cannot fix correctness timezone");
+    PyObject *result = PyObject_CallNoArgs(s->tzset);
+    if (!result) return fail(s, "cannot initialize correctness timezone");
+    Py_DECREF(result);
+    return s->sealed ? sp_validate(s) : 0;
 }
 SP_EXPORT int sp_invoke(Sp *s, PyObject *args) {
     if (!sp_validate(s)) return 0;

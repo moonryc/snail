@@ -19,6 +19,8 @@ pub(crate) mod inputs;
 pub(crate) mod isolation;
 #[cfg(snail_python_native)]
 pub(crate) mod native;
+#[cfg(snail_python_native)]
+pub(crate) mod worker;
 
 const ANALYSIS: &str = include_str!("python_analysis.py");
 const METADATA: &str = r#"
@@ -91,6 +93,30 @@ pub struct Declaration {
     pub indent: String,
     pub receiver: Option<String>,
     pub decorators: Vec<String>,
+}
+/// Internal process dispatch, called before CLI parsing and usage collection.
+#[doc(hidden)]
+pub fn worker_dispatch() -> Option<u8> {
+    let mut args = std::env::args_os();
+    args.next();
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("__snail-python-worker")) {
+        return None;
+    }
+    #[cfg(snail_python_native)]
+    let result = match (args.next(), args.next()) {
+        (Some(path), None) => worker::run(path.into()),
+        _ => Err(Error::invalid("invalid Python worker invocation")),
+    };
+    #[cfg(not(snail_python_native))]
+    let result: Result<(), Error> = Err(unavailable("this build has no native Python adapter"));
+    match result {
+        Ok(()) => Some(0),
+        Err(error) => {
+            let response = json!({"ready":false,"unsupported":error.code==ExitCode::Unsupported,"unavailable":error.code==ExitCode::RuntimeUnavailable,"error":error.to_string()});
+            let _ = writeln!(std::io::stdout().lock(), "{response}");
+            Some(error.code as u8)
+        }
+    }
 }
 fn unavailable(message: impl Into<String>) -> Error {
     Error::new(ExitCode::RuntimeUnavailable, message)

@@ -341,6 +341,18 @@ impl Policy {
             .map(|(part, t)| self.generate(t, position(index, part as u32), &mut state, budget))
             .collect()
     }
+    pub(crate) fn seeded(&self, index: u32, budget: &mut Budget) -> Result<Vec<Literal>, Error> {
+        self.generated(
+            Generation {
+                index: self.random(index) % 10000,
+                size: 1 + self.random(index + 16) % 16,
+                ordinal: index,
+                record: true,
+                ..Generation::default()
+            },
+            budget,
+        )
+    }
     pub(crate) fn batch(
         &self,
         _size_index: usize,
