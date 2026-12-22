@@ -207,6 +207,9 @@ fn one<'a>(
     options: crate::sql::RunOptions,
     context: &Context<'_>,
 ) -> Result<Report<'a>, Error> {
+    if parsed.manifest.language == "sqlite" {
+        return Err(crate::sqlite::unavailable());
+    }
     if parsed.manifest.language == "sql" {
         crate::sql::evaluate_cached(parsed, mode, url, options, Some(context))
     } else {

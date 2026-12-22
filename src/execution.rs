@@ -1435,6 +1435,9 @@ pub fn evaluate_cached<'a>(
     workspace: &Workspace,
     context: Option<&crate::cache::Context<'_>>,
 ) -> Result<Report<'a>, Error> {
+    if parsed.manifest.language == "sqlite" {
+        return Err(crate::sqlite::unavailable());
+    }
     let start = context.map_or_else(Instant::now, |c| c.start);
     let deadline = context.map_or_else(
         || start + Duration::from_secs(if matches!(mode, Mode::Quick) { 8 } else { 60 }),

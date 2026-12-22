@@ -56,6 +56,9 @@ fn read_details(
     base: &Path,
     language: &str,
 ) -> Result<(String, String, String), Error> {
+    if language == "sqlite" {
+        return Err(crate::sqlite::unavailable());
+    }
     if range.start_line == 0 || range.end_line < range.start_line {
         return Err(Error::invalid(
             "code_file requires 1-based inclusive start_line <= end_line",
@@ -142,6 +145,9 @@ fn read_details(
 
 pub fn resolve(value: &mut Value, base: &Path) -> Result<Vec<Record>, Error> {
     let language = value["language"].as_str().unwrap_or("").to_owned();
+    if language == "sqlite" {
+        return Err(crate::sqlite::unavailable());
+    }
     let mut records = Vec::new();
     let entry = value["original"]["entry"].as_str().map(str::to_owned);
     let python = if language == "python"
