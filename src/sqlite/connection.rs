@@ -10,6 +10,7 @@ use std::marker::PhantomData;
 use std::os::unix::ffi::OsStrExt;
 use std::ptr;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use libsqlite3_sys as ffi;
 
@@ -74,6 +75,10 @@ impl<'a> Connection<'a> {
         let info = runtime::identity()?;
         if !info.compile_options.iter().any(|s| s == "THREADSAFE=1")
             || !info.compile_options.iter().any(|s| s == "ENABLE_API_ARMOR")
+            || info
+                .compile_options
+                .iter()
+                .any(|s| s == "OMIT_PROGRESS_CALLBACK" || s == "OMIT_AUTHORIZATION")
             || unsafe { ffi::sqlite3_threadsafe() } != 1
         {
             return Err("SQLite build options are incompatible");
@@ -272,6 +277,26 @@ impl<'a> Connection<'a> {
     pub fn setup_identity(&self) -> Option<&SetupIdentity> {
         self.setup.as_ref()
     }
+
+    /// Install a non-increasing operation deadline; the parent wall deadline,
+    /// interrupt and worker termination remain mandatory independent backstops.
+    pub fn deadline(&mut self, timeout_ms: u64) -> Result<DeadlineGuard<'_, 'a>, &'static str> {
+        if timeout_ms == 0 || timeout_ms > resources::STATEMENT_TIMEOUT_MS {
+            return Err("invalid SQLite operation deadline");
+        }
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms))
+            .ok_or("invalid SQLite operation deadline")?;
+        let mut state = Box::new(DeadlineState { deadline });
+        let pointer = (&mut *state as *mut DeadlineState).cast::<c_void>();
+        unsafe {
+            ffi::sqlite3_progress_handler(self.db, 1000, Some(progress), pointer);
+        }
+        Ok(DeadlineGuard {
+            connection: self,
+            state,
+        })
+    }
     fn close_inner(&mut self) -> Result<(), &'static str> {
         if self.db.is_null() {
             return Ok(());
@@ -290,5 +315,38 @@ impl<'a> Connection<'a> {
 impl Drop for Connection<'_> {
     fn drop(&mut self) {
         let _ = self.close_inner();
+    }
+}
+
+struct DeadlineState {
+    deadline: Instant,
+}
+
+unsafe extern "C" fn progress(context: *mut c_void) -> i32 {
+    if context.is_null() {
+        return 1;
+    }
+    // The guard owns this stable allocation until after it unregisters the handler.
+    let state = unsafe { &*(context.cast::<DeadlineState>()) };
+    i32::from(Instant::now() >= state.deadline)
+}
+
+/// Keeps the callback state alive and excludes another mutable connection use.
+pub struct DeadlineGuard<'connection, 'ready> {
+    connection: &'connection mut Connection<'ready>,
+    state: Box<DeadlineState>,
+}
+
+impl DeadlineGuard<'_, '_> {
+    pub fn expired(&self) -> bool {
+        Instant::now() >= self.state.deadline
+    }
+}
+
+impl Drop for DeadlineGuard<'_, '_> {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::sqlite3_progress_handler(self.connection.db, 0, None, ptr::null_mut());
+        }
     }
 }
