@@ -62,6 +62,8 @@ pub struct Measurements {
     pub timings_per_size: Vec<Timing>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parent_wall_timings_per_size: Vec<Timing>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_gain_floor: Option<NativeGainFloor>,
     pub confidence_level: Option<f64>,
     pub edge_cases_passed: Option<u64>,
     pub edge_cases_failed: Vec<String>,
@@ -69,6 +71,63 @@ pub struct Measurements {
     pub sampling_status: Option<String>,
     pub timed_calls_checked: u64,
     pub post_timing_checks_passed: bool,
+}
+
+/// A local, descriptive estimate; it does not qualify or predict a winner.
+#[derive(Clone, Debug, Serialize)]
+pub struct NativeGainFloor {
+    pub size: u64,
+    pub parent_noise_us: f64,
+    pub excess_trusted_phase_us: f64,
+    pub minimum_confirmable_body_gain_us: f64,
+}
+
+impl NativeGainFloor {
+    pub(crate) fn new(
+        base: &Timing,
+        candidate: &Timing,
+        thresholds: crate::manifest::Thresholds,
+        mode: Mode,
+        excess_trusted_phase_us: f64,
+    ) -> Option<Self> {
+        let valid = |timing: &Timing| {
+            timing.size > 0
+                && timing.samples >= crate::selection::minimum_samples(mode)
+                && timing.median_us.is_finite()
+                && timing.median_us > 0.0
+                && timing.confidence_us.lower.is_finite()
+                && timing.confidence_us.upper.is_finite()
+                && timing.confidence_us.lower >= 0.0
+                && timing.confidence_us.lower <= timing.median_us
+                && timing.median_us <= timing.confidence_us.upper
+        };
+        if !valid(base)
+            || !valid(candidate)
+            || base.size != candidate.size
+            || !thresholds.is_valid()
+            || !excess_trusted_phase_us.is_finite()
+            || excess_trusted_phase_us < 0.0
+        {
+            return None;
+        }
+        let noise = (base.median_us - base.confidence_us.lower)
+            + (candidate.confidence_us.upper - candidate.median_us);
+        let relative = thresholds.min_relative_gain;
+        let absolute = thresholds.min_absolute_gain_us;
+        let required_parent_gain = (base.median_us * relative)
+            .max(absolute)
+            .max(noise + (base.confidence_us.lower * relative).max(absolute));
+        let minimum_body_gain = required_parent_gain + excess_trusted_phase_us;
+        if !noise.is_finite() || !minimum_body_gain.is_finite() {
+            return None;
+        }
+        Some(Self {
+            size: base.size,
+            parent_noise_us: noise,
+            excess_trusted_phase_us,
+            minimum_confirmable_body_gain_us: minimum_body_gain,
+        })
+    }
 }
 
 /// Fresh, alternating measurements, separate from the imported summaries.
@@ -563,6 +622,94 @@ impl Drop for TemporaryReport {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_gain_floor_is_an_optional_local_estimate() {
+        use crate::selection::{ConfidenceRange, Timing};
+        let timing = |size, samples, median_us, lower, upper| Timing {
+            size,
+            samples,
+            median_us,
+            confidence_us: ConfidenceRange { lower, upper },
+        };
+        let base = timing(1000, 8, 100.0, 95.0, 105.0);
+        let candidate = timing(1000, 8, 70.0, 65.0, 76.0);
+        let thresholds = crate::manifest::Thresholds::default();
+        let estimate =
+            super::NativeGainFloor::new(&base, &candidate, thresholds, crate::Mode::Precise, 3.0)
+                .unwrap();
+        assert_eq!(estimate.parent_noise_us, 11.0);
+        assert_eq!(estimate.minimum_confirmable_body_gain_us, 23.5);
+        let value = serde_json::to_value(&estimate).unwrap();
+        assert_eq!(value["size"], 1000);
+        assert_eq!(value["excess_trusted_phase_us"], 3.0);
+        assert!(
+            serde_json::to_value(super::Measurements::default())
+                .unwrap()
+                .get("native_gain_floor")
+                .is_none()
+        );
+        for extra in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                super::NativeGainFloor::new(
+                    &base,
+                    &candidate,
+                    thresholds,
+                    crate::Mode::Precise,
+                    extra
+                )
+                .is_none()
+            );
+        }
+        for bad in [
+            timing(0, 8, 70.0, 65.0, 76.0),
+            timing(1001, 8, 70.0, 65.0, 76.0),
+            timing(1000, 7, 70.0, 65.0, 76.0),
+            timing(1000, 8, f64::NAN, 65.0, 76.0),
+            timing(1000, 8, 70.0, 71.0, 76.0),
+            timing(1000, 8, 70.0, -1.0, 76.0),
+            timing(1000, 8, 70.0, 65.0, f64::INFINITY),
+        ] {
+            assert!(
+                super::NativeGainFloor::new(&base, &bad, thresholds, crate::Mode::Precise, 3.0)
+                    .is_none()
+            );
+        }
+        let quick = timing(1000, 3, 70.0, 65.0, 76.0);
+        assert!(
+            super::NativeGainFloor::new(&base, &quick, thresholds, crate::Mode::Quick, 3.0)
+                .is_some()
+        );
+        let too_few = timing(1000, 2, 70.0, 65.0, 76.0);
+        assert!(
+            super::NativeGainFloor::new(&base, &too_few, thresholds, crate::Mode::Quick, 3.0)
+                .is_none()
+        );
+        let invalid_thresholds = crate::manifest::Thresholds {
+            min_relative_gain: f64::NAN,
+            ..thresholds
+        };
+        assert!(
+            super::NativeGainFloor::new(
+                &base,
+                &candidate,
+                invalid_thresholds,
+                crate::Mode::Precise,
+                3.0
+            )
+            .is_none()
+        );
+        let extreme = timing(1000, 8, f64::MAX, 0.0, f64::MAX);
+        assert!(
+            super::NativeGainFloor::new(
+                &extreme,
+                &extreme,
+                thresholds,
+                crate::Mode::Precise,
+                f64::MAX
+            )
+            .is_none()
+        );
+    }
     use super::*;
 
     #[test]
