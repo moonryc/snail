@@ -33,7 +33,7 @@ Run snail on performance-sensitive TS/JS, Python or SQL you write or change: loo
 
 ### Python example
 
-Name the interpreter in the manifest (a CPython 3.12 executable or a venv made from it), then check it once with
+Name the interpreter in the manifest (a shared CPython 3.12 build on macOS, or a venv made from it; see Input limits), then check it once with
 `snail doctor --interpreter PATH --json`.
 
 ```json
@@ -50,7 +50,7 @@ Name the interpreter in the manifest (a CPython 3.12 executable or a venv made f
 ```
 
 Run it with `snail --workdir DIR < manifest.json`. snail keeps the original when no candidate is clearly faster;
-here the generator expression is not, so the loop is printed.
+here the generator expression usually is not, so the loop is printed.
 
 ## Input limits
 
