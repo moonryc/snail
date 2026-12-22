@@ -683,3 +683,12 @@ failed0/1 in0.45 s. The initial unsupported range path failed0/3 in0.01 s
 Related source-range tests5/5,2.80 s; declaration tests10/10,3.07 s; Python CLI
 8/8,78.20 s. Only structural import requests are permitted during range proof;
 execution independently admits each dependency against the selected environment.
+
+Python local-tool contracts4/4,3.48 s (compile9.82 s): explicit interpreter,
+AST-only annotated-range scaffolding, and fixed-control worker readiness. Init
+infers schemas only from inert string annotations; untyped or ambiguous inputs
+need an explicitly authored schema. Doctor's metadata discovery stays in its
+bounded parent, and the isolated child reads a bounded owned plan without a
+metadata grandchild. Related tools4/4,3.44 s; patch6/6,0.59 s; init signature1/1;
+metadata10/10,3.36 s; all-target warnings-denied clippy passed. Python patch
+restoration passed1/1,0.47 s; bypassing method context failed0/1,0.31 s.

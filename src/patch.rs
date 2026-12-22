@@ -317,4 +317,46 @@ mod tests {
                 .is_empty()
         );
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn python_method_patch_preserves_context_literals_and_snapshot_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("rows.py");
+        let selected = "    @classmethod\n    def f(cls,xs):\n        text = \"\"\"head\n  literal\n      tail\"\"\"\n        return (text, sorted(xs))\n";
+        let source = format!("# before\nclass Rows:\n{selected}# after\n");
+        fs::write(&file, &source).unwrap();
+        let interpreter =
+            std::env::var("SNAIL_TEST_PYTHON").unwrap_or_else(|_| "python3.12".into());
+        let parsed=crate::manifest::parse_with_base(json!({"version":1,"language":"python","python":{"interpreter":interpreter},"repo":root.path(),"original":{"entry":"f","code_file":{"path":"rows.py","start_line":3,"end_line":2+selected.lines().count()}},"candidates":[],"inputs":{"cases":[{"args":[[1,3,2]]}],"types":[{"type":"array","items":{"type":"number","domain":"integer"}}]}}).to_string().as_bytes(),root.path()).unwrap();
+        let candidate = "def f(xs):\n    text = \"\"\"head\n  literal\n      tail\"\"\"\n    values = list(xs)\n    values.sort()\n    return (text, values)\n";
+        let patch = render(&parsed, "rewrite", candidate).unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            source,
+            "render never edits the source"
+        );
+        let text = std::str::from_utf8(&patch).unwrap();
+        assert!(text.contains("# original-range-sha256: "));
+        assert!(text.contains("# file: \"rows.py\"\n"));
+        fs::write(root.path().join("change.patch"), patch).unwrap();
+        let output = Command::new("git")
+            .current_dir(root.path())
+            .args(["apply", "--unidiff-zero", "change.patch"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let actual = fs::read_to_string(&file).unwrap();
+        assert!(actual.starts_with("# before\nclass Rows:\n"));
+        assert!(actual.ends_with("# after\n"));
+        assert!(actual.contains("    @classmethod\n    def f(cls,xs):\n"));
+        assert!(actual.contains("\"\"\"head\n  literal\n      tail\"\"\""));
+        fs::write(&file, source.replace("# after", "# changed")).unwrap();
+        let error = render(&parsed, "rewrite", candidate).unwrap_err();
+        assert_eq!(error.code as u8, 3);
+        assert!(error.to_string().contains("file changed since the run"));
+    }
 }

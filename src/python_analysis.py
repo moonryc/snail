@@ -324,11 +324,39 @@ def analyze(request):
                     refuse('shadowed builtin decorator ' + symbol.get_name())
         if any(isinstance(value, ast.ImportFrom) and any(alias.name == '*' for alias in value.names) for value in tree.body):
             refuse('unknown wildcard module context')
-    return {'code': measured, 'entry': entry,
+    answer = {'code': measured, 'entry': entry,
             'ast': ast.dump(normalized, include_attributes=False),
             'indent': indent, 'receiver': receiver, 'decorators': decorators,
             'receiver_prefix': receiver_prefix, 'receiver_comma': receiver_comma,
             'imports': import_requests(declaration)}
+    if request.get('scaffold', False):
+        answer['input_types'] = scaffold_types(declaration)
+    return answer
+
+
+def scaffold_types(node):
+    def hint(value):
+        scalar = {'int': {'type': 'number', 'domain': 'integer'},
+                  'float': {'type': 'number'}, 'bool': {'type': 'boolean'}, 'str': {'type': 'string'}}
+        if isinstance(value, ast.Name):
+            return scalar.get(value.id)
+        if isinstance(value, ast.Subscript) and isinstance(value.value, ast.Name) and value.value.id == 'list':
+            inner = hint(value.slice)
+            return {'type': 'array', 'items': inner} if inner else None
+    if node.args.vararg or node.args.kwarg or node.args.kwonlyargs:
+        return None
+    values = []
+    for arg in node.args.posonlyargs + node.args.args:
+        if not isinstance(arg.annotation, ast.Constant) or type(arg.annotation.value) is not str:
+            return None
+        try:
+            value = hint(ast.parse(arg.annotation.value, mode='eval').body)
+        except (SyntaxError, ValueError, RecursionError):
+            return None
+        if value is None:
+            return None
+        values.append(value)
+    return values
 
 
 def restore(request):

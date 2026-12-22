@@ -15,6 +15,8 @@ use std::time::Duration;
 pub(crate) mod canonical;
 #[cfg(snail_python_native)]
 pub(crate) mod dependencies;
+#[cfg(snail_python_native)]
+pub(crate) mod doctor;
 pub(crate) mod input_policy;
 pub(crate) mod inputs;
 #[cfg(snail_python_native)]
@@ -144,13 +146,22 @@ pub struct Declaration {
 pub fn worker_dispatch() -> Option<u8> {
     let mut args = std::env::args_os();
     args.next();
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("__snail-python-worker")) {
+    let command = args.next();
+    let doctor = command.as_deref() == Some(std::ffi::OsStr::new("__snail-python-doctor"));
+    if !doctor && command.as_deref() != Some(std::ffi::OsStr::new("__snail-python-worker")) {
         return None;
     }
     #[cfg(snail_python_native)]
-    let result = match (args.next(), args.next()) {
-        (Some(path), None) => worker::run(path.into()),
-        _ => Err(Error::invalid("invalid Python worker invocation")),
+    let result = if doctor {
+        match (args.next(), args.next(), args.next()) {
+            (Some(plan), Some(root), None) => doctor::run_child(plan.into(), root.into()),
+            _ => Err(Error::invalid("invalid Python doctor invocation")),
+        }
+    } else {
+        match (args.next(), args.next()) {
+            (Some(path), None) => worker::run(path.into()),
+            _ => Err(Error::invalid("invalid Python worker invocation")),
+        }
     };
     #[cfg(not(snail_python_native))]
     let result: Result<(), Error> = Err(unavailable("this build has no native Python adapter"));
@@ -426,6 +437,26 @@ impl Metadata {
             ));
         }
         Ok(imports)
+    }
+    pub(crate) fn scaffold(
+        &self,
+        source: &str,
+        file: Option<(&str, usize, usize)>,
+    ) -> Result<(Declaration, Vec<Value>), Error> {
+        self.validate_identity()?;
+        let mut request = json!({"source":source,"range_only":true,"scaffold":true});
+        if let Some((full, start, end)) = file {
+            request["file"] = full.into();
+            request["start"] = start.into();
+            request["end"] = end.into();
+        }
+        let mut answer = probe(&self.selected, ANALYSIS, &[], &request)?;
+        Self::range_result(&answer)?;
+        let types:Vec<Value>=serde_json::from_value(answer["input_types"].take()).map_err(|_|Error::new(ExitCode::Usage,"Python init requires fixed positional arguments with simple inert string annotations; specify the input schema manually for other signatures"))?;
+        answer.as_object_mut().unwrap().remove("ok");
+        let declaration = serde_json::from_value(answer)
+            .map_err(|error| Error::internal("decode Python scaffold", error))?;
+        Ok((declaration, types))
     }
     pub(crate) fn analyze_code_file(
         &self,

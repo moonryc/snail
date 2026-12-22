@@ -33,6 +33,15 @@ pub fn read(range: &Range, base: &Path, language: &str) -> Result<(String, Strin
     let (code, hash, _) = read_details(range, base, language)?;
     Ok((code, hash))
 }
+pub(crate) fn python_scaffold(
+    range: &Range,
+    base: &Path,
+    metadata: &crate::python::Metadata,
+) -> Result<(crate::python::Declaration, Vec<Value>), Error> {
+    let (code, _, full) = read_details(range, base, "python")?;
+    metadata.scaffold(&code, Some((&full, range.start_line, range.end_line)))
+}
+
 pub(crate) fn selection(
     range: &Range,
     base: &Path,

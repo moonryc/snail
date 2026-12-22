@@ -2,8 +2,13 @@
 
 ## Unreleased
 
-- Document the proposed Python-function and SQLite-query execution contracts;
-  neither backend is implemented by this design document.
+- Add the development Python native execution backend and its [runtime contract](docs/python.md).
+  CLI integration and final verification remain in progress; the SQLite design is
+  still a proposal.
+- Preserve Python JSON object order and numeric kinds. Reserve the two serde_json
+  private object keys across languages and preserve legacy cache canonicalization.
+- Ordered JSON adds exact dependencies equivalent 1.0.3, foldhash 0.2.0,
+  hashbrown 0.17.2 and indexmap 2.15.0.
 
 ## 1.5.1
 

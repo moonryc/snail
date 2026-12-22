@@ -8,12 +8,14 @@ use std::path::{Path, PathBuf};
 pub enum Language {
     Ts,
     Sql,
+    Python,
 }
 impl Language {
     pub fn name(self) -> &'static str {
         match self {
             Self::Ts => "ts",
             Self::Sql => "sql",
+            Self::Python => "python",
         }
     }
 }
@@ -31,13 +33,40 @@ pub fn skeleton_with_repo(
     lines: Option<&str>,
     repo: Option<&Path>,
 ) -> Result<Value, Error> {
+    skeleton_with_interpreter(language, file, lines, repo, None)
+}
+pub fn skeleton_with_interpreter(
+    language: Language,
+    file: Option<&Path>,
+    lines: Option<&str>,
+    repo: Option<&Path>,
+    interpreter: Option<&Path>,
+) -> Result<Value, Error> {
+    let base =
+        std::env::current_dir().map_err(|e| Error::internal("cannot resolve source base", e))?;
+    let python = if matches!(language, Language::Python) {
+        Some(crate::python::Metadata::discover(
+            interpreter
+                .ok_or_else(|| Error::new(ExitCode::Usage, "Python init requires --interpreter"))?,
+            &base,
+        )?)
+    } else {
+        if interpreter.is_some() {
+            return Err(Error::new(
+                ExitCode::Usage,
+                "--interpreter requires --lang python",
+            ));
+        }
+        None
+    };
+    let mut python_signature = None;
     if file.is_some() != lines.is_some() {
         return Err(Error::new(
             ExitCode::Usage,
             "--code-file and --lines must be supplied together",
         ));
     }
-    let mut original = json!({"code": match language { Language::Ts => "function f(x: number): number { return x; }", Language::Sql => "SELECT 1 AS value;" }});
+    let mut original = json!({"code": match language { Language::Ts => "function f(x: number): number { return x; }", Language::Sql => "SELECT 1 AS value;", Language::Python => "def f(x: 'int'):\n    return x\n" }});
     let mut source_file = None;
     let code = if let (Some(file), Some(lines)) = (file, lines) {
         let (start, end) = lines.split_once('-').ok_or_else(|| {
@@ -54,7 +83,14 @@ pub fn skeleton_with_repo(
         };
         let base = std::env::current_dir()
             .map_err(|e| Error::internal("cannot resolve source base", e))?;
-        let (code, _) = crate::code_file::read(&range, &base, language.name())?;
+        let code = if let Some(metadata) = &python {
+            let (declaration, types) = crate::code_file::python_scaffold(&range, &base, metadata)?;
+            let code = declaration.code.clone();
+            python_signature = Some((declaration, types));
+            code
+        } else {
+            crate::code_file::read(&range, &base, language.name())?.0
+        };
         // Absolute reference stays correct whether stdout is redirected or --out is used.
         let path: PathBuf = std::fs::canonicalize(base.join(file))
             .map_err(|_| Error::invalid("cannot resolve code_file"))?;
@@ -90,6 +126,25 @@ pub fn skeleton_with_repo(
                 let args: Vec<_> = types.iter().map(ts_example).collect();
                 manifest["inputs"]["types"] = json!(types);
                 manifest["inputs"]["cases"] = json!([{"args":args}]);
+            }
+        }
+        Language::Python => {
+            let metadata = python.as_ref().unwrap();
+            let (declaration, types) = match python_signature {
+                Some(value) => value,
+                None => metadata.scaffold(&code, None)?,
+            };
+            let args: Vec<_> = types.iter().map(ts_example).collect();
+            manifest["python"] = json!({"interpreter":metadata.selected});
+            manifest["original"]["entry"] = declaration.entry.into();
+            manifest["inputs"]["types"] = json!(types);
+            manifest["inputs"]["cases"] = json!([{"args":args}]);
+            manifest["inputs"]["generated_sizes"] = json!([10, 100, 1000]);
+            if let Some(repo) = repo {
+                manifest["repo"] = json!(
+                    std::fs::canonicalize(repo)
+                        .map_err(|_| Error::invalid("cannot resolve repo"))?
+                );
             }
         }
         Language::Sql => {

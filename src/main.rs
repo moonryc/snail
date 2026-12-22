@@ -71,6 +71,9 @@ enum Commands {
     Init {
         #[arg(long, value_enum)]
         lang: snail::init::Language,
+        /// Explicit CPython executable for the Python scaffold
+        #[arg(long, required_if_eq("lang", "python"))]
+        interpreter: Option<PathBuf>,
         #[arg(long)]
         out: Option<PathBuf>,
         #[arg(long, requires = "lines")]
@@ -82,6 +85,9 @@ enum Commands {
     Doctor {
         #[arg(long)]
         json: bool,
+        /// Check the selected Python runtime instead of JavaScript
+        #[arg(long)]
+        interpreter: Option<PathBuf>,
     },
     #[command(name = "__doctor-pg", hide = true)]
     DoctorPg,
@@ -111,6 +117,7 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
     match &cli.command {
         Some(Commands::Init {
             lang,
+            interpreter,
             out,
             code_file,
             lines,
@@ -119,11 +126,12 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
                 usage.protect_path(source);
             }
             usage.language = Some(lang.name());
-            let scaffold = snail::init::skeleton_with_repo(
+            let scaffold = snail::init::skeleton_with_interpreter(
                 *lang,
                 code_file.as_deref(),
                 lines.as_deref(),
                 cli.repo.as_deref(),
+                interpreter.as_deref(),
             )?;
             let mut bytes = serde_json::to_vec_pretty(&scaffold)
                 .map_err(|e| Error::internal("serialize scaffold", e))?;
@@ -145,14 +153,15 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
             }
             return Ok(());
         }
-        Some(Commands::Doctor { json }) => {
-            return snail::doctor::run_with_repo(
+        Some(Commands::Doctor { json, interpreter }) => {
+            return snail::doctor::run_with_interpreter(
                 cli.workdir.as_deref(),
                 cli.pg_url.as_deref(),
                 cli.pg_allow_remote_plaintext,
                 *json,
                 cli.no_usage_log,
                 cli.repo.as_deref(),
+                interpreter.as_deref(),
             );
         }
         Some(Commands::DoctorPg) => {
