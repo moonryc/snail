@@ -395,7 +395,7 @@ impl Policy {
         match t {
             Type::Nullable { of } => {
                 if matches!(coverage,Some(Coverage::Wrapper{node:n,branch:"null"})if *n==node)
-                    || (!present && index % 4 == 0)
+                    || (!present && index.is_multiple_of(4))
                 {
                     budget.charge(32)?;
                     return Ok(Literal::Null);
@@ -413,7 +413,7 @@ impl Policy {
                     });
                 }
                 if !present && index % 4 < 2 {
-                    return Ok(if index % 4 == 0 {
+                    return Ok(if index.is_multiple_of(4) {
                         Literal::Omitted
                     } else {
                         Literal::Undefined
@@ -514,7 +514,7 @@ impl Policy {
                 budget.add_bytes(units.len() * 2)?;
                 Literal::Text(units)
             }
-            Type::Boolean {} => Literal::Boolean(index % 2 != 0),
+            Type::Boolean {} => Literal::Boolean(!index.is_multiple_of(2)),
             Type::Null {} => Literal::Null,
             Type::Array {
                 items, unique_by, ..
@@ -545,7 +545,7 @@ impl Policy {
                     if unique_by.is_empty() {
                         values.push(self.generate(
                             items,
-                            if edge && index % 3 == 0 {
+                            if edge && index.is_multiple_of(3) {
                                 index
                             } else {
                                 position(index, part as u32)
@@ -626,7 +626,11 @@ impl Policy {
             let r = self.random(position(index, part as u32));
             let cap = atom.max.min(atom.min.max(size as usize));
             let n = if edge {
-                if index % 2 != 0 { atom.max } else { atom.min }
+                if !index.is_multiple_of(2) {
+                    atom.max
+                } else {
+                    atom.min
+                }
             } else {
                 atom.min + r as usize % (cap - atom.min + 1)
             };

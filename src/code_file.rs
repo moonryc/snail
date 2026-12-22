@@ -87,7 +87,7 @@ fn read_details(
     }
     let start = lines[..range.start_line - 1].iter().map(|l| l.len()).sum();
     let end = lines[..range.end_line].iter().map(|l| l.len()).sum();
-    let jsx = if language != "sql" {
+    let jsx = if language != "sql" && language != "python" {
         let jsx_possible = path
             .extension()
             .is_some_and(|e| ["tsx", "jsx", "js", "mjs", "cjs"].iter().any(|v| e == *v));
@@ -104,7 +104,9 @@ fn read_details(
     // JSX after the range cannot alter prior boundaries; do not feed its text
     // (including apostrophes) back into the ordinary JS lexer.
     let lexical = if jsx.is_some() { &text[..end] } else { text };
-    crate::source_lex::boundaries(lexical, language, start, end)?;
+    if language != "python" {
+        crate::source_lex::boundaries(lexical, language, start, end)?;
+    }
     if language != "sql"
         && path.extension().is_some_and(|e| e == "tsx" || e == "jsx")
         && !crate::source_lex::top_level_prefix(&text[..start])
@@ -121,7 +123,11 @@ fn read_details(
     Ok((
         code,
         format!("{:x}", Sha256::digest(&bytes)),
-        text[..start].to_owned(),
+        if language == "python" {
+            text.to_owned()
+        } else {
+            text[..start].to_owned()
+        },
     ))
 }
 
@@ -129,6 +135,22 @@ pub fn resolve(value: &mut Value, base: &Path) -> Result<Vec<Record>, Error> {
     let language = value["language"].as_str().unwrap_or("").to_owned();
     let mut records = Vec::new();
     let entry = value["original"]["entry"].as_str().map(str::to_owned);
+    let python = if language == "python"
+        && (value["original"].get("code_file").is_some()
+            || value["candidates"].as_array().is_some_and(|candidates| {
+                candidates
+                    .iter()
+                    .any(|candidate| candidate.get("code_file").is_some())
+            })) {
+        let options: crate::python::Options = serde_json::from_value(value["python"].clone())
+            .map_err(|_| Error::invalid("Python requires an explicit interpreter"))?;
+        Some(crate::python::Metadata::discover(
+            &options.interpreter,
+            base,
+        )?)
+    } else {
+        None
+    };
     if let Some(original) = value.get_mut("original") {
         resolve_variant(
             original,
@@ -136,6 +158,7 @@ pub fn resolve(value: &mut Value, base: &Path) -> Result<Vec<Record>, Error> {
             &language,
             base,
             entry.as_deref(),
+            python.as_ref(),
             &mut records,
         )?;
     }
@@ -148,6 +171,7 @@ pub fn resolve(value: &mut Value, base: &Path) -> Result<Vec<Record>, Error> {
                 &language,
                 base,
                 entry.as_deref(),
+                python.as_ref(),
                 &mut records,
             )?;
         }
@@ -172,6 +196,7 @@ fn resolve_variant(
     language: &str,
     base: &Path,
     entry: Option<&str>,
+    python: Option<&crate::python::Metadata>,
     records: &mut Vec<Record>,
 ) -> Result<(), Error> {
     let Some(object) = value.as_object_mut() else {
@@ -186,7 +211,16 @@ fn resolve_variant(
     let range: Range =
         serde_json::from_value(range).map_err(|_| Error::invalid("invalid code_file object"))?;
     let (code, file_hash, prefix) = read_details(&range, base, language)?;
-    let fragment = if language == "sql" {
+    let fragment = if let Some(metadata) = python {
+        Some(Fragment::python(
+            &code,
+            &prefix,
+            range.start_line,
+            range.end_line,
+            entry,
+            metadata,
+        )?)
+    } else if language == "sql" {
         let statements =
             sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &code)
                 .map_err(|_| Error::invalid("code_file range must parse as one SQL statement"))?;
@@ -337,6 +371,107 @@ mod tests {
             "async function f(){return /[{}]/.test('{}');}",
         ] {
             assert!(function_shape(code), "{code}");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    fn python_range(
+        root: &Path,
+        source: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<(Value, Vec<Record>), Error> {
+        fs::write(root.join("rows.py"), source).unwrap();
+        let interpreter = PathBuf::from(
+            std::env::var_os("SNAIL_TEST_PYTHON").unwrap_or_else(|| "python3.12".into()),
+        );
+        let mut value = json!({"language":"python","python":{"interpreter":interpreter},"original":{"entry":"f","code_file":{"path":"rows.py","start_line":start,"end_line":end}},"candidates":[]});
+        let records = resolve(&mut value, root)?;
+        Ok((value, records))
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn python_range_never_executes_surrounding_module() {
+        let root = tempfile::tempdir().unwrap();
+        let source = "raise RuntimeError('not executed')\n\ndef f(xs):\n    return sorted(xs)\n";
+        let (value, records) = python_range(root.path(), source, 3, 4).unwrap();
+        assert_eq!(
+            value["original"]["code"],
+            "def f(xs):\n    return sorted(xs)\n"
+        );
+        assert_eq!(
+            records[0].file_hash,
+            format!("{:x}", Sha256::digest(source.as_bytes()))
+        );
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn python_range_method_round_trip_preserves_string_tokens() {
+        let root = tempfile::tempdir().unwrap();
+        for (decorator, receiver) in [
+            ("", "self, "),
+            ("    @classmethod\n", "cls, "),
+            ("    @staticmethod\n", ""),
+        ] {
+            let selected = format!(
+                "{decorator}    def f({receiver}xs):\n        text = \"\"\"start\n  literal\n      end\"\"\"\n        return (text, sorted(xs))\n"
+            );
+            let source = format!("class Rows:\n{selected}");
+            let (value, records) =
+                python_range(root.path(), &source, 2, source.lines().count()).unwrap();
+            let measured = value["original"]["code"].as_str().unwrap();
+            assert_eq!(
+                measured
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .collect::<String>(),
+                "deff(xs):"
+            );
+            let restored = records[0]
+                .fragment
+                .as_ref()
+                .unwrap()
+                .replacement(measured)
+                .unwrap();
+            assert_eq!(restored, selected);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn python_range_refuses_partial_and_stateful_context() {
+        let root = tempfile::tempdir().unwrap();
+        for (source, start, end, code) in [
+            (
+                "def f(xs):\n    return xs\ndef g(xs):\n    return xs\n",
+                1,
+                4,
+                crate::error::ExitCode::InvalidManifest,
+            ),
+            (
+                "class Rows:\n    @staticmethod\n    def f(xs):\n        return xs\n",
+                2,
+                2,
+                crate::error::ExitCode::InvalidManifest,
+            ),
+            (
+                "class Rows:\n    def f(self,xs):\n        return [self for x in xs]\n",
+                2,
+                3,
+                crate::error::ExitCode::Unsupported,
+            ),
+            (
+                "VALUE = 1\ndef f(xs):\n    return VALUE\n",
+                2,
+                3,
+                crate::error::ExitCode::Unsupported,
+            ),
+        ] {
+            let error = match python_range(root.path(), source, start, end) {
+                Ok(_) => panic!("range was admitted"),
+                Err(error) => error,
+            };
+            assert_eq!(error.code, code, "{error}");
         }
     }
 }

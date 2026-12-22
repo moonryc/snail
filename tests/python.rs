@@ -9,11 +9,14 @@ fn interpreter() -> String {
     std::env::var("SNAIL_TEST_PYTHON").unwrap_or_else(|_| "python3.12".into())
 }
 fn run(original: &str, candidate: &str) -> (Output, Value) {
+    run_original(json!({"code":original,"entry":"f"}), candidate)
+}
+fn run_original(original: Value, candidate: &str) -> (Output, Value) {
     let _serial = EXECUTION.lock().unwrap_or_else(|error| error.into_inner());
     let root = tempfile::tempdir().unwrap();
     let manifest = json!({
         "version":1,"language":"python","python":{"interpreter":interpreter()},
-        "original":{"code":original,"entry":"f"},
+        "original":original,
         "candidates":[{"id":"alternative","code":candidate,"source":"agent"}],
         "inputs":{"cases":[{"args":[[1,3,2]]}],"generated_sizes":[10,100,1000],
             "types":[{"type":"array","items":{"type":"number","domain":"integer"}}],"seed":7}
@@ -197,4 +200,36 @@ fn python_registration_and_gc_admission_bans_are_named() {
         refused(&output, &report);
         assert!(format!("{report} {}", String::from_utf8_lossy(&output.stderr)).contains(name));
     }
+}
+
+#[test]
+fn unused_method_receiver_is_adapted_without_executing_file_context() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("rows.py");
+    std::fs::write(&path,"raise RuntimeError('not executed')\nclass Rows:\n    @classmethod\n    def f(cls,xs):\n        return sorted(xs)\n").unwrap();
+    let (output, report) = run_original(
+        json!({"entry":"f","code_file":{"path":path,"start_line":3,"end_line":5}}),
+        "def f(xs):\n    return sorted(xs)\n",
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        matches!(
+            report["candidates"][0]["status"].as_str(),
+            Some("passed" | "winner")
+        ),
+        "{}",
+        report["candidates"][0]["reason"]
+    );
+    assert_eq!(
+        report["original_measurements"]["post_timing_checks_passed"],
+        true
+    );
+    assert_eq!(
+        report["candidates"][0]["measurements"]["post_timing_checks_passed"],
+        true
+    );
 }

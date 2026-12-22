@@ -672,3 +672,14 @@ its explicit configuration paths. Related checks: metadata10/10,3.09 s; native
 bridge13 fixtures in1/1,7.11 s; CLI7/7,71.96 s; restored owner proof1/1,6.87 s.
 All counts exclude filtered tests and contain no ignored/skipped cases. Startup
 and isolated CLI execution remain the dominant steps; no timing-policy changes.
+
+Python source ranges use the selected interpreter's independent AST/token parser.
+Changed source-range contracts3/3,2.81 s (compile1.33 s); the native method-range
+CLI contract1/1,6.95 s (compile4.39 s). Method/default receiver restoration is
+proved against the measured declaration AST, including literal contents. The
+line-prefixing counterexample was rejected for changing string constants and
+failed0/1 in0.45 s. The initial unsupported range path failed0/3 in0.01 s
+(compile3.23 s); the fixture's interpreter must serialize as a path, not OsString.
+Related source-range tests5/5,2.80 s; declaration tests10/10,3.07 s; Python CLI
+8/8,78.20 s. Only structural import requests are permitted during range proof;
+execution independently admits each dependency against the selected environment.

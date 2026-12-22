@@ -427,6 +427,59 @@ impl Metadata {
         }
         Ok(imports)
     }
+    pub(crate) fn analyze_code_file(
+        &self,
+        source: &str,
+        file: &str,
+        start: usize,
+        end: usize,
+        entry: Option<&str>,
+    ) -> Result<Declaration, Error> {
+        self.validate_identity()?;
+        let mut answer = probe(
+            &self.selected,
+            ANALYSIS,
+            &[],
+            &json!({"source":source,"file":file,"start":start,"end":end,"entry":entry,"range_only":true}),
+        )?;
+        Self::range_result(&answer)?;
+        answer.as_object_mut().unwrap().remove("ok");
+        serde_json::from_value(answer)
+            .map_err(|error| Error::internal("decode Python source range", error))
+    }
+    pub(crate) fn restore_code_file(
+        &self,
+        declaration: &Declaration,
+        candidate: &str,
+    ) -> Result<String, Error> {
+        self.validate_identity()?;
+        let answer = probe(
+            &self.selected,
+            ANALYSIS,
+            &[],
+            &json!({"source":candidate,"restore":declaration}),
+        )?;
+        Self::range_result(&answer)?;
+        answer["source"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Error::invalid("invalid Python source replacement"))
+    }
+    fn range_result(answer: &Value) -> Result<(), Error> {
+        if answer["ok"] == true {
+            return Ok(());
+        }
+        Err(Error::new(
+            if answer["invalid"] == true {
+                ExitCode::InvalidManifest
+            } else {
+                ExitCode::Unsupported
+            },
+            answer["error"]
+                .as_str()
+                .unwrap_or("Python source range is unsupported"),
+        ))
+    }
     pub fn analyze_range(
         &self,
         file: &str,

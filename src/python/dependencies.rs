@@ -300,17 +300,17 @@ impl<'a> Graph<'a> {
                 let mut version = None;
                 let mut requirements = Vec::new();
                 for line in text.lines().take_while(|line| !line.is_empty()) {
-                    if let Some(value) = line.strip_prefix("Name: ") {
-                        if package.replace(value.to_string()).is_some() {
-                            return Err(unsupported("duplicate Python distribution name metadata"));
-                        }
+                    if let Some(value) = line.strip_prefix("Name: ")
+                        && package.replace(value.to_string()).is_some()
+                    {
+                        return Err(unsupported("duplicate Python distribution name metadata"));
                     }
-                    if let Some(value) = line.strip_prefix("Version: ") {
-                        if version.replace(value.to_string()).is_some() {
-                            return Err(unsupported(
-                                "duplicate Python distribution version metadata",
-                            ));
-                        }
+                    if let Some(value) = line.strip_prefix("Version: ")
+                        && version.replace(value.to_string()).is_some()
+                    {
+                        return Err(unsupported(
+                            "duplicate Python distribution version metadata",
+                        ));
                     }
                     if let Some(value) = line.strip_prefix("Requires-Dist: ") {
                         let name = value
@@ -588,7 +588,7 @@ impl Graph<'_> {
             self.native.insert(name.into());
             return Ok(None);
         }
-        Err(missing(name, &[self.metadata.stdlib.clone()]))
+        Err(missing(name, std::slice::from_ref(&self.metadata.stdlib)))
     }
     fn optional_child(&self, name: &str) -> bool {
         if !module_name(name) {

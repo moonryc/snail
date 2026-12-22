@@ -8,6 +8,7 @@ pub(crate) struct Fragment {
     export: String,
     default: bool,
     method: Option<Method>,
+    python: Option<(crate::python::Metadata, crate::python::Declaration)>,
 }
 #[derive(Clone)]
 struct Method {
@@ -24,6 +25,28 @@ fn invalid() -> Error {
 impl Fragment {
     pub fn is_method(&self) -> bool {
         self.method.is_some()
+            || self
+                .python
+                .as_ref()
+                .is_some_and(|(_, declaration)| !declaration.indent.is_empty())
+    }
+    pub(super) fn python(
+        source: &str,
+        file: &str,
+        start: usize,
+        end: usize,
+        entry: Option<&str>,
+        metadata: &crate::python::Metadata,
+    ) -> Result<Self, Error> {
+        let declaration = metadata.analyze_code_file(source, file, start, end, entry)?;
+        Ok(Self {
+            code: declaration.code.clone(),
+            source: source.into(),
+            export: String::new(),
+            default: false,
+            method: None,
+            python: Some((metadata.clone(), declaration)),
+        })
     }
 
     pub fn parse(source: &str, prefix: &str, entry: Option<&str>) -> Result<Self, Error> {
@@ -85,6 +108,7 @@ impl Fragment {
                 export,
                 default,
                 method: None,
+                python: None,
             });
         }
         if !export.is_empty() {
@@ -100,15 +124,19 @@ impl Fragment {
             export,
             default,
             method: Some(method),
+            python: None,
         })
     }
     pub fn validate_method_candidate(&self, candidate: &str) -> Result<(), Error> {
-        if self.method.is_some() {
+        if self.method.is_some() || self.python.is_some() {
             self.replacement(candidate)?;
         }
         Ok(())
     }
     pub fn replacement(&self, candidate: &str) -> Result<String, Error> {
+        if let Some((metadata, declaration)) = &self.python {
+            return metadata.restore_code_file(declaration, candidate);
+        }
         if let Some(method) = &self.method {
             no_method_context(candidate, &method.class_name)?;
             let code = if function_shape(candidate) {

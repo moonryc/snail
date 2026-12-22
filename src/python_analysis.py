@@ -263,7 +263,12 @@ def analyze(request):
     if ast.dump(expected, include_attributes=False) != ast.dump(normalized, include_attributes=False):
         refuse('source adapter changed executable nodes or string constants')
     declaration = normalized.body[0]
-    globals_used = inspect_function(declaration, measured, set(request.get('packages', [])), entry)
+    packages = set(request.get('packages', []))
+    if request.get('range_only', False):
+        # Range proof is structural, not dependency admission. Execution still
+        # independently resolves every requested module against its allowlist.
+        packages.update(value['module'].split('.')[0] for value in import_requests(declaration) if value['module'])
+    globals_used = inspect_function(declaration, measured, packages, entry)
     if parent is not None:
         if parent.bases or parent.keywords or parent.decorator_list:
             refuse('inherited, metaclass or decorated class context')
@@ -326,6 +331,36 @@ def analyze(request):
             'imports': import_requests(declaration)}
 
 
+def restore(request):
+    original = request['restore']
+    candidate = analyze({'source': request['source'], 'entry': original['entry'], 'range_only': True})
+    emitted = candidate['code']
+    if original['receiver'] is not None:
+        tokens = list(tokenize.generate_tokens(io.StringIO(emitted).readline))
+        left = next(token for token in tokens if token.string == '(')
+        rows = emitted.splitlines(keepends=True)
+        offset = sum(map(len, rows[:left.end[0] - 1])) + left.end[1]
+        emitted = emitted[:offset] + original['receiver_prefix'] + emitted[offset:]
+    indent = original['indent']
+    protected, fstrings = set(), []
+    for token in tokenize.generate_tokens(io.StringIO(emitted).readline):
+        if token.type == tokenize.STRING:
+            protected.update(range(token.start[0] + 1, token.end[0] + 1))
+        elif token.type == tokenize.FSTRING_START:
+            fstrings.append(token.start[0])
+        elif token.type == tokenize.FSTRING_END:
+            protected.update(range(fstrings.pop() + 1, token.end[0] + 1))
+    emitted = ''.join(line if index in protected else indent + line
+                      for index, line in enumerate(emitted.splitlines(keepends=True), 1))
+    emitted = ''.join(indent + '@' + name + '\n' for name in original['decorators']) + emitted
+    context = 'class SourceContext:\n' + emitted if indent else emitted
+    proven = analyze({'source': emitted, 'file': context, 'start': 2 if indent else 1,
+                      'end': len(context.splitlines()), 'entry': original['entry'], 'range_only': True})
+    if proven['ast'] != candidate['ast']:
+        refuse('source adapter changed executable nodes or string constants')
+    return {'source': emitted}
+
+
 def dependency(request):
     source = request['module_source']
     if len(source.encode('utf-8')) > 8 * 1024 * 1024:
@@ -370,7 +405,7 @@ def dependency(request):
 
 try:
     request = json.load(sys.stdin)
-    answer = {'ok': True, **(dependency(request) if 'module_source' in request else analyze(request))}
+    answer = {'ok': True, **(restore(request) if 'restore' in request else dependency(request) if 'module_source' in request else analyze(request))}
 except (Refusal, SyntaxError, ValueError, TypeError, KeyError, StopIteration, tokenize.TokenError, RecursionError) as error:
-    answer = {'ok': False, 'error': str(error)[:240]}
+    answer = {'ok': False, 'error': str(error)[:240], 'invalid': isinstance(error, (SyntaxError, tokenize.TokenError)) or 'range must contain exactly one' in str(error)}
 sys.stdout.write(json.dumps(answer, ensure_ascii=True, allow_nan=False) + '\n')
