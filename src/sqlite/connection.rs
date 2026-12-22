@@ -21,6 +21,11 @@ pub struct SetupIdentity {
     pub limits: resources::ConnectionLimits,
     pub hard_heap_bytes: i64,
     pub cache_kib: i32,
+    pub mmap_bytes: i64,
+    pub temp_store_memory: bool,
+    pub defensive: bool,
+    pub trusted_schema: bool,
+    pub extensions_enabled: bool,
 }
 
 /// Borrows the OS readiness token, which in turn borrows the owned snapshot.
@@ -181,6 +186,11 @@ impl<'a> Connection<'a> {
             limits,
             hard_heap_bytes: heap,
             cache_kib: resources::CACHE_KIB,
+            mmap_bytes: 0,
+            temp_store_memory: true,
+            defensive: true,
+            trusted_schema: false,
+            extensions_enabled: false,
         });
         Ok(())
     }
