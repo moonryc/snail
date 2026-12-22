@@ -391,3 +391,9 @@ bindings, keyset preconditions, distinct arguments, return/throw and
 null/undefined. Nine proofs passed in 2.28 s; the slowest phase is CLI startup
 and correctness checking. Execution proofs use quick mode. No private fixtures,
 installed packages, containment probes or precise performance runs are needed.
+
+The complete 1.5.0 strict gate passed 360/360 tests, zero failures/ignored/skips,
+plus doctests and 20 runner-policy contracts in 385.986 s. The slowest serial
+group was known-fix qualification (69.355 s). Locked offline build, fmt and
+all-target clippy with warnings denied passed. Both disposable PostgreSQL 18
+fixtures were stopped afterward.
