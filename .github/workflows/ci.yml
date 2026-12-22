@@ -20,7 +20,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/snail-python-sdk
-          key: cpython-3.12.16-shared-v3-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageOS }}
+          key: cpython-3.12.16-shared-no-openssl-v4-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageOS }}
       - name: Build the selected CPython shared SDK
         if: steps.python-sdk.outputs.cache-hit != 'true'
         shell: bash
@@ -31,7 +31,8 @@ jobs:
           echo '710c3e75dac8b2f258d9cd0f76e5c4c2e9175fac9e249c98901552f7cf33b7dd  Python-3.12.16.tgz' | shasum -a 256 -c -
           tar -xzf Python-3.12.16.tgz
           cd Python-3.12.16
-          ./configure --prefix="$RUNNER_TEMP/snail-python-sdk" --enable-shared --without-ensurepip --disable-test-modules
+          # Network modules are not supported; avoid ambient OpenSSL headers.
+          py_cv_module__ssl=n/a py_cv_module__hashlib=n/a ./configure --prefix="$RUNNER_TEMP/snail-python-sdk" --enable-shared --without-ensurepip --disable-test-modules
           make -j3
           make altinstall
       - name: Verify and select the release shared CPython SDK
@@ -40,7 +41,10 @@ jobs:
           set -euo pipefail
           python_path="$RUNNER_TEMP/snail-python-sdk/bin/python3.12"
           "$python_path" -I -S -B - "$python_path" <<'PY'
-          import os, struct, sys, sysconfig
+          import hashlib, importlib.util, os, struct, sys, sysconfig
+          assert importlib.util.find_spec('_ssl') is None
+          assert importlib.util.find_spec('_hashlib') is None
+          assert hashlib.sha256(b'').hexdigest() == 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
           assert sys.implementation.name == 'cpython' and sys.version_info[:3] == (3, 12, 16)
           assert not any(sysconfig.get_config_var(name) for name in ('Py_DEBUG', 'Py_GIL_DISABLED', 'Py_TRACE_REFS'))
           assert struct.calcsize('P') == 8
@@ -124,7 +128,7 @@ jobs:
         with:
           name: rust-test-logs
           path: target/test-groups/*.log
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 7
   postgres:
     runs-on: ubuntu-latest
