@@ -2,7 +2,7 @@
 use super::snapshot::{SnapshotDescriptor, WorkerSnapshot};
 use crate::error::{Error, ExitCode};
 use std::ffi::OsStr;
-use std::io::{BufRead, Read};
+use std::io::{BufRead, Read, Write};
 use std::marker::PhantomData;
 use std::rc::Rc;
 
@@ -21,6 +21,7 @@ struct Bootstrap {
     launch: LaunchIdentity,
     snapshot: SnapshotDescriptor,
     cpu_seconds: u64,
+    inspection_sql: Option<String>,
 }
 
 /// Only the private worker entry constructs this non-transferable role.
@@ -136,7 +137,73 @@ fn read_bootstrap(input: &mut impl BufRead) -> Result<Bootstrap, Error> {
     if !(1..=super::worker_policy::CPU_SECONDS_MAX).contains(&plan.cpu_seconds) {
         return Err(Error::invalid("invalid SQLite worker CPU allowance"));
     }
+    if plan
+        .inspection_sql
+        .as_ref()
+        .is_some_and(|sql| sql.is_empty() || sql.len() > super::resources::MAX_SQL_BYTES as usize)
+    {
+        return Err(Error::invalid("invalid SQLite inspection SQL"));
+    }
     Ok(plan)
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Inspection {
+    library_version: String,
+    snapshot_digest: [u8; 32],
+    snapshot_bytes: u64,
+    table: String,
+    ordered: bool,
+    total_order: bool,
+    cache_kib: i32,
+    mmap_bytes: i64,
+    hard_heap_bytes: i64,
+    defensive: bool,
+    trusted_schema: bool,
+    extensions_enabled: bool,
+}
+
+fn inspect<'a>(
+    ready: &'a super::boundary::Ready<'a>,
+    role: &WorkerRole,
+    sql: &str,
+) -> Result<Inspection, Error> {
+    let connection = super::connection::Connection::open(ready).map_err(unavailable)?;
+    let result = (|| {
+        role.recheck()?;
+        let schema = super::admission::verified_schema(connection.catalog().map_err(unavailable)?)
+            .map_err(unsupported)?;
+        let stamp = ready.snapshot().revalidated_stamp().map_err(unsupported)?;
+        if !schema.matches_image(&stamp) {
+            return Err(unsupported("SQLite schema image changed"));
+        }
+        let facts = super::admission::analyze(sql, &schema).map_err(unsupported)?;
+        if !facts.matches(sql, &schema) {
+            return Err(unsupported("SQLite statement admission changed"));
+        }
+        let setup = connection
+            .setup_identity()
+            .ok_or_else(|| unavailable("SQLite setup identity unavailable"))?;
+        role.recheck()?;
+        Ok(Inspection {
+            library_version: setup.runtime.version.clone(),
+            snapshot_digest: stamp.digest,
+            snapshot_bytes: stamp.bytes,
+            table: facts.table_name().to_owned(),
+            ordered: facts.ordered(),
+            total_order: facts.total_order(),
+            cache_kib: setup.cache_kib,
+            mmap_bytes: setup.mmap_bytes,
+            hard_heap_bytes: setup.hard_heap_bytes,
+            defensive: setup.defensive,
+            trusted_schema: setup.trusted_schema,
+            extensions_enabled: setup.extensions_enabled,
+        })
+    })();
+    connection.close().map_err(unavailable)?;
+    role.recheck()?;
+    result
 }
 
 fn run() -> Result<(), Error> {
@@ -145,7 +212,23 @@ fn run() -> Result<(), Error> {
     let plan = read_bootstrap(&mut input)?;
     let role = enter(plan.launch)?;
     let snapshot = WorkerSnapshot::open_verified(&plan.snapshot).map_err(unsupported)?;
-    let _ready = super::boundary::install_worker(&role, &snapshot, plan.cpu_seconds)?;
+    let ready = super::boundary::install_worker(&role, &snapshot, plan.cpu_seconds)?;
+    if let Some(sql) = plan.inspection_sql {
+        let inspection = inspect(&ready, &role, &sql)?;
+        let mut bytes = serde_json::to_vec(&inspection)
+            .map_err(|_| unavailable("cannot encode SQLite inspection"))?;
+        if bytes.len() >= FRAME_BYTES {
+            return Err(unavailable("SQLite inspection exceeds frame limit"));
+        }
+        bytes.push(b'\n');
+        let stdout = std::io::stdout();
+        let mut output = stdout.lock();
+        output
+            .write_all(&bytes)
+            .and_then(|_| output.flush())
+            .map_err(|_| unavailable("cannot write SQLite inspection"))?;
+        return Ok(());
+    }
     Err(unavailable("SQLite execution is not available"))
 }
 
@@ -203,5 +286,159 @@ mod tests {
         for bytes in [b"null\n".as_slice(), b"{}\n", b"{}"] {
             assert!(read_bootstrap(&mut std::io::Cursor::new(bytes)).is_err());
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod owned_inspection_contracts {
+    use super::*;
+    use crate::sqlite::{snapshot::OwnedSnapshot, source::SourceIdentity};
+    use std::ffi::CString;
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::process::{Command, Output, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn fixture(path: &Path) {
+        let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut database = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { libsqlite3_sys::sqlite3_open(path.as_ptr(), &mut database) },
+            libsqlite3_sys::SQLITE_OK
+        );
+        let sql = c"CREATE TABLE records(id INTEGER NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, label TEXT NOT NULL COLLATE BINARY); CREATE UNIQUE INDEX records_key ON records(id,seq); INSERT INTO records VALUES(1,3,'one'),(2,4,'two'); CREATE TABLE nullable_keys(id INTEGER UNIQUE); INSERT INTO nullable_keys VALUES(NULL),(NULL); CREATE TABLE partial_keys(id INTEGER NOT NULL, active INTEGER NOT NULL); CREATE UNIQUE INDEX partial_key ON partial_keys(id) WHERE active=1; INSERT INTO partial_keys VALUES(1,0),(1,0);";
+        let result = unsafe {
+            libsqlite3_sys::sqlite3_exec(
+                database,
+                sql.as_ptr(),
+                None,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        let close = unsafe { libsqlite3_sys::sqlite3_close(database) };
+        assert_eq!(result, libsqlite3_sys::SQLITE_OK);
+        assert_eq!(close, libsqlite3_sys::SQLITE_OK);
+    }
+
+    fn inspect(snapshot: &OwnedSnapshot, sql: &str) -> Output {
+        let executable = std::env::var_os("SNAIL_TEST_SQLITE_WORKER_BINARY")
+            .expect("build and select the exact CLI artifact for SQLite worker contracts");
+        assert!(Path::new(&executable).is_absolute());
+        let started = Instant::now();
+        let mut child = Command::new(executable)
+            .arg("--_sqlite-worker")
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let record = serde_json::json!({
+            "launch": {"child_pid": child.id(), "parent_pid": std::process::id()},
+            "snapshot": snapshot.worker_descriptor().unwrap(), "cpu_seconds": 2,
+            "inspection_sql": sql,
+        });
+        let mut bytes = serde_json::to_vec(&record).unwrap();
+        bytes.push(b'\n');
+        assert!(bytes.len() <= FRAME_BYTES);
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        std::thread::scope(|scope| {
+            let join = scope.spawn(move || {
+                let write = child.stdin.take().unwrap().write_all(&bytes);
+                let output = child.wait_with_output();
+                send.send((write, output)).unwrap();
+            });
+            let remaining = Duration::from_secs(2).saturating_sub(started.elapsed());
+            let result = receive.recv_timeout(remaining);
+            if result.is_err() {
+                // This PID remains owned and unreaped in the collecting thread.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                let _ = receive.recv_timeout(Duration::from_secs(2));
+                join.join().unwrap();
+                panic!("SQLite owned-worker inspection exceeded its parent wall deadline");
+            }
+            let (write, output) = result.unwrap();
+            join.join().unwrap();
+            write.unwrap();
+            let output = output.unwrap();
+            assert!(output.stdout.len() <= FRAME_BYTES);
+            assert!(output.stderr.len() <= 64 * 1024);
+            output
+        })
+    }
+
+    fn owned_fixture() -> (tempfile::TempDir, SourceIdentity, OwnedSnapshot) {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("template.db");
+        let work = directory.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        fixture(&input);
+        let source = SourceIdentity::capture(&input).unwrap();
+        let snapshot = OwnedSnapshot::create(&source, &work, &[input]).unwrap();
+        (directory, source, snapshot)
+    }
+
+    #[test]
+    fn owned_worker_inspects_actual_readonly_schema_after_full_integrity_check() {
+        let (_directory, source, snapshot) = owned_fixture();
+        let output = inspect(&snapshot, "SELECT id, seq FROM records ORDER BY id, seq");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["library_version"], "3.55.0");
+        assert_eq!(reply["snapshot_digest"], serde_json::json!(source.digest));
+        assert_eq!(
+            reply["snapshot_bytes"],
+            std::fs::metadata(snapshot.path()).unwrap().len()
+        );
+        assert_eq!(reply["table"], "records");
+        assert_eq!(reply["ordered"], true);
+        assert_eq!(reply["total_order"], true);
+        assert_eq!(reply["cache_kib"], 1024);
+        assert_eq!(reply["mmap_bytes"], 0);
+        let heap = reply["hard_heap_bytes"].as_i64().unwrap();
+        assert!(heap > 0 && heap <= crate::sqlite::resources::MAX_HEAP_BYTES);
+        assert_eq!(reply["defensive"], true);
+        assert_eq!(reply["trusted_schema"], false);
+        assert_eq!(reply["extensions_enabled"], false);
+        source.validate().unwrap();
+        snapshot.validate().unwrap();
+        snapshot.cleanup().unwrap();
+    }
+
+    #[test]
+    fn owned_worker_does_not_promote_nullable_or_partial_keys_to_total_order() {
+        let (_directory, source, snapshot) = owned_fixture();
+        for sql in [
+            "SELECT id FROM nullable_keys ORDER BY id",
+            "SELECT id FROM partial_keys ORDER BY id",
+        ] {
+            let output = inspect(&snapshot, sql);
+            assert_eq!(
+                output.status.code(),
+                Some(4),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.stdout.is_empty());
+            assert!(
+                String::from_utf8(output.stderr)
+                    .unwrap()
+                    .contains("ORDER BY ties are not proven absent")
+            );
+            source.validate().unwrap();
+            snapshot.validate().unwrap();
+        }
+        snapshot.cleanup().unwrap();
     }
 }

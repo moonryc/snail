@@ -809,3 +809,26 @@ related units: 43/43, 59.04 s; routing/bootstrap integration: 4/4, 39.83 s. Slow
 step: unit compilation, 58.42 s. The opaque catalog token and sole schema factory
 compile, but these controls do not open a database or establish actual catalog,
 worker OS policy or query functionality. Normal SQLite execution is still refused.
+
+## Owned SQLite metadata inspection
+
+The two macOS contracts in `src/sqlite/worker.rs` launch the actual CLI with a
+bounded self-written fixture. They exercise installed worker policy, connection
+configuration, FULL integrity-check catalog provenance, ordinary BINARY unique
+keys and refusal to infer total order from nullable or partial keys. Only the
+child installs OS policy/resource limits. These are read-only functional and
+semantic checks, not containment or write probes, and do not execute user queries.
+
+Behavior red: 0/2, 67.25 s; clean-build green: 2/2, 62.93 s; related units: 45/45,
+0.22 s; routing/bootstrap: 4/4, 2.34 s. Fresh CLI build was the slowest step,
+75.61 s. Python artifact-selection controls: 3/3, 0.06 s; full runner controls:
+27/27, 0.34 s. Normal SQLite execution remains unavailable; Linux policy support
+is not established by these macOS controls.
+
+The documented runner selects `SNAIL_TEST_SQLITE_WORKER_BINARY` from the fresh
+Cargo JSON build output. For direct library testing, first build the CLI with
+`cargo build --locked --offline --bin snail --message-format=json`, select its
+single normal binary using `scripts/test.py`'s `worker_binary_artifact`, and set
+that environment variable. Never guess an existing executable path. After a
+successful archived-baseline build sharing a target directory, clean the package
+before building the current source; timestamp freshness alone is insufficient.
