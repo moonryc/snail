@@ -1,6 +1,7 @@
 //! Language-neutral input descriptions. Materialization creates fresh exact
 //! builtins; it does not call Python constructors, codecs, or user conversion hooks.
 use crate::error::{Error, ExitCode};
+#[cfg(snail_python_native)]
 use crate::manifest::{NumberDomain, TypeDescription};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -130,6 +131,7 @@ impl Literal {
             ),
         })
     }
+    #[cfg(snail_python_native)]
     pub(crate) fn infer(&self) -> TypeDescription {
         match self {
             Self::Omitted | Self::Undefined => TypeDescription::Undefined {},

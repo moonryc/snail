@@ -341,6 +341,7 @@ impl Policy {
             .map(|(part, t)| self.generate(t, position(index, part as u32), &mut state, budget))
             .collect()
     }
+    #[cfg(snail_python_native)]
     pub(crate) fn seeded(&self, index: u32, budget: &mut Budget) -> Result<Vec<Literal>, Error> {
         self.generated(
             Generation {
