@@ -155,7 +155,7 @@ fn simple_limit(query: &Query) -> Result<bool, &'static str> {
     match limit {
         LimitClause::LimitOffset { limit, offset, limit_by } => {
             if !limit_by.is_empty() || limit.as_ref().is_some_and(|v| !matches!(v, Expr::Value(_)))
-                || offset.as_ref().is_some_and(|v| !matches!(v.value, Expr::Value(_)))
+                || offset.as_ref().is_some_and(|v| !matches!(&v.value, Expr::Value(_)))
             { return Err("unsupported LIMIT or OFFSET expression"); }
             if limit.is_none() && offset.is_none() { return Err("unsupported LIMIT"); }
         }
@@ -188,7 +188,7 @@ pub(crate) fn analyze(sql: &str, schema: &VerifiedSchema) -> Result<AdmissionFac
         SetExpr::Select(select) => select,
         _ => return Err("compound, nested or non-SELECT query is unsupported"),
     };
-    if !matches!(select.flavor, SelectFlavor::Standard) || select.distinct.is_some() || select.top.is_some()
+    if !matches!(&select.flavor, SelectFlavor::Standard) || select.distinct.is_some() || select.top.is_some()
         || select.exclude.is_some() || select.into.is_some() || !select.lateral_views.is_empty()
         || select.prewhere.is_some() || !matches!(&select.group_by, GroupByExpr::Expressions(exprs, modifiers) if exprs.is_empty() && modifiers.is_empty())
         || !select.cluster_by.is_empty() || !select.distribute_by.is_empty() || !select.sort_by.is_empty()
