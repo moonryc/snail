@@ -563,3 +563,11 @@ uses the captured native callable, with interpreter-state checks around sealed
 switches. Native value control1/1,0.50 s (compile4.17 s); related Python11/11,
 5.64 s (compile3.80 s). This validates the bridge controls, not an end-to-end
 native worker protocol run.
+
+Execution preparation is separated from the shared scheduler. JavaScript still
+uses the same harness, bounds, source adaptation, package resolution, formatter,
+policies and timing loop. Numeric edge control1/1,3.59 s (compile5.42 s);
+recursive relative-source control1/1,4.55 s (compile0.36 s); contextual-range
+control1/1,5.19 s (compile0.62 s). An initial extraction type mismatch was a
+compile failure, not a completed test run. These are related correctness
+checks, not new timing claims or a native execution proof.

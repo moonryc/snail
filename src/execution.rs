@@ -776,37 +776,84 @@ fn narrow_package_reads(
     Ok(())
 }
 
-pub fn evaluate<'a>(
-    parsed: &'a mut ParsedManifest,
-    mode: Mode,
-    workspace: &Workspace,
-) -> Result<Report<'a>, Error> {
-    evaluate_cached(parsed, mode, workspace, None)
+struct PreparedExecution {
+    directory: RunDirectory,
+    backend: Backend,
+    sizes: Vec<u64>,
+    version: String,
+    style: Option<Result<StyleWorkspace, String>>,
+    codes: Vec<Result<String, Error>>,
+    admission_errors: Vec<Option<String>>,
 }
-pub fn evaluate_cached<'a>(
-    parsed: &'a mut ParsedManifest,
+enum Backend {
+    JavaScript {
+        node: PathBuf,
+        harness: PathBuf,
+        plan: PathBuf,
+    },
+}
+impl Backend {
+    fn node(&self) -> Option<&Path> {
+        match self {
+            Self::JavaScript { node, .. } => Some(node),
+        }
+    }
+    fn sandbox(&self) -> &'static str {
+        match self {
+            Self::JavaScript { .. } => {
+                "macOS Seatbelt deny-default/deny-network + Node --permission"
+            }
+        }
+    }
+    fn record_runtime(&self, report: &mut Report<'_>, version: String) {
+        match self {
+            Self::JavaScript { .. } => report.runtime_versions.detected_node = Some(version),
+        }
+    }
+    fn command(
+        &self,
+        index: usize,
+        code: &str,
+        root: &Path,
+        parsed: &ParsedManifest,
+    ) -> Result<Command, Error> {
+        match self {
+            Self::JavaScript {
+                node,
+                harness,
+                plan,
+            } => {
+                let file = root.join(format!("variant-{index}.{}", parsed.manifest.language));
+                let policy = root.join(format!("variant-{index}.sb"));
+                put(&file, code)?;
+                let mut policy_text = profile(node, &[harness, plan, &file], None);
+                for path in &parsed.resolved_packages.provenance.read_allowlist {
+                    policy_text.push_str(&format!(
+                        "(allow file-read* (literal {}))\n",
+                        json!(path.to_string_lossy())
+                    ));
+                }
+                put(&policy, policy_text)?;
+                let mut c = command(node, &policy, root);
+                for path in [harness, plan, &file] {
+                    c.arg(format!("--allow-fs-read={}", path.display()));
+                }
+                for path in &parsed.resolved_packages.provenance.read_allowlist {
+                    c.arg(format!("--allow-fs-read={}", path.display()));
+                }
+                c.arg(harness).arg(plan).arg(&file);
+                Ok(c)
+            }
+        }
+    }
+}
+fn prepare_javascript(
+    parsed: &mut ParsedManifest,
     mode: Mode,
     workspace: &Workspace,
-    context: Option<&crate::cache::Context<'_>>,
-) -> Result<Report<'a>, Error> {
-    let start = context.map_or_else(Instant::now, |c| c.start);
-    let deadline = context.map_or_else(
-        || start + Duration::from_secs(if matches!(mode, Mode::Quick) { 8 } else { 60 }),
-        |c| c.deadline(mode),
-    );
-    let sources = parsed
-        .code_files
-        .iter()
-        .map(|r| r.path.clone())
-        .collect::<Vec<_>>();
-    let links = if let Some(repo) = &parsed.manifest.repo {
-        crate::readonly_links::Links::new(repo, &parsed.manifest.link_readonly, &sources)?
-    } else {
-        if !parsed.manifest.link_readonly.is_empty() {
-            return Err(Error::invalid("link_readonly requires repo or --repo"));
-        }
-        crate::readonly_links::Links::default()
-    };
+    links: &crate::readonly_links::Links,
+    deadline: Instant,
+) -> Result<Option<PreparedExecution>, Error> {
     let node = find_node()?;
     if !cfg!(target_os = "macos") || !Path::new("/usr/bin/sandbox-exec").is_file() {
         return Err(unavailable(
@@ -814,10 +861,6 @@ pub fn evaluate_cached<'a>(
         ));
     }
     let manifest = &parsed.manifest;
-    let request_cap = match mode {
-        Mode::Quick => Duration::from_secs(2),
-        Mode::Precise => Duration::from_secs(5),
-    };
     if manifest.candidates.len() > 16
         || manifest.inputs.cases.len() > 256
         || manifest.original.code.len() > 256 * 1024
@@ -1021,7 +1064,7 @@ pub fn evaluate_cached<'a>(
     let mut probe = Worker::spawn(probe).map_err(unavailable)?;
     let detected = match probe.receive(deadline) {
         Err(_) if matches!(mode, Mode::Quick) && Instant::now() >= deadline => {
-            return Ok(Report::budget_reached(parsed, mode, "startup incomplete"));
+            return Ok(None);
         }
         result => {
             result.map_err(|e| unavailable(format!("Node/sandbox startup probe failed: {e}")))?
@@ -1052,7 +1095,7 @@ pub fn evaluate_cached<'a>(
             root,
             &parsed.manifest.original.code,
             &parsed.manifest.language,
-            &links,
+            links,
             parsed
                 .code_files
                 .iter()
@@ -1063,10 +1106,78 @@ pub fn evaluate_cached<'a>(
     });
     format_candidates(parsed, &mut style, &node, deadline);
     let stripped = strip_variant_types("formatted", parsed, &node, root, deadline)?;
+    // Formatting is trusted but admission is repeated on the measured bytes.
+    let codes = stripped
+        .iter()
+        .map(|code| prepare(code, &allowed))
+        .collect::<Vec<_>>();
+    Ok(Some(PreparedExecution {
+        directory,
+        backend: Backend::JavaScript {
+            node,
+            harness,
+            plan,
+        },
+        sizes,
+        version,
+        style,
+        codes,
+        admission_errors,
+    }))
+}
+
+pub fn evaluate<'a>(
+    parsed: &'a mut ParsedManifest,
+    mode: Mode,
+    workspace: &Workspace,
+) -> Result<Report<'a>, Error> {
+    evaluate_cached(parsed, mode, workspace, None)
+}
+pub fn evaluate_cached<'a>(
+    parsed: &'a mut ParsedManifest,
+    mode: Mode,
+    workspace: &Workspace,
+    context: Option<&crate::cache::Context<'_>>,
+) -> Result<Report<'a>, Error> {
+    let start = context.map_or_else(Instant::now, |c| c.start);
+    let deadline = context.map_or_else(
+        || start + Duration::from_secs(if matches!(mode, Mode::Quick) { 8 } else { 60 }),
+        |c| c.deadline(mode),
+    );
+    let sources = parsed
+        .code_files
+        .iter()
+        .map(|r| r.path.clone())
+        .collect::<Vec<_>>();
+    let links = if let Some(repo) = &parsed.manifest.repo {
+        crate::readonly_links::Links::new(repo, &parsed.manifest.link_readonly, &sources)?
+    } else {
+        if !parsed.manifest.link_readonly.is_empty() {
+            return Err(Error::invalid("link_readonly requires repo or --repo"));
+        }
+        crate::readonly_links::Links::default()
+    };
+    let Some(PreparedExecution {
+        directory,
+        backend,
+        sizes,
+        version,
+        mut style,
+        codes,
+        admission_errors,
+    }) = prepare_javascript(parsed, mode, workspace, &links, deadline)?
+    else {
+        return Ok(Report::budget_reached(parsed, mode, "startup incomplete"));
+    };
+    let root = &directory.0;
+    let request_cap = match mode {
+        Mode::Quick => Duration::from_secs(2),
+        Mode::Precise => Duration::from_secs(5),
+    };
     let manifest = &parsed.manifest;
     let mut report = Report::step1(parsed, mode);
     report.execution = Some(ExecutionDetails {
-        sandbox: "macOS Seatbelt deny-default/deny-network + Node --permission",
+        sandbox: backend.sandbox(),
         heap_limit_mib: 192,
         request_timeout_ms: request_cap.as_millis() as u64,
         budget_ms: deadline.duration_since(start).as_millis() as u64,
@@ -1082,17 +1193,12 @@ pub fn evaluate_cached<'a>(
         scaling: json!({"status":"unknown","path":null}),
     });
     let cache = crate::cache::Session::new(context, parsed, &version, None, mode);
-    report.runtime_versions.detected_node = Some(version);
+    backend.record_runtime(&mut report, version);
     report.runtime_versions.status = "detected; requested versions are advisory, not constraints";
     report.decision = selection::Decision::original("no_qualifying_candidate");
     let mut workers: Vec<Option<Worker>> = Vec::new();
     let original_unresolved = Arc::new(AtomicBool::new(false));
     let mut checks: Vec<Option<Vec<Value>>> = Vec::new();
-    // Formatting is trusted but admission is repeated on the measured bytes.
-    let codes = stripped
-        .iter()
-        .map(|code| prepare(code, &allowed))
-        .collect::<Vec<_>>();
     for (index, code) in codes.iter().enumerate() {
         let error = if index > 0 {
             admission_errors[index - 1].clone()
@@ -1131,25 +1237,7 @@ pub fn evaluate_cached<'a>(
             checks.push(None);
             continue;
         }
-        let file = root.join(format!("variant-{index}.{}", parsed.manifest.language));
-        let policy = root.join(format!("variant-{index}.sb"));
-        put(&file, code)?;
-        let mut policy_text = profile(&node, &[&harness, &plan, &file], None);
-        for path in &parsed.resolved_packages.provenance.read_allowlist {
-            policy_text.push_str(&format!(
-                "(allow file-read* (literal {}))\n",
-                json!(path.to_string_lossy())
-            ));
-        }
-        put(&policy, policy_text)?;
-        let mut c = command(&node, &policy, root);
-        for path in [&harness, &plan, &file] {
-            c.arg(format!("--allow-fs-read={}", path.display()));
-        }
-        for path in &parsed.resolved_packages.provenance.read_allowlist {
-            c.arg(format!("--allow-fs-read={}", path.display()));
-        }
-        c.arg(&harness).arg(&plan).arg(&file);
+        let c = backend.command(index, code, root, parsed)?;
         let worker_start = Instant::now();
         let evaluated = (|| {
             if Instant::now() >= deadline {
@@ -1379,14 +1467,14 @@ pub fn evaluate_cached<'a>(
         }
     }
     // Reuse the same trusted repo copy/configuration that formatted candidates.
-    if let Some(style) = &mut style {
+    if let (Some(style), Some(node)) = (&mut style, backend.node()) {
         for index in 1..workers.len() {
             if workers[index].is_some() {
                 let checks = match style {
                     Ok(style) => style.checks(
                         &manifest.original.code,
                         &manifest.candidates[index - 1].code,
-                        &node,
+                        node,
                         deadline,
                     ),
                     Err(reason) => skipped_style(reason),
