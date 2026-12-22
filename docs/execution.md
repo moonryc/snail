@@ -134,7 +134,7 @@ NaN; -0 differs from 0), exact UTF-16, null/undefined, bigint, booleans,
 order-sensitive arrays (holes distinct), sorted own enumerable object keys,
 Date epoch (including invalid Date, captured native brand method). Only actual
 plain/null-prototype objects are accepted, not an Object-looking custom
-prototype. Property order is ignored. Outcomes distinguish **return / resolve /
+prototype. Return-only object property order is ignored. Outcomes distinguish **return / resolve /
 throw / reject**; sync→async is not equivalent. Errors compare class name and
 exact message, ignoring stack/location. Thenables are settled inside the realm;
 no host resolver is exposed. A throwing `then` accessor is unsupported.
@@ -152,7 +152,8 @@ properties, extensibility, Date state and supported prototype kinds are included
 Return-only values retain sorted enumerable-object-key comparison, but preserve
 sharing. Arbitrary prototype behavior and cross-invocation retained identities
 are not an exhaustive observable-state contract. Cycles, functions, symbols,
-Map/Set, proxies, accessors and typed-array/class-instance values fail closed.
+Map/Set, proxies and typed-array/class-instance values fail closed. Accessors
+in compared own properties are unsupported.
 Errors still compare class and message, not arbitrary exception-object identity.
 Checks return SHA-256 **digests and bounded previews**, not full trees in a huge
 JSON frame.

@@ -403,3 +403,13 @@ module must return exit 3, retain the refusal report and remove patch output.
 Five patch unit contracts passed in 0.05 s; five integration contracts passed
 in 8.27 s (qualification dominates). The graph guard also preserves successful
 emission with an unchanged transpiled TS module.
+
+## Post-call arguments and sharing
+
+`tests/review_regressions/mutation.json` is a copy/reverse correctness case: an
+in-place reverse must fail even when return values match. The six contracts in
+`mutation.rs` also cover return/input aliasing, shared return nodes, equal-looking
+input-node replacement, equivalent allowed mutation and timed-only mutation.
+All 15 regression proofs passed in 21.56 s; CLI checks and quick-mode timing
+dominate. The strict signature-shape unit passed in under 0.01 s. Identity anchors
+are prepared before calls; post-call graph encoding is outside the timed region.

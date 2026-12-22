@@ -574,7 +574,7 @@ function outcome(run) {
   } else result=[run.kind,canonical(run.value,new SetCtor(),graph)];
   return {result,arguments:args,calls:arraySlice(run.calls)};
 }
-function outcomeHash(value) {return {outcome:digest(value),arguments:digest(value.arguments)};}
+function outcomeHash(value) {return {outcome:digest([value.result,value.calls]),arguments:digest(value.arguments)};}
 let diagnosticName=null, diagnosticLeaves=[];
 function readable(t) {
   if(t[0]==='string:utf16le') return stringify(bufferString(bufferFrom(t[1],'hex'),'utf16le'));
@@ -603,7 +603,7 @@ function leaves(t,path,out) {
   } else push(out,{path,value:stringSlice(readable(t),0,200),hash:digest(t)});
 }
 function checked(name,run) {
-  if(run===null) return {name,kind:'skipped',hash:outcomeHash({arguments:null}),preview:"skipped diagnostic",detail:null};
+  if(run===null) return {name,kind:'skipped',hash:outcomeHash({result:null,calls:[],arguments:null}),preview:"skipped diagnostic",detail:null};
   const value=outcome(run);
   const text=stringify(value);
   const detail=diagnosticName===name || text.length<=4096;
@@ -703,6 +703,6 @@ on(reader,'line',line=> {
   try {request=parse(line);} catch(_) {reply({error:'invalid request'});return;}
   tail=promiseThen(tail,async()=> {
     try {reply(await dispatch(request));}
-    catch(error) {reply({nonce:request.nonce,op:request.op,error:`${error.name}: ${error.message}`,violation});}
+    catch(error) {reply({nonce:request.nonce,op:request.op,error:`${error.name}: ${error.message}`,violation,unresolved_name:unresolvedName});}
   });
 });
