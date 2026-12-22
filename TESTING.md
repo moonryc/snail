@@ -407,7 +407,7 @@ emission with an unchanged transpiled TS module.
 ## Post-call arguments and sharing
 
 `tests/review_regressions/mutation.json` is a copy/reverse correctness case: an
-in-place reverse must fail even when return values match. The ten contracts in
+in-place reverse must fail even when return values match. The thirteen contracts in
 `mutation.rs` also cover return/input aliasing, shared return nodes, equal-looking
 input-node replacement, equivalent allowed mutation, timed-only mutation and
 owned mock-spy state. Initial 15 regression proofs passed in 21.56 s; CLI checks
@@ -455,3 +455,10 @@ passes. Both admission and retained-input tests fail before these guards.
 The mutation set passes 13/13 in 73.22 s (CLI checks/quick-mode timing dominate).
 The 100,000-row quick-mode contract passes in 7.70 s and the three affected mock
 contracts pass in 11.75 s. Existing timing and resource limits are unchanged.
+
+The host-scheduling/quiet-recheck strict suite passed **377/377**, zero
+failed/ignored/skipped, in 781.102 s, plus doctests and all 20 runner-policy
+contracts. Setup/build took 17.254 s and parallel isolated groups 31.415 s.
+The slowest group was execution (45 tests, 157.956 s); all 22 review regressions
+passed in 76.103 s. Formatting, warning-denying all-target clippy and
+locked/offline build passed; disposable PostgreSQL fixtures were stopped.
