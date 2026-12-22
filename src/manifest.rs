@@ -14,6 +14,7 @@ pub struct Manifest {
     pub known_fixes: crate::known_fixes::Options,
     pub postgres: Option<crate::sql::PostgresOptions>,
     pub python: Option<crate::python::Options>,
+    pub sqlite: Option<crate::sqlite::options::Options>,
     pub version: u32,
     pub language: String,
     pub runtime: Option<Runtime>,
@@ -334,6 +335,12 @@ pub fn parse(input: &[u8]) -> Result<ParsedManifest, Error> {
 
 pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedManifest, Error> {
     let mut value = crate::json_input::parse(input)?;
+    // The backend is not yet wired. Validate typed SQLite inputs first, but do
+    // not resolve code files or enter the JS/PostgreSQL execution paths.
+    if value["language"] == "sqlite" {
+        validate_sqlite_raw(&value)?;
+        return Err(crate::sqlite::unavailable());
+    }
     let code_files = crate::code_file::resolve(&mut value, base)?;
     let mut manifest: Manifest = serde_json::from_value(value.clone())
         .map_err(|e| Error::invalid(format!("invalid manifest: {e}")))?;
@@ -358,11 +365,13 @@ pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedMan
     } else {
         serde_json::json!({"manifest":value,"code_files":code_files})
     };
-    let canonical = crate::json_input::canonical(&hash_value, manifest.language == "python")?;
-    let generator_fields = serde_json::json!({"original":value["original"],"inputs":value["inputs"],"mocks":value.get("mocks").cloned().unwrap_or(serde_json::json!([]))});
+    let native_exact = matches!(manifest.language.as_str(), "python" | "sqlite");
+    let canonical = crate::json_input::canonical(&hash_value, native_exact)?;
+    let mut generator_fields = serde_json::json!({"original":value["original"],"inputs":value["inputs"],"mocks":value.get("mocks").cloned().unwrap_or(serde_json::json!([]))});
+    if manifest.language == "sqlite" { generator_fields["sqlite"] = value["sqlite"].clone(); }
     let generator_hash = Sha256::digest(crate::json_input::canonical(
         &generator_fields,
-        manifest.language == "python",
+        native_exact,
     )?);
     let generation_seed = manifest
         .inputs
@@ -380,9 +389,89 @@ pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedMan
     })
 }
 
+// Raw SQLite validation deliberately precedes source-file resolution: until the
+// backend is connected, even a valid manifest exits unsupported rather than
+// being interpreted as a JS function or a PostgreSQL query.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSqliteManifest {
+    version: u32,
+    language: String,
+    sqlite: crate::sqlite::options::Options,
+    original: RawSqliteOriginal,
+    candidates: Vec<RawSqliteCandidate>,
+    inputs: Inputs,
+    #[serde(default)] workload: Vec<Workload>,
+    #[serde(default)] thresholds: Thresholds,
+    #[serde(default)] known_fixes: crate::known_fixes::Options,
+    postgres: Option<Value>,
+    python: Option<Value>,
+    runtime: Option<Value>,
+    repo: Option<Value>,
+    #[serde(default)] link_readonly: Vec<Value>,
+    #[serde(default)] packages: Vec<Value>,
+    #[serde(default)] mocks: Vec<Value>,
+    #[serde(default)] imports: std::collections::BTreeMap<String, Value>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSqliteOriginal {
+    code: Option<String>,
+    code_file: Option<crate::code_file::Range>,
+    entry: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSqliteCandidate {
+    id: String,
+    code: Option<String>,
+    code_file: Option<crate::code_file::Range>,
+    source: Source,
+}
+fn validate_sqlite_source(code: Option<&String>, file: Option<&crate::code_file::Range>) -> Result<(), Error> {
+    match (code, file) {
+        (Some(code), None) if !code.trim().is_empty() => Ok(()),
+        (None, Some(file)) if !file.path.as_os_str().is_empty() && file.start_line > 0 && file.end_line >= file.start_line => Ok(()),
+        _ => Err(Error::invalid("SQLite variant requires exactly one nonempty code or valid code_file range")),
+    }
+}
+fn validate_sqlite_raw(value: &Value) -> Result<(), Error> {
+    let raw: RawSqliteManifest = serde_json::from_value(value.clone()).map_err(|e| Error::invalid(format!("invalid SQLite manifest: {e}")))?;
+    if raw.version != 1 || raw.language != "sqlite" { return Err(Error::invalid("SQLite manifest requires version 1 and language:sqlite")); }
+    if raw.postgres.is_some() || raw.python.is_some() || raw.runtime.is_some() || raw.repo.is_some()
+        || !raw.link_readonly.is_empty() || !raw.packages.is_empty() || !raw.mocks.is_empty() || !raw.imports.is_empty()
+    { return Err(Error::invalid("SQLite does not accept PostgreSQL, Python, JS runtime, repository, packages or mocks")); }
+    if raw.original.entry.is_some() { return Err(Error::invalid("SQLite original must not specify entry")); }
+    validate_sqlite_source(raw.original.code.as_ref(), raw.original.code_file.as_ref())?;
+    let mut ids = HashSet::new();
+    for candidate in &raw.candidates {
+        if candidate.id.trim().is_empty() || candidate.id == "original" || !ids.insert(&candidate.id) { return Err(Error::invalid("invalid or duplicate SQLite candidate id")); }
+        validate_sqlite_source(candidate.code.as_ref(), candidate.code_file.as_ref())?;
+        let _ = &candidate.source;
+    }
+    if !raw.thresholds.is_valid() { return Err(Error::invalid("SQLite thresholds cannot weaken the shared gain floors")); }
+    raw.known_fixes.validate()?;
+    if !raw.known_fixes.unique_keys.is_empty() || !raw.known_fixes.disabled_rules.is_empty() {
+        return Err(Error::invalid("PostgreSQL-specific known-fix options do not apply to SQLite"));
+    }
+    if raw.inputs.types.is_some() || raw.inputs.generated_sizes.is_some() { return Err(Error::invalid("SQLite uses sqlite.parameters and a fixed template, not inputs.types/generated_sizes")); }
+    raw.sqlite.validate().map_err(Error::invalid)?;
+    let cases = raw.inputs.cases.iter().map(|c| c.args.clone()).collect::<Vec<_>>();
+    raw.sqlite.decode_cases(&cases).map_err(Error::invalid)?;
+    crate::workload::validate(&raw.workload)?;
+    for set in &raw.workload {
+        let cases = set.cases.iter().map(|c| c.args.clone()).collect::<Vec<_>>();
+        raw.sqlite.decode_cases(&cases).map_err(Error::invalid)?;
+    }
+    Ok(())
+}
+
 impl Manifest {
     pub fn validate(&self) -> Result<(), Error> {
         crate::workload::validate(&self.workload)?;
+        if self.sqlite.is_some() {
+            return Err(Error::invalid("sqlite options require language:sqlite"));
+        }
         if let Some(python) = &self.python {
             if self.language != "python" {
                 return Err(Error::invalid("python options require language:python"));
