@@ -1355,6 +1355,7 @@ dependencies = [
  "chrono",
  "clap",
  "fallible-iterator",
+ "libc",
  "libsqlite3-sys",
  "oxc_allocator",
  "oxc_ast",
