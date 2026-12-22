@@ -443,3 +443,15 @@ contracts. Setup/build took 17.137 s and parallel isolated groups 31.347 s.
 The slowest group was execution (45 tests, 140.960 s); all 19 review regressions
 passed in 37.867 s. Formatting, warning-denying all-target clippy and
 locked/offline build passed; disposable PostgreSQL fixtures were stopped.
+
+## Host scheduling and late argument state
+
+`atomics.json`, `atomics50.json` and `finreg.json` are admission contracts: the
+host-scheduling capabilities are refused before use, without forcing GC.
+Five primitive-access checks require named refusal; ordinary `Atomics.add` is
+still admitted. A retained-input contract changes an earlier input during a
+later checked call; the end-of-phase rehash refuses it, while copying first
+passes. Both admission and retained-input tests fail before these guards.
+The mutation set passes 13/13 in 73.22 s (CLI checks/quick-mode timing dominate).
+The 100,000-row quick-mode contract passes in 7.70 s and the three affected mock
+contracts pass in 11.75 s. Existing timing and resource limits are unchanged.
