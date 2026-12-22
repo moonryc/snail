@@ -69,6 +69,8 @@ pub(crate) struct AdmissionFacts {
 }
 
 impl AdmissionFacts {
+    /// Compare stored records only; the caller must independently revalidate the
+    /// actual owned snapshot against this schema immediately before preparation.
     pub(crate) fn matches(&self, sql: &str, schema: &VerifiedSchema) -> bool {
         self.sql.as_bytes() == sql.as_bytes() && self.binding == schema.binding
     }
