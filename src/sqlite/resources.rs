@@ -14,7 +14,7 @@ pub const MAX_HEAP_BYTES: i64 = 128 * 1024 * 1024;
 pub const MAX_RESULT_ROWS: usize = 200_000;
 pub const MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
 pub const STATEMENT_TIMEOUT_MS: u64 = 500;
-pub const CACHE_KIB: i32 = 8 * 1024;
+pub const CACHE_KIB: i32 = 1024;
 
 /// Current SQLite connection limits, obtained with sqlite3_limit(..., -1).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

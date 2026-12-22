@@ -152,8 +152,22 @@ impl<'a> Connection<'a> {
             return Err("cannot disable SQLite extension loading");
         }
         self.config(ffi::SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0)?;
+        // Do not increase a pre-existing cache allowance: refuse rather than
+        // silently produce connections with different cache budgets.
+        let prior_cache = self.read_static_integer(c"PRAGMA cache_size")?;
+        let page_size = self.read_static_integer(c"PRAGMA page_size")?;
+        let prior_cache_bytes = if prior_cache < 0 {
+            prior_cache.checked_neg().and_then(|n| n.checked_mul(1024))
+        } else {
+            prior_cache.checked_mul(page_size)
+        }
+        .filter(|n| *n > 0)
+        .ok_or("invalid SQLite existing cache size")?;
+        if page_size <= 0 || prior_cache_bytes < i64::from(resources::CACHE_KIB) * 1024 {
+            return Err("SQLite existing cache budget is below the fixed budget");
+        }
         self.exec_static(c"PRAGMA temp_store=MEMORY")?;
-        self.exec_static(c"PRAGMA cache_size=-8192")?;
+        self.exec_static(c"PRAGMA cache_size=-1024")?;
         self.exec_static(c"PRAGMA mmap_size=0")?;
         if self.read_static_integer(c"PRAGMA temp_store")? != 2
             || self.read_static_integer(c"PRAGMA cache_size")? != -(resources::CACHE_KIB as i64)
