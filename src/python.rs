@@ -17,9 +17,7 @@ pub(crate) mod canonical;
 pub(crate) mod dependencies;
 #[cfg(snail_python_native)]
 pub(crate) mod doctor;
-#[cfg(any(snail_python_native, test))]
 pub(crate) mod input_policy;
-#[cfg(any(snail_python_native, test))]
 pub(crate) mod inputs;
 #[cfg(snail_python_native)]
 pub(crate) mod isolation;

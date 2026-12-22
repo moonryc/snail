@@ -49,7 +49,13 @@ pub(crate) struct Policy {
     patterns: HashMap<usize, crate::string_pattern::Pattern>,
     unique: Vec<(usize, Vec<Value>)>,
     observations: RefCell<HashMap<usize, Vec<(usize, usize)>>>,
+    // Empty for the existing Python policy; SQLite chooses legal domains before generation.
+    byte_nodes: HashSet<usize>,
+    unicode_scalar_nodes: HashSet<usize>,
 }
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SqliteDomain { Standard, UnicodeScalar, ByteArray }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Generation {
     pub index: u32,
@@ -295,7 +301,29 @@ impl Policy {
             patterns,
             unique,
             observations: RefCell::new(HashMap::new()),
+            byte_nodes: HashSet::new(),
+            unicode_scalar_nodes: HashSet::new(),
         })
+    }
+
+    /// Domain-constrained generation for SQLite, using the same seed, phases,
+    /// coverage and array-shape scheduler. Existing Python defaults are unchanged.
+    pub(crate) fn new_sqlite(types: Vec<Type>, seed: u32, domains: &[SqliteDomain]) -> Result<Self, Error> {
+        if types.len() != domains.len() { return Err(refused("SQLite generator domain count mismatch")); }
+        let mut policy = Self::new(types, seed)?;
+        for (kind, domain) in policy.types.iter().zip(domains) {
+            let inner = match kind { Type::Nullable { of } => of.as_ref(), _ => kind };
+            match (domain, inner) {
+                (SqliteDomain::Standard, _) => (),
+                (SqliteDomain::UnicodeScalar, Type::String { pattern: None, samples, .. }) if samples.is_empty() => { policy.unicode_scalar_nodes.insert(id(inner)); },
+                (SqliteDomain::ByteArray, Type::Array { items, scale: Some(false), unique_by })
+                    if unique_by.is_empty() && matches!(items.as_ref(), Type::Number { domain: NumberDomain::Integer }) => {
+                        policy.byte_nodes.insert(id(items));
+                    },
+                _ => return Err(refused("SQLite generator domain does not match parameter type")),
+            }
+        }
+        Ok(policy)
     }
     fn random(&self, index: u32) -> u32 {
         let mut x = self.seed ^ (index.wrapping_add(1).wrapping_mul(2654435761));
@@ -341,7 +369,6 @@ impl Policy {
             .map(|(part, t)| self.generate(t, position(index, part as u32), &mut state, budget))
             .collect()
     }
-    #[cfg(snail_python_native)]
     pub(crate) fn seeded(&self, index: u32, budget: &mut Budget) -> Result<Vec<Literal>, Error> {
         self.generated(
             Generation {
@@ -437,6 +464,14 @@ impl Policy {
         budget.charge(32)?;
         Ok(match t {
             Type::Number { domain } => {
+                if self.byte_nodes.contains(&node) {
+                    let value = if edge {
+                        [0u8, 1, 127, 128, 254, 255][index as usize % 6]
+                    } else {
+                        (self.random(index) >> 24) as u8
+                    };
+                    return Ok(Literal::Integer(value.to_string()));
+                }
                 let value = if edge {
                     let edges = number_edges(domain);
                     edges[index as usize % edges.len()]
@@ -476,7 +511,7 @@ impl Policy {
                 {
                     value.encode_utf16().collect()
                 } else if edge && pattern.is_none() {
-                    string_edge(index)
+                    if self.unicode_scalar_nodes.contains(&node) { scalar_string_edge(index) } else { string_edge(index) }
                 } else {
                     let ordinal = state.next(node);
                     if let Some(Coverage::Pattern { node: n, branch }) = coverage
@@ -499,7 +534,7 @@ impl Policy {
                     } else if pattern.is_some() {
                         self.pattern(node, ordinal, if target { size } else { 4 }, edge, None)
                     } else if edge {
-                        string_edge(index)
+                        if self.unicode_scalar_nodes.contains(&node) { scalar_string_edge(index) } else { string_edge(index) }
                     } else {
                         let text = match index % 3 {
                             0 => "e\u{301}",
@@ -701,6 +736,13 @@ fn string_edge(index: u32) -> Vec<u16> {
     } else {
         values[index as usize % 11].encode_utf16().collect()
     }
+}
+
+// SQLite TEXT accepts Unicode scalar UTF-8, so choose this domain before
+// generation. The shared lone-surrogate edge lies outside that domain.
+fn scalar_string_edge(index: u32) -> Vec<u16> {
+    let values = ["", "a", "e\u{301}", "é", "😀", "👩‍👩‍👧‍👦", "שלום", "مرحبا", "\0", "𝒜", "\u{7f}", "\u{80}", "\u{d7ff}", "\u{e000}", "\u{ffff}", "\u{10000}", "\u{10ffff}"];
+    values[index as usize % values.len()].encode_utf16().collect()
 }
 
 #[cfg(test)]
