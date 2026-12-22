@@ -624,3 +624,11 @@ passed1/1,6.45 s (compile5.15 s). Related native1/1,6.66 s now covers13 isolated
 fixtures (compile4.42 s); metadata/admission9/9,0.79 s (compile0.09 s).
 Changed Python CLI file6/6,62.93 s (compile0.10 s); related JS numeric CLI
 control1/1,3.59 s (compile0.37 s). No timeout, calibration or limit changes.
+
+Additive-set qualification now preserves native parent-wall evidence and hashes
+the full Python runtime/settings context across sets. A pure body-only-winner
+counterexample failed before the fix (0/1,0.01 s). Changed workload units2/2,
+0.01 s (compile2.49 s); related selection24/24,<0.01 s (compile0.10 s), and
+fixture-free workload contracts5/5,55.49 s (compile3.53 s). The slowest related
+step is the existing serial precise multi-set winner contract. No timing of new
+submitted code in the pure regression, and no selection-floor change.
