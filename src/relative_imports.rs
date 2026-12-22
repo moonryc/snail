@@ -64,7 +64,7 @@ fn parse_header(source: &str, typescript: bool) -> Result<Header, Error> {
     let source_type = SourceType::unambiguous().with_typescript(typescript);
     let parsed = Parser::new(&allocator, source, source_type).parse();
     if !parsed.errors.is_empty() {
-        return Err(refused("cannot parse source module context"));
+        return Err(Error::invalid("cannot parse source module context"));
     }
     let mut prelude = String::new();
     let mut imports = Vec::new();
