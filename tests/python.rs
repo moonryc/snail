@@ -141,7 +141,7 @@ fn clear_python_body_wins_are_selected_at_normal_sizes() {
 #[test]
 fn clear_python_control_is_selected_at_default_sizes() {
     let (output, report) = run_inputs(
-        json!({"code":"def f(xs):\n    total = 0\n    for index in range(200000):\n        total += index % 3\n    return [value * 2 for value in xs]\n", "entry":"f"}),
+        json!({"code":"def f(xs):\n    total = 0\n    for index in range(200000):\n        total += index % 3\n    result = []\n    for repeat in range(16):\n        result = [value * 2 for value in xs]\n    return result\n", "entry":"f"}),
         "def f(xs):\n    return [value * 2 for value in xs]\n",
         "precise",
         json!({"cases":[{"args":[[1,3,2]]}],"types":[{"type":"array","items":{"type":"number","domain":"integer"}}],"seed":7}),

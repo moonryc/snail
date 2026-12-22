@@ -81,7 +81,9 @@ are capped at the original's upper order-statistic interval bound. The interval
 uses the same ranks as selection and only measured, non-warmup samples. All
 variants, including the original, use that common bound; pairing individual
 observations would penalize ordinary noise. Extra work above the bound remains
-charged. As observations arrive the bound and all adjusted walls are recomputed;
+charged, even for byte-identical canonical outcomes: equal values and alias
+shapes do not prove equal physical table capacity or allocation locality. As
+observations arrive the bound and all adjusted walls are recomputed;
 no incomplete round contributes to the final bound. The sum of exclusions must
 not exceed the worker's observed
 wall, which must not exceed the parent's observed wall. Adapter body-clock values
