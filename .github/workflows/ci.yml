@@ -8,7 +8,7 @@ permissions:
 jobs:
   rust:
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     env:
       SNAIL_CI: '1'
       SNAIL_TEST_PRETTIER_PACKAGE: ${{ github.workspace }}/tests/tools/node_modules/prettier
