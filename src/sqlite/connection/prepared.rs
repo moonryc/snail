@@ -164,8 +164,12 @@ impl<'connection, 'ready> Prepared<'connection, 'ready> {
         let Self {
             statement, _table, ..
         } = self;
+        let connection = statement.connection;
         let result = statement.finish();
         drop(_table);
+        if connection.authorization.poisoned.get() {
+            return Err("SQLite prepared session is poisoned");
+        }
         result
     }
 }

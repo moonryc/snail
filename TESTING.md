@@ -868,3 +868,23 @@ and poison cleanup conflicts. Missing-API red: 5.66 s; changed controls: 2/2,
 Slowest step: unit compilation, 53.69 s. The prepared/typed-binding/read-transaction
 APIs compile with these controls, but actual user-query execution is not yet
 exercised or enabled. No harness constructs a readiness token or installs policy.
+
+## Owned SQLite typed query execution
+
+Private macOS CLI children now exercise admitted readonly SELECTs with native
+NULL/int64/finite-real/UTF-8-text/BLOB binding, full typed row materialization,
+reset/clear, checked transaction rollback/finalization/close and image checks.
+Expected outcomes are manually constructed typed rows, including integer
+extrema, embedded NUL, raw non-UTF-8 TEXT, empty TEXT/BLOB, NULLs and duplicate
+multiplicity. Rebinding six cases in one transaction verifies fresh bindings;
+a wrong query dropping one duplicate must have a different fingerprint.
+Native invocation clocks are positive, bounded and within the worker total.
+Only the owned child installs resource limits and OS policy, never the harness.
+
+Behavior red against the previous CLI: 0/2 (new operation refused), 60.94 s.
+Changed controls: 2/2, 57.43 s; related SQLite: 51/51, 0.33 s;
+routing/bootstrap: 4/4, 2.39 s. Slowest step: fresh CLI compilation, 65.58 s.
+An initial test-only type-inference compile failure is excluded from red
+behavior evidence. A scoped package clean separated archived and live artifacts.
+These are functional controls, not a production sampling/winner or Linux
+capability-enforcement claim. Normal query execution remains unavailable.

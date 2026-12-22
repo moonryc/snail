@@ -6,6 +6,9 @@ use std::io::{BufRead, Read, Write};
 use std::marker::PhantomData;
 use std::rc::Rc;
 
+mod execution;
+use execution::{Execution, execute};
+
 const FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -22,6 +25,7 @@ struct Bootstrap {
     snapshot: SnapshotDescriptor,
     cpu_seconds: u64,
     inspection_sql: Option<String>,
+    execution: Option<Execution>,
 }
 
 /// Only the private worker entry constructs this non-transferable role.
@@ -144,6 +148,14 @@ fn read_bootstrap(input: &mut impl BufRead) -> Result<Bootstrap, Error> {
     {
         return Err(Error::invalid("invalid SQLite inspection SQL"));
     }
+    if plan.inspection_sql.is_some() && plan.execution.is_some() {
+        return Err(Error::invalid(
+            "SQLite worker operations are mutually exclusive",
+        ));
+    }
+    if let Some(execution) = &plan.execution {
+        execution.validate()?;
+    }
     Ok(plan)
 }
 
@@ -213,23 +225,25 @@ fn run() -> Result<(), Error> {
     let role = enter(plan.launch)?;
     let snapshot = WorkerSnapshot::open_verified(&plan.snapshot).map_err(unsupported)?;
     let ready = super::boundary::install_worker(&role, &snapshot, plan.cpu_seconds)?;
-    if let Some(sql) = plan.inspection_sql {
-        let inspection = inspect(&ready, &role, &sql)?;
-        let mut bytes = serde_json::to_vec(&inspection)
-            .map_err(|_| unavailable("cannot encode SQLite inspection"))?;
-        if bytes.len() >= FRAME_BYTES {
-            return Err(unavailable("SQLite inspection exceeds frame limit"));
-        }
-        bytes.push(b'\n');
-        let stdout = std::io::stdout();
-        let mut output = stdout.lock();
-        output
-            .write_all(&bytes)
-            .and_then(|_| output.flush())
-            .map_err(|_| unavailable("cannot write SQLite inspection"))?;
-        return Ok(());
+    let mut bytes = if let Some(sql) = plan.inspection_sql {
+        serde_json::to_vec(&inspect(&ready, &role, &sql)?)
+    } else if let Some(request) = plan.execution {
+        serde_json::to_vec(&execute(&ready, &role, &request)?)
+    } else {
+        return Err(unavailable("SQLite execution is not available"));
     }
-    Err(unavailable("SQLite execution is not available"))
+    .map_err(|_| unavailable("cannot encode SQLite worker reply"))?;
+    if bytes.len() >= FRAME_BYTES {
+        return Err(unavailable("SQLite worker reply exceeds frame limit"));
+    }
+    bytes.push(b'\n');
+    let stdout = std::io::stdout();
+    let mut output = stdout.lock();
+    output
+        .write_all(&bytes)
+        .and_then(|_| output.flush())
+        .map_err(|_| unavailable("cannot write SQLite worker reply"))?;
+    Ok(())
 }
 
 pub(super) fn dispatch() -> Option<u8> {
@@ -307,7 +321,7 @@ mod owned_inspection_contracts {
             unsafe { libsqlite3_sys::sqlite3_open(path.as_ptr(), &mut database) },
             libsqlite3_sys::SQLITE_OK
         );
-        let sql = c"CREATE TABLE records(id INTEGER NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, label TEXT NOT NULL COLLATE BINARY); CREATE UNIQUE INDEX records_key ON records(id,seq); INSERT INTO records VALUES(1,3,'one'),(2,4,'two'); CREATE TABLE nullable_keys(id INTEGER UNIQUE); INSERT INTO nullable_keys VALUES(NULL),(NULL); CREATE TABLE partial_keys(id INTEGER NOT NULL, active INTEGER NOT NULL); CREATE UNIQUE INDEX partial_key ON partial_keys(id) WHERE active=1; INSERT INTO partial_keys VALUES(1,0),(1,0);";
+        let sql = c"CREATE TABLE records(id INTEGER NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, label TEXT NOT NULL COLLATE BINARY); CREATE UNIQUE INDEX records_key ON records(id,seq); INSERT INTO records VALUES(1,3,'one'),(2,4,'two'); CREATE TABLE nullable_keys(id INTEGER UNIQUE); INSERT INTO nullable_keys VALUES(NULL),(NULL); CREATE TABLE partial_keys(id INTEGER NOT NULL, active INTEGER NOT NULL); CREATE UNIQUE INDEX partial_key ON partial_keys(id) WHERE active=1; INSERT INTO partial_keys VALUES(1,0),(1,0); CREATE TABLE typed_values(id INTEGER NOT NULL PRIMARY KEY, whole INTEGER, fraction REAL, text TEXT COLLATE BINARY, bytes BLOB); INSERT INTO typed_values VALUES(1,9223372036854775807,1.5,CAST(x'610062' AS TEXT),x'00ff'),(2,-9223372036854775808,2.25,CAST(x'80ff00' AS TEXT),x'01'),(3,0,NULL,'',x''),(4,NULL,NULL,NULL,NULL),(5,NULL,NULL,NULL,NULL);";
         let result = unsafe {
             libsqlite3_sys::sqlite3_exec(
                 database,
@@ -322,7 +336,7 @@ mod owned_inspection_contracts {
         assert_eq!(close, libsqlite3_sys::SQLITE_OK);
     }
 
-    fn inspect(snapshot: &OwnedSnapshot, sql: &str) -> Output {
+    fn request(snapshot: &OwnedSnapshot, operation: serde_json::Value) -> Output {
         let executable = std::env::var_os("SNAIL_TEST_SQLITE_WORKER_BINARY")
             .expect("build and select the exact CLI artifact for SQLite worker contracts");
         assert!(Path::new(&executable).is_absolute());
@@ -336,11 +350,14 @@ mod owned_inspection_contracts {
             .spawn()
             .unwrap();
         let pid = i32::try_from(child.id()).unwrap();
-        let record = serde_json::json!({
+        let mut record = serde_json::json!({
             "launch": {"child_pid": child.id(), "parent_pid": std::process::id()},
             "snapshot": snapshot.worker_descriptor().unwrap(), "cpu_seconds": 2,
-            "inspection_sql": sql,
         });
+        record
+            .as_object_mut()
+            .unwrap()
+            .extend(operation.as_object().unwrap().clone());
         let mut bytes = serde_json::to_vec(&record).unwrap();
         bytes.push(b'\n');
         assert!(bytes.len() <= FRAME_BYTES);
@@ -372,6 +389,10 @@ mod owned_inspection_contracts {
         })
     }
 
+    fn inspect(snapshot: &OwnedSnapshot, sql: &str) -> Output {
+        request(snapshot, serde_json::json!({"inspection_sql": sql}))
+    }
+
     fn owned_fixture() -> (tempfile::TempDir, SourceIdentity, OwnedSnapshot) {
         let directory = tempfile::tempdir().unwrap();
         let input = directory.path().join("template.db");
@@ -381,6 +402,149 @@ mod owned_inspection_contracts {
         let source = SourceIdentity::capture(&input).unwrap();
         let snapshot = OwnedSnapshot::create(&source, &work, &[input]).unwrap();
         (directory, source, snapshot)
+    }
+
+    fn typed_rows() -> crate::sqlite::result::ResultSet {
+        use crate::sqlite::result::Cell::*;
+        crate::sqlite::result::ResultSet {
+            columns: ["id", "whole", "fraction", "text", "bytes"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            rows: vec![
+                vec![
+                    Integer(1),
+                    Integer(i64::MAX),
+                    Real(1.5),
+                    Text(b"a\0b".to_vec()),
+                    Blob(vec![0, 255]),
+                ],
+                vec![
+                    Integer(2),
+                    Integer(i64::MIN),
+                    Real(2.25),
+                    Text(vec![128, 255, 0]),
+                    Blob(vec![1]),
+                ],
+                vec![Integer(3), Integer(0), Null, Text(vec![]), Blob(vec![])],
+                vec![Integer(4), Null, Null, Null, Null],
+                vec![Integer(5), Null, Null, Null, Null],
+            ],
+        }
+    }
+    fn execution_reply(
+        output: Output,
+        source: &SourceIdentity,
+        ordered: bool,
+        expected: &[crate::sqlite::result::ResultSet],
+    ) -> serde_json::Value {
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["snapshot_digest"], serde_json::json!(source.digest));
+        assert_eq!(reply["ordered"], ordered);
+        let outcomes = reply["outcomes"].as_array().unwrap();
+        assert_eq!(outcomes.len(), expected.len());
+        let mut sum = 0u64;
+        for (actual, expected) in outcomes.iter().zip(expected) {
+            assert_eq!(
+                actual["fingerprint"],
+                serde_json::json!(expected.fingerprint(ordered).unwrap())
+            );
+            let elapsed = actual["body_ns"].as_u64().unwrap();
+            assert!(
+                elapsed > 0
+                    && elapsed <= crate::sqlite::resources::STATEMENT_TIMEOUT_MS * 1_000_000
+            );
+            sum = sum.checked_add(elapsed).unwrap();
+        }
+        assert!(sum <= reply["total_ns"].as_u64().unwrap());
+        reply
+    }
+
+    #[test]
+    fn owned_worker_executes_typed_rows_and_fresh_rebinding_in_one_read_transaction() {
+        let (_directory, source, snapshot) = owned_fixture();
+        let parameters = serde_json::json!([
+            {"type":"nullable","items":{"type":"integer"}},
+            {"type":"nullable","items":{"type":"real"}},
+            {"type":"nullable","items":{"type":"text"}},
+            {"type":"nullable","items":{"type":"blob"}}
+        ]);
+        let cases = serde_json::json!([
+            [null, null, null, null],
+            [9223372036854775806_i64, 1.5, "a\u{0}b", [0, 255]],
+            [null, 2.25, null, null],
+            [null, null, "", null],
+            [null, null, null, []],
+            [null, null, null, null]
+        ]);
+        let sql = "SELECT id, whole, fraction, text, bytes FROM typed_values WHERE (?1 IS NULL OR whole >= ?1) AND (?2 IS NULL OR fraction = ?2) AND (?3 IS NULL OR text = ?3) AND (?4 IS NULL OR bytes = ?4) ORDER BY id";
+        let output = request(
+            &snapshot,
+            serde_json::json!({"execution":{"sql":sql,"parameters":parameters,"cases":cases,"ordered":true}}),
+        );
+        let all = typed_rows();
+        let one = |index: usize| crate::sqlite::result::ResultSet {
+            columns: all.columns.clone(),
+            rows: vec![all.rows[index].clone()],
+        };
+        let expected = [all.clone(), one(0), one(1), one(2), one(2), all.clone()];
+        execution_reply(output, &source, true, &expected);
+        source.validate().unwrap();
+        snapshot.validate().unwrap();
+        snapshot.cleanup().unwrap();
+    }
+
+    #[test]
+    fn owned_worker_executes_duplicate_preserving_unordered_outcomes() {
+        let (_directory, source, snapshot) = owned_fixture();
+        let all = typed_rows();
+        let expected = crate::sqlite::result::ResultSet {
+            columns: all.columns[1..].to_vec(),
+            rows: all.rows.iter().map(|row| row[1..].to_vec()).collect(),
+        };
+        let run = |sql| {
+            request(
+                &snapshot,
+                serde_json::json!({"execution":{"sql":sql,"parameters":[],"cases":[[]],"ordered":false}}),
+            )
+        };
+        let reply = execution_reply(
+            run("SELECT whole, fraction, text, bytes FROM typed_values"),
+            &source,
+            false,
+            &[expected.clone()],
+        );
+        let wrong = run("SELECT whole, fraction, text, bytes FROM typed_values WHERE id <> 5");
+        assert_eq!(
+            wrong.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&wrong.stderr)
+        );
+        assert!(wrong.stderr.is_empty());
+        let wrong: serde_json::Value = serde_json::from_slice(&wrong.stdout).unwrap();
+        assert_ne!(
+            reply["outcomes"][0]["fingerprint"],
+            wrong["outcomes"][0]["fingerprint"]
+        );
+        let fewer = crate::sqlite::result::ResultSet {
+            columns: expected.columns.clone(),
+            rows: expected.rows[..4].to_vec(),
+        };
+        assert_eq!(
+            wrong["outcomes"][0]["fingerprint"],
+            serde_json::json!(fewer.fingerprint(false).unwrap())
+        );
+        source.validate().unwrap();
+        snapshot.validate().unwrap();
+        snapshot.cleanup().unwrap();
     }
 
     #[test]

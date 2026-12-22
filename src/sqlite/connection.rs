@@ -1,9 +1,8 @@
-//! Unwired, capability-gated SQLite connection bootstrap.
+//! Capability-gated SQLite connections and bounded read-only prepared batches.
 //!
-//! This module has no user-statement execution API. Its readiness token requires
-//! owned-worker OS enforcement. Statement integration must separately implement
-//! virtual-table/schema admission, prepare-tail/read-only checks, result bounds,
-//! deadline progress/interrupt backstops and the reviewed sampling protocol.
+//! Readiness requires owned-worker OS enforcement. Public controller/sampling
+//! integration remains unavailable; native access requires opaque catalog facts,
+//! private scoped authorization, deadlines and complete typed materialization.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::{CStr, c_char, c_void};
