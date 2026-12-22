@@ -168,8 +168,9 @@ fn activate(base: &ParsedManifest, workload: &Workload) -> Result<ParsedManifest
     parsed.hash = format!(
         "{:x}",
         Sha256::digest(
-            serde_json::to_vec(
-                &serde_json::json!({"generated_manifest":base.hash,"workload":workload})
+            crate::json_input::canonical(
+                &serde_json::json!({"generated_manifest":base.hash,"workload":workload}),
+                base.manifest.language == "python"
             )
             .unwrap()
         )

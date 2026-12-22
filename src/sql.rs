@@ -3480,6 +3480,46 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn json_features_do_not_change_sql_parameters_or_row_fingerprints() {
+        let values = crate::json_input::parse(
+            br#"{"language":"sql","values":[1.00,1.0,1,-0,-0.0,9007199254740993]}"#,
+        )
+        .unwrap();
+        let values = values["values"].as_array().unwrap();
+        let encoded = values
+            .iter()
+            .map(|value| ParameterType::Numeric {}.encode(value).unwrap().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            encoded,
+            ["1.0", "1.0", "1", "-0.0", "-0.0", "9007199254740993"]
+        );
+        let output = |zero: f64, integer: bool| Output {
+            columns: vec![
+                ("zero".into(), 701, -1),
+                ("nan".into(), 701, -1),
+                ("one".into(), if integer { 20 } else { 701 }, -1),
+            ],
+            rows: vec![vec![
+                Some(zero.to_be_bytes().to_vec()),
+                Some(f64::NAN.to_be_bytes().to_vec()),
+                Some(if integer {
+                    1_i64.to_be_bytes().to_vec()
+                } else {
+                    1_f64.to_be_bytes().to_vec()
+                }),
+            ]],
+            affected: 1,
+            state: vec![],
+        };
+        let reference = output(-0.0, false).fingerprint(&RowOrder::Exact);
+        assert_eq!(reference, output(-0.0, false).fingerprint(&RowOrder::Exact));
+        assert_ne!(reference, output(0.0, false).fingerprint(&RowOrder::Exact));
+        assert_ne!(reference, output(-0.0, true).fingerprint(&RowOrder::Exact));
+        assert_eq!(sql_cell(701, &Some(f64::NAN.to_be_bytes().to_vec())), "NaN");
+        assert_eq!(sql_cell(701, &Some(1_f64.to_be_bytes().to_vec())), "1");
+    }
+    #[test]
     fn readable_sql_first_difference_keeps_wire_equality() {
         let output = |value: Option<Vec<u8>>| Output {
             columns: vec![("total".into(), 23, -1)],

@@ -479,6 +479,9 @@ impl Workspace {
         }
         bound(&mut value);
         value["report_path"] = serde_json::json!(destination_path);
+        // Keep report-object order canonical without reordering literal enum
+        // dictionaries. Legacy inputs were normalized before evaluation.
+        crate::json_input::sort_keys(&mut value, true);
         let mut bytes = serde_json::to_vec_pretty(&value)
             .map_err(|e| Error::internal("cannot serialize report", e))?;
         bytes.push(b'\n');

@@ -1209,6 +1209,14 @@ pub fn evaluate_cached<'a>(
                     .get("input_types")
                     .ok_or("missing generator types")?
                     .clone();
+                crate::json_input::sort_keys(
+                    &mut details.scaling,
+                    parsed.manifest.language == "python",
+                );
+                crate::json_input::sort_keys(
+                    &mut details.input_types,
+                    parsed.manifest.language == "python",
+                );
             }
             if index == 0 {
                 let unscaled = result["scaling"]["status"] == "unscaled";
@@ -1277,7 +1285,11 @@ pub fn evaluate_cached<'a>(
         .ok_or_else(|| Error::new(ExitCode::Internal, "missing baseline checks"))?;
     report.original_measurements.edge_cases_passed = Some(baseline.len() as u64);
     report.original_measurements.check_digest = Some(crate::diagnostics::digest(
-        &serde_json::to_string(baseline).unwrap(),
+        &String::from_utf8(crate::json_input::canonical(
+            &Value::Array(baseline.clone()),
+            false,
+        )?)
+        .expect("JSON is UTF-8"),
     ));
     let original_refusal = if original_unresolved.load(Ordering::Relaxed) {
         Some("original has an unresolved name: the measured context is incomplete")
@@ -1307,7 +1319,11 @@ pub fn evaluate_cached<'a>(
         let candidate = &mut report.candidates[index - 1];
         if let Some(results) = &checks[index] {
             candidate.measurements.check_digest = Some(crate::diagnostics::digest(
-                &serde_json::to_string(results).unwrap(),
+                &String::from_utf8(crate::json_input::canonical(
+                    &Value::Array(results.clone()),
+                    false,
+                )?)
+                .expect("JSON is UTF-8"),
             ));
             let mut passed = 0;
             for (i, base) in baseline.iter().enumerate() {

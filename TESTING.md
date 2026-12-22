@@ -536,3 +536,19 @@ runtime dependency on it. A failing-before scaled-batch optional-field mismatch
 was fixed by selecting freshness witnesses only for unscaled inputs, as required
 by the common policy. Changed tests:2/2 in0.19 s (compile5.38 s); related Python
 library contracts:11/11 in5.79 s (compile0.09 s). No timing claims.
+
+JSON feature compatibility: `src/cache.rs`, `src/json_input.rs`, `src/sql.rs`
+and `tests/execution.rs` retain legacy manifest/cache identities, floating-point
+parsing/serialization, JS negative-zero/NaN outcomes, and typed SQL wire-row
+fingerprints. A cache-reference contract failed before explicit recursive key
+sorting. Cache contexts, package graph/workload hashes and check digests now
+canonicalize keys explicitly; report metadata does too. Number normalization
+uses typed legacy deserialization exactly once; canonical key sorting never
+reparses decimal digits. The floating-point contract includes boundary values,
+integer/float distinctions and non-finite report serialization.
+
+Changed contracts: cache1/1,0.01 s (compile3.51 s); JSON4/4,<0.01 s
+(compile0.10 s); SQL1/1,<0.01 s (compile0.08 s); JS1/1,3.63 s
+(compile7.88 s). Related library152/152,6.01 s (compile0.10 s), no ignored
+contracts. SQL equality here is a wire-format unit contract, not a database
+transaction claim. These are correctness checks, not performance measurements.

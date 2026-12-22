@@ -325,8 +325,9 @@ impl Resolution {
         self.provenance.module_graph_hash = Some(format!(
             "{:x}",
             Sha256::digest(
-                serde_json::to_vec(
-                    &serde_json::json!({"packages":self.modules,"context":self.module_context})
+                crate::json_input::canonical(
+                    &serde_json::json!({"packages":self.modules,"context":self.module_context}),
+                    false
                 )
                 .expect("serializable graph")
             )

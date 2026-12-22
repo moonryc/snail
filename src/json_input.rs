@@ -47,15 +47,18 @@ pub(crate) fn parse(input: &[u8]) -> Result<Value, Error> {
     let mut value: Value =
         serde_json::from_slice(input).map_err(|e| Error::invalid(format!("invalid JSON: {e}")))?;
     let python = value["language"] == "python";
-    normalize(&mut value, python, false)?;
+    normalize(&mut value, python, false, true)?;
     Ok(value)
 }
 pub(crate) fn canonical(value: &Value, python: bool) -> Result<Vec<u8>, Error> {
     let mut value = value.clone();
-    normalize(&mut value, python, false)?;
+    normalize(&mut value, python, false, false)?;
     serde_json::to_vec(&value).map_err(|e| Error::internal("cannot canonicalize manifest", e))
 }
-fn normalize(value: &mut Value, python: bool, case: bool) -> Result<(), Error> {
+pub(crate) fn sort_keys(value: &mut Value, python: bool) {
+    normalize(value, python, false, false).expect("key sorting cannot change numbers");
+}
+fn normalize(value: &mut Value, python: bool, case: bool, numbers: bool) -> Result<(), Error> {
     match value {
         Value::Object(object) => {
             let enumeration = object.get("type").is_some_and(|value| value == "enum");
@@ -68,19 +71,19 @@ fn normalize(value: &mut Value, python: bool, case: bool) -> Result<(), Error> {
                     && let Value::Array(cases) = value
                 {
                     for case in cases {
-                        normalize(case, python, true)?;
+                        normalize(case, python, true, numbers)?;
                     }
                 } else {
-                    normalize(value, python, false)?;
+                    normalize(value, python, false, numbers)?;
                 }
             }
         }
         Value::Array(values) => {
             for value in values {
-                normalize(value, python, false)?;
+                normalize(value, python, false, numbers)?;
             }
         }
-        Value::Number(number) if !python => {
+        Value::Number(number) if !python && numbers => {
             let text = number.to_string();
             let integer = !text.contains(['.', 'e', 'E']);
             *number = if text == "-0" {
@@ -90,8 +93,9 @@ fn normalize(value: &mut Value, python: bool, case: bool) -> Result<(), Error> {
             } else if integer && text.parse::<u64>().is_ok() {
                 text.parse::<u64>().unwrap().into()
             } else {
-                let number = text
-                    .parse::<f64>()
+                // Typed numeric deserialization retains the legacy parser's
+                // rounding policy even when untyped numbers retain raw digits.
+                let number = serde_json::from_str::<f64>(&text)
                     .ok()
                     .filter(|value| value.is_finite())
                     .ok_or_else(|| Error::invalid("JSON number is out of range"))?;
@@ -136,6 +140,43 @@ mod tests {
             (-0.0_f64).to_bits()
         );
         assert!(parse(br#"{"language":"js","x":1e999}"#).is_err());
+    }
+    #[test]
+    fn legacy_float_rounding_and_report_serialization_are_unchanged() {
+        for raw in [
+            "-0",
+            "-0.0",
+            "0e0",
+            "1e0",
+            "1.0000000000000001",
+            "0.0000009999999999999998",
+            "9007199254740993.0",
+            "18446744073709551616",
+            "1.7976931348623155e308",
+            "2.2250738585072012e-308",
+            "4.9406564584124654e-324",
+        ] {
+            let expected = serde_json::from_str::<f64>(raw).unwrap();
+            let value =
+                parse(format!("{{\"language\":\"js\",\"number\":{raw}}}").as_bytes()).unwrap();
+            assert_eq!(
+                value["number"].as_f64().unwrap().to_bits(),
+                expected.to_bits(),
+                "{raw}"
+            );
+            let encoded = canonical(&value, false).unwrap();
+            let encoded: Value = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(
+                encoded["number"].to_string(),
+                serde_json::json!(expected).to_string(),
+                "canonicalization reparsed {raw}"
+            );
+        }
+        assert_eq!(
+            serde_json::json!([1, 1.0, -0.0, f64::NAN]).to_string(),
+            "[1,1.0,-0.0,null]"
+        );
+        assert_ne!(serde_json::json!(1), serde_json::json!(1.0));
     }
     #[test]
     fn reserved_metadata_keys_are_refused_not_reinterpreted() {

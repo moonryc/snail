@@ -79,13 +79,14 @@ fn owned_name(path: &std::path::Path) -> bool {
         .is_some_and(|s| s.strip_suffix(".json").is_some_and(valid_hash))
 }
 /// Normalization is deliberately conservative: code bytes are preserved. JSON
-/// input structure is normalized through serde's sorted maps/defaults.
+/// input structure is explicitly canonicalized; literal Python dictionaries
+/// retain their observable field order.
 pub fn keys(parsed: &ParsedManifest, runtime: &str, data: Option<&str>, mode: Mode) -> Vec<String> {
     let m = &parsed.manifest;
     // Hash shared, potentially MiB-sized input material once, not once per
     // variant. This keeps key construction within the same quick wall budget.
     let common = hash(
-        &serde_json::to_vec(&json!({
+        &crate::json_input::canonical(&json!({
             "tool":env!("CARGO_PKG_VERSION"), "language":m.language, "runtime":runtime,
             "entry":m.original.entry, "baseline":hash(m.original.code.as_bytes()),
             "inputs":m.inputs, "seed":parsed.generation_seed, "mocks":m.mocks,
@@ -93,7 +94,7 @@ pub fn keys(parsed: &ParsedManifest, runtime: &str, data: Option<&str>, mode: Mo
             "mode":mode, "postgres":m.postgres, "data":data,
             "repo":m.repo, "known_fixes":m.known_fixes,
             "imports":m.imports, "packages":m.packages, "resolved_packages":parsed.resolved_packages.provenance
-        }))
+        }),m.language=="python")
         .expect("serializable cache context"),
     );
     std::iter::once((&m.original.code, false))
@@ -416,6 +417,46 @@ fn keys_for_precise(parsed: &ParsedManifest, runtime: &str, data: Option<&str>) 
 mod tests {
     use super::*;
     use crate::report::CacheConfirmation;
+    #[test]
+    fn ordered_json_keeps_legacy_cache_and_manifest_hashes() {
+        let first=crate::manifest::parse(br#"{"version":1,"language":"js","known_fixes":{"enabled":false},"original":{"entry":"f","code":"function f(x){return x;}"},"candidates":[{"id":"copy","source":"agent","code":"function f(x){return x;}"}],"inputs":{"cases":[{"args":[{"z":1e0,"a":2}]}],"generated_sizes":[2,8,24]}}"#).unwrap();
+        let second=crate::manifest::parse(br#"{"inputs":{"generated_sizes":[2,8,24],"cases":[{"args":[{"a":2,"z":1.0}]}]},"candidates":[{"code":"function f(x){return x;}","source":"agent","id":"copy"}],"original":{"code":"function f(x){return x;}","entry":"f"},"known_fixes":{"enabled":false},"language":"js","version":1}"#).unwrap();
+        assert_eq!(first.hash, second.hash);
+        assert_eq!(first.generation_seed, second.generation_seed);
+        assert_eq!(
+            keys(&first, "runtime-identity", None, Mode::Precise),
+            keys(&second, "runtime-identity", None, Mode::Precise)
+        );
+        // Reference the previous sorted-map JSON representation independently
+        // of the cache's canonicalization, including nested typed structures.
+        fn sorted(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    map.sort_keys();
+                    for value in map.values_mut() {
+                        sorted(value);
+                    }
+                }
+                serde_json::Value::Array(values) => {
+                    for value in values {
+                        sorted(value);
+                    }
+                }
+                _ => (),
+            }
+        }
+        let m = &first.manifest;
+        let mut context = json!({"tool":env!("CARGO_PKG_VERSION"),"language":m.language,"runtime":"runtime-identity","entry":m.original.entry,"baseline":hash(m.original.code.as_bytes()),"inputs":m.inputs,"seed":first.generation_seed,"mocks":m.mocks,"thresholds":[m.thresholds.min_relative_gain,m.thresholds.min_absolute_gain_us],"mode":Mode::Precise,"postgres":m.postgres,"data":null,"repo":m.repo,"known_fixes":m.known_fixes,"imports":m.imports,"packages":m.packages,"resolved_packages":first.resolved_packages.provenance});
+        sorted(&mut context);
+        let common = hash(&serde_json::to_vec(&context).unwrap());
+        let expected = hash(
+            &serde_json::to_vec(&json!([common, hash(m.original.code.as_bytes()), false])).unwrap(),
+        );
+        assert_eq!(
+            keys(&first, "runtime-identity", None, Mode::Precise),
+            vec![expected.clone(), expected]
+        );
+    }
     #[test]
     fn precise_cache_confirmation_needs_eight_fresh_samples() {
         let thresholds = crate::manifest::Thresholds::default();
