@@ -156,6 +156,7 @@ impl Driver {
     fn run(&mut self, prepared: Prepared) -> Result<Run, Error> {
         let invocation = self.invoke(&prepared)?;
         let ns = invocation.elapsed_ns;
+        let guards_ns = invocation.guards_ns;
         let kind = if invocation.exception.is_some() {
             "throw"
         } else {
@@ -163,12 +164,16 @@ impl Driver {
         };
         let encoding_start = Instant::now();
         let (hash, retained) = prepared.complete(&invocation)?;
+        // Do not carry a result or traceback into the next call/batch. Strong
+        // snapshot anchors remain live through private GC and argument rehash.
+        drop(invocation);
+        self.native.release_invocation()?;
         let encoding_ns = nanoseconds(encoding_start)?;
         Ok(Run {
             hash,
             retained,
             ns,
-            guards_ns: invocation.guards_ns,
+            guards_ns,
             encoding_ns,
             kind,
         })
@@ -432,7 +437,7 @@ impl Driver {
                 phase.finish(&self.native)?;
                 Ok(json!({"hashes":hashes}))
             }
-            "sample" => {
+            "native_sample" => {
                 let mut batch = self
                     .batch
                     .take()
@@ -512,6 +517,8 @@ impl Driver {
                     return Err(unsupported("invalid result order"));
                 }
                 let (hash, retained) = pending.prepared.complete(&pending.invocation)?;
+                drop(pending.invocation);
+                self.native.release_invocation()?;
                 batch.phase.retain(retained);
                 batch.next += 1;
                 if batch.next == batch.inputs.len() {

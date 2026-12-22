@@ -557,7 +557,7 @@ mod tests {
             "import math\ndef f(xs):\n    return xs\n",
             "def helper(xs):\n    return xs\ndef f(xs):\n    return helper(xs)\n",
         ] {
-            let error = metadata.analyze(source, Some("f")).unwrap_err();
+            let error = metadata.analyze(source, Some("f"), &[]).unwrap_err();
             assert!(
                 error
                     .to_string()

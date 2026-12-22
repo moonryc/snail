@@ -67,9 +67,36 @@ wall deadlines apply; there is **no hard RSS quota claim**.
 The adapter measures calls using a protected monotonic clock; Rust bounds reported
 durations by parent request walls. A winner also needs a gain visible in
 parent-measured batch walls, in addition to the normal body-timing and workload
-gain requirements. Workload sets are independently checked; a winner must
-qualify on all required sets. Measurements are empirical, not a proof for inputs
-outside the checked cases.
+gain requirements. Inputs are prepared before the parent clock; one request runs
+the entire batch, with immediate per-call state guards and outcome snapshots.
+The parent subtracts directly measured Rust monotonic intervals for state guards,
+outcome hashing, and private GC/retained-value rehashing. Invocation results and
+tracebacks are released immediately after the snapshot, inside the hashing phase,
+not carried into another call or batch. For each phase and size, per-call costs
+are capped at the original's upper order-statistic interval bound. The interval
+uses the same ranks as selection and only measured, non-warmup samples. All
+variants, including the original, use that common bound; pairing individual
+observations would penalize ordinary noise. Extra work above the bound remains
+charged. As observations arrive the bound and all adjusted walls are recomputed;
+no incomplete round contributes to the final bound. The sum of exclusions must
+not exceed the worker's observed
+wall, which must not exceed the parent's observed wall. Adapter body-clock values
+never determine the subtraction. Hash transfer and comparison happen in a
+separate untimed request; calibration still uses the full physical driver cost.
+
+Tiny body improvements may remain unconfirmable against residual IPC/measurement
+uncertainty. `measurements.native_gain_floor` reports the observed parent noise,
+charged trusted-phase excess, and an estimated minimum confirmable body gain at
+the deciding size. This local diagnostic is not a guarantee or a relaxed floor;
+both timing sets must still qualify. Prefer meaningful improvements clearly
+above that estimate, and keep the original when independent evidence is absent.
+
+Both hash-seed correctness runs remain mandatory. The post-check reserve uses
+only the active workers' primary-seed check costs, because those are the checks
+repeated after timing. If correctness and its required post-check reserve exhaust
+the quick budget, the report says that calibration and sampling never started.
+Workload sets are independently checked; a winner must qualify on all required
+sets. Measurements are empirical, not a proof for inputs outside the checked cases.
 
 Native Python timing reuse is disabled. `--cache-timings` is ignored for native
 Python, even if requested; do not interpret the flag as evidence of reuse or a

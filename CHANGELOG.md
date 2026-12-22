@@ -2,11 +2,14 @@
 
 ## Unreleased
 
+- Confirm Python gains with one prepared-batch parent clock, distribution-capped trusted-phase subtraction, immediate result/traceback release, and untimed result transfer. Charge excess guard/hash/GC work and report the measured confirmable-gain estimate.
+- Build the CI shared Python SDK without unused OpenSSL modules; retain evidence gracefully when SDK setup fails before tests.
+- Reserve Python post-check time from active primary-seed checks without double-counting the secondary seed; explain quick-budget correctness exhaustion and surrounding import/helper placement.
+
 - Python rejects monitoring/thread instrumentation aliases and validates the interpreter monitoring registry outside invocation clocks.
 
-- Add the development Python native execution backend and its [runtime contract](docs/python.md).
-  CLI integration and final verification remain in progress; the SQLite design is
-  still a proposal.
+- Add the Python native execution backend and its [runtime contract](docs/python.md).
+  SQLite execution is not supported.
 - Preserve Python JSON object order and numeric kinds. Reserve the two serde_json
   private object keys across languages and preserve legacy cache canonicalization.
 - Ordered JSON adds exact dependencies equivalent 1.0.3, foldhash 0.2.0,

@@ -368,6 +368,16 @@ impl Worker {
                     "violation",
                     "unresolved_name",
                 ],
+                "native_sample" => &[
+                    "nonce",
+                    "op",
+                    "us",
+                    "total_ns",
+                    "phases_ns",
+                    "violation",
+                    "unresolved_name",
+                ],
+                "batch_result" => &["nonce", "op", "hashes", "violation", "unresolved_name"],
                 "result" => &["nonce", "op", "hash", "violation", "unresolved_name"],
                 _ => return Err("protocol integrity: unknown request op".to_owned()),
             }
@@ -413,7 +423,7 @@ impl Worker {
                     && (response["leaf"].is_null() || response["leaf"].is_object())
             }
             "prepare" => response["prepared"] == true,
-            "oracle" => response["hashes"].as_array().is_some_and(|xs| {
+            "oracle" | "batch_result" => response["hashes"].as_array().is_some_and(|xs| {
                 Some(xs.len() as u64) == request["count"].as_u64()
                     && xs.iter().all(valid_outcome_hash)
             }),
@@ -432,6 +442,24 @@ impl Worker {
                                     * response["hashes"].as_array().map_or(0, Vec::len) as f64
                     })
             }
+            "native_sample" => {
+                response["us"]
+                    .as_f64()
+                    .is_some_and(|us| us.is_finite() && us > 0.0)
+                    && request["count"].as_u64().is_some_and(|count| {
+                        count > 0
+                            && count <= 65_536
+                            && response["total_ns"].as_u64().is_some_and(|ns| {
+                                ns as f64
+                                    >= response["us"].as_f64().unwrap_or(f64::INFINITY)
+                                        * count as f64
+                                        * 1000.0
+                            })
+                    })
+                    && response["phases_ns"].as_array().is_some_and(|phases| {
+                        phases.len() == 3 && phases.iter().all(|phase| phase.as_u64().is_some())
+                    })
+            }
             "call" => response["us"]
                 .as_f64()
                 .is_some_and(|us| us.is_finite() && us > 0.0),
@@ -445,6 +473,12 @@ impl Worker {
         }
         if op == "sample" {
             check_timing_integrity(response["total_us"].as_f64().unwrap(), wall_us)?;
+        }
+        if op == "native_sample" {
+            check_timing_integrity(
+                response["total_ns"].as_u64().unwrap() as f64 / 1000.0,
+                wall_us,
+            )?;
         }
         Ok(response)
     }
@@ -1827,6 +1861,9 @@ pub fn evaluate_cached<'a>(
     let mut parent_samples = backend
         .second_seed()
         .map(|_| vec![vec![Vec::<f64>::new(); size_count]; count]);
+    let mut native_samples = parent_samples
+        .as_ref()
+        .map(|_| vec![vec![Vec::<BatchMeasurement>::new(); size_count]; count]);
     let max_rounds = match mode {
         Mode::Quick => 3,
         Mode::Precise => selection::MAX_PRECISE_ROUNDS,
@@ -1849,6 +1886,7 @@ pub fn evaluate_cached<'a>(
         .then(|| crate::workload::Batch::new(&parsed.manifest.inputs.cases));
     let mut previous_round = Duration::ZERO;
     let mut budget_capped = Instant::now() >= sampling_deadline;
+    checks_exhausted_budget |= matches!(mode, Mode::Quick) && budget_capped;
     let all_cached = workers
         .iter()
         .enumerate()
@@ -2019,22 +2057,21 @@ pub fn evaluate_cached<'a>(
                 }
             }
             if round >= 2
-                && let Some(parent) = &mut parent_samples
+                && let (Some(parent), Some(native)) = (&mut parent_samples, &mut native_samples)
             {
-                if let Some(original) = observed[0] {
-                    for (index, measured) in observed.iter().enumerate() {
-                        if let Some(measured) = measured {
-                            parent[index][size_index].push(measured.parent_wall_us(&original));
-                            stable &= summarize(sizes[size_index], &parent[index][size_index])
-                                .is_some_and(|timing| {
-                                    (timing.confidence_us.upper - timing.confidence_us.lower)
-                                        / timing.median_us
-                                        <= 0.05
-                                });
-                        }
+                for (index, measured) in observed.into_iter().enumerate() {
+                    if let Some(measured) = measured {
+                        native[index][size_index].push(measured);
                     }
-                } else {
-                    stable = false;
+                }
+                refresh_native_parent_size(native, parent, size_index);
+                for index in &active {
+                    stable &= summarize(sizes[size_index], &parent[*index][size_index])
+                        .is_some_and(|timing| {
+                            (timing.confidence_us.upper - timing.confidence_us.lower)
+                                / timing.median_us
+                                <= 0.05
+                        });
                 }
             }
             if round < 2 && fastest_us.is_finite() {
@@ -2076,7 +2113,7 @@ pub fn evaluate_cached<'a>(
             break;
         }
     }
-    if budget_capped {
+    if budget_capped || native_samples.is_some() {
         retain_complete_rounds(
             &mut samples,
             &workers
@@ -2086,11 +2123,14 @@ pub fn evaluate_cached<'a>(
                 .collect::<Vec<_>>(),
         );
     }
-    if let Some(parent) = &mut parent_samples {
-        for (variant, body) in parent.iter_mut().zip(&samples) {
+    if let (Some(parent), Some(native)) = (&mut parent_samples, &mut native_samples) {
+        for (variant, body) in native.iter_mut().zip(&samples) {
             for (size, body) in variant.iter_mut().zip(body) {
                 size.truncate(body.len());
             }
+        }
+        for size_index in 0..size_count {
+            refresh_native_parent_size(native, parent, size_index);
         }
     }
     report
@@ -2420,6 +2460,24 @@ pub fn evaluate_cached<'a>(
                     && candidate.measurements.post_timing_checks_passed,
                 timings: candidate.measurements.parent_wall_timings_per_size.clone(),
             };
+            if let Some(native) = &native_samples
+                && let Some(upper) = native_phase_upper_bounds(&native[0][size_count - 1])
+                && let (Some(base), Some(timing)) = (
+                    report
+                        .original_measurements
+                        .parent_wall_timings_per_size
+                        .last(),
+                    measured.timings.last(),
+                )
+            {
+                candidate.measurements.native_gain_floor = crate::report::NativeGainFloor::new(
+                    base,
+                    timing,
+                    manifest.thresholds,
+                    mode,
+                    native_excess_median(&native[index][size_count - 1], &upper),
+                );
+            }
             parent_passed = native_wall_qualifies(
                 &report.original_measurements.parent_wall_timings_per_size,
                 &measured,
@@ -2681,16 +2739,69 @@ struct BatchMeasurement {
     phases_ns: [u64; 3],
 }
 impl BatchMeasurement {
-    fn parent_wall_us(&self, original: &Self) -> f64 {
-        // Charge extra candidate work to it, even when performed by a guard.
-        // Neither phase timings nor this subtraction use the adapter body clock.
-        let excluded: u64 = self
-            .phases_ns
-            .iter()
-            .zip(original.phases_ns)
-            .map(|(candidate, baseline)| (*candidate).min(baseline))
+    fn phase_us(&self, phase: usize) -> f64 {
+        self.phases_ns[phase] as f64 / 1000.0 / self.calls as f64
+    }
+    fn excess_trusted_phase_us(&self, upper: &[f64; 3]) -> f64 {
+        (0..3)
+            .map(|phase| (self.phase_us(phase) - upper[phase]).max(0.0))
+            .sum()
+    }
+    fn parent_wall_us(&self, upper: &[f64; 3]) -> f64 {
+        // The same original-distribution bound caps EVERY variant, including
+        // the original. Positive-only paired differences would charge noise.
+        // These intervals never use the adapter's body-clock value.
+        let excluded: f64 = (0..3)
+            .map(|phase| self.phase_us(phase).min(upper[phase]))
             .sum();
-        (self.rpc_ns - excluded) as f64 / 1000.0 / self.calls as f64
+        self.rpc_ns as f64 / 1000.0 / self.calls as f64 - excluded
+    }
+}
+fn native_phase_upper_bounds(original: &[BatchMeasurement]) -> Option<[f64; 3]> {
+    if original.len() < 3 {
+        return None;
+    }
+    let (rank, _) = selection::median_interval_parameters(original.len())?;
+    let mut upper = [0.0; 3];
+    for (phase, bound) in upper.iter_mut().enumerate() {
+        let mut values: Vec<_> = original
+            .iter()
+            .map(|sample| sample.phase_us(phase))
+            .collect();
+        values.sort_by(f64::total_cmp);
+        *bound = values[values.len() - rank - 1];
+    }
+    Some(upper)
+}
+fn refresh_native_parent_size(
+    native: &[Vec<Vec<BatchMeasurement>>],
+    parent: &mut [Vec<Vec<f64>>],
+    size: usize,
+) {
+    let upper = native_phase_upper_bounds(&native[0][size]);
+    for (actor, measured) in native.iter().enumerate() {
+        parent[actor][size] = upper.map_or_else(Vec::new, |upper| {
+            measured[size]
+                .iter()
+                .map(|sample| sample.parent_wall_us(&upper))
+                .collect()
+        });
+    }
+}
+fn native_excess_median(samples: &[BatchMeasurement], upper: &[f64; 3]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut values: Vec<_> = samples
+        .iter()
+        .map(|sample| sample.excess_trusted_phase_us(upper))
+        .collect();
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        (values[mid - 1] + values[mid]) / 2.0
+    } else {
+        values[mid]
     }
 }
 fn trusted_phase_intervals(result: &Value, parent_ns: u64) -> Result<[u64; 3], String> {
@@ -2726,7 +2837,12 @@ fn sample_batch(
     )?;
     // One RPC covers the whole prepared batch, not one round trip per call.
     let parent_start = Instant::now();
-    let timing = worker.request(json!({"op":"sample","index":index,"batch":batch}), deadline)?;
+    let request = if phased {
+        json!({"op":"native_sample","index":index,"batch":batch,"count":expected.len()})
+    } else {
+        json!({"op":"sample","index":index,"batch":batch})
+    };
+    let timing = worker.request(request, deadline)?;
     let rpc_ns = parent_start
         .elapsed()
         .as_nanos()
@@ -2743,7 +2859,10 @@ fn sample_batch(
     };
     // Native replies carry timing metadata only. Hash transfer/parsing is untimed.
     let result = if phased {
-        worker.request(json!({"op":"batch_result"}), deadline)?
+        worker.request(
+            json!({"op":"batch_result","count":expected.len()}),
+            deadline,
+        )?
     } else {
         timing
     };
@@ -2765,13 +2884,14 @@ fn sample_batch(
             "timed output/error/mock-call mismatch{mutation} at batch {batch}, size index {index}, call {call}"
         ));
     }
-    Ok(BatchMeasurement {
+    let measured = BatchMeasurement {
         body_us,
         work_wall_us: work_start.elapsed().as_secs_f64() * 1e6 / expected.len() as f64,
         rpc_ns,
         calls: expected.len(),
         phases_ns,
-    })
+    };
+    Ok(measured)
 }
 
 /// Reject overlap before creating a workdir or copying a repository. Resolve
@@ -3701,7 +3821,8 @@ mod tests {
             calls: 1,
             phases_ns: [10_000, 20_000, 10_000],
         };
-        assert_eq!(original.parent_wall_us(&original), 60.0);
+        let upper = std::array::from_fn(|phase| original.phase_us(phase));
+        assert_eq!(original.parent_wall_us(&upper), 60.0);
         for phase in 0..3 {
             let mut candidate = BatchMeasurement {
                 body_us: 10.0,
@@ -3710,7 +3831,7 @@ mod tests {
             };
             candidate.phases_ns[phase] += 60_000;
             // Subtracting all candidate overhead would falsely report 10us.
-            assert_eq!(candidate.parent_wall_us(&original), 70.0);
+            assert_eq!(candidate.parent_wall_us(&upper), 70.0);
             let timing = |median_us| Timing {
                 samples: 128,
                 size: 1000,
@@ -3720,11 +3841,11 @@ mod tests {
                     upper: median_us,
                 },
             };
-            let baseline = [timing(original.parent_wall_us(&original))];
+            let baseline = [timing(original.parent_wall_us(&upper))];
             let measured = Evaluation {
                 id: "candidate".into(),
                 passed: true,
-                timings: vec![timing(candidate.parent_wall_us(&original))],
+                timings: vec![timing(candidate.parent_wall_us(&upper))],
             };
             assert!(!native_wall_qualifies(
                 &baseline,
@@ -3733,6 +3854,49 @@ mod tests {
                 Mode::Precise
             ));
         }
+    }
+    #[test]
+    fn native_phase_caps_use_the_original_distribution_and_charge_both_sides() {
+        let original: Vec<_> = (10..18)
+            .map(|value| {
+                let calls = if value % 2 == 0 { 1 } else { 2 };
+                let phases_ns =
+                    [value * 1000, value * 2000, value * 3000].map(|ns| ns * calls as u64);
+                BatchMeasurement {
+                    body_us: 10.0,
+                    work_wall_us: 200.0,
+                    rpc_ns: 10_000 * calls as u64 + phases_ns.iter().sum::<u64>(),
+                    calls,
+                    phases_ns,
+                }
+            })
+            .collect();
+        let upper = native_phase_upper_bounds(&original).unwrap();
+        assert_eq!(upper, [17.0, 34.0, 51.0]);
+        // Higher than one paired observation, but inside the original interval.
+        let candidate = BatchMeasurement {
+            body_us: 10.0,
+            work_wall_us: 82.0,
+            rpc_ns: 82_000,
+            calls: 1,
+            phases_ns: [12_000, 24_000, 36_000],
+        };
+        assert_eq!(candidate.parent_wall_us(&upper), 10.0);
+        assert_eq!(candidate.excess_trusted_phase_us(&upper), 0.0);
+        // Above the shared bound remains charged even to an original outlier.
+        let outlier = BatchMeasurement {
+            phases_ns: [30_000, 60_000, 90_000],
+            rpc_ns: 190_000,
+            ..candidate
+        };
+        assert_eq!(outlier.parent_wall_us(&upper), 88.0);
+        assert_eq!(outlier.excess_trusted_phase_us(&upper), 78.0);
+        let native = vec![vec![original], vec![vec![candidate]]];
+        let mut parent = vec![vec![vec![]]; 2];
+        refresh_native_parent_size(&native, &mut parent, 0);
+        assert!(parent[0][0].iter().all(|value| *value == 10.0));
+        assert_eq!(parent[1][0], vec![10.0]);
+        assert!(native_phase_upper_bounds(&native[0][0][..2]).is_none());
     }
     #[test]
     fn native_phase_intervals_are_bounded_by_both_observers() {
@@ -3747,7 +3911,6 @@ mod tests {
             assert!(trusted_phase_intervals(&invalid, 100).is_err());
         }
     }
-    // End-to-end positive counterpart: tests/python.rs normal-size precise wins.
     #[test]
     fn primary_active_check_reserve_and_exhaustion_reason() {
         use std::time::Duration;
@@ -3770,6 +3933,7 @@ mod tests {
         assert_eq!(super::checks_budget_reason(false), None);
     }
 
+    // End-to-end positive counterpart: tests/python.rs normal-size precise wins.
     #[test]
     fn native_selection_requires_independent_parent_wall_gain() {
         let timing = |value| Timing {

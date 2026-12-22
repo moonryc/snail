@@ -592,10 +592,13 @@ SP_EXPORT int sp_timezone(Sp *s, const char *zone) {
     Py_DECREF(result);
     return s->sealed ? sp_validate(s) : 1;
 }
+SP_EXPORT int sp_release_invocation(Sp *s) {
+    Py_CLEAR(s->result); Py_CLEAR(s->exception_type); Py_CLEAR(s->exception_value); Py_CLEAR(s->exception_args);
+    return PyErr_Occurred() ? fail(s, "invocation release failed") : 1;
+}
 SP_EXPORT int sp_before_invoke(Sp *s) {
     if (!sp_validate(s)) return 0;
-    Py_CLEAR(s->result); Py_CLEAR(s->exception_type); Py_CLEAR(s->exception_value); Py_CLEAR(s->exception_args);
-    return 1;
+    return sp_release_invocation(s);
 }
 SP_EXPORT int sp_invoke(Sp *s, PyObject *args) {
     PyObject *before = PyObject_CallNoArgs(s->perf);

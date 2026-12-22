@@ -60,6 +60,7 @@ api! {
     before_invoke: unsafe extern "C" fn(Ptr)->c_int,
     invoke: unsafe extern "C" fn(Ptr,Ptr)->c_int,
     after_invoke: unsafe extern "C" fn(Ptr)->c_int,
+    release_invocation: unsafe extern "C" fn(Ptr)->c_int,
     collect: unsafe extern "C" fn(Ptr)->c_int,
     elapsed_ns: unsafe extern "C" fn(Ptr)->u64,
     raised: unsafe extern "C" fn(Ptr)->c_int,
@@ -339,6 +340,9 @@ impl Native {
             exception,
             value,
         })
+    }
+    pub(crate) fn release_invocation(&self) -> Result<(), Error> {
+        self.check(unsafe { (self.api.release_invocation)(self.state.as_ptr()) })
     }
     pub(crate) fn none(&self) -> Result<Object, Error> {
         self.object(unsafe { (self.api.none)() })
@@ -980,6 +984,14 @@ mod tests {
                 );
             }
             let (hashes, retained) = prepared.complete(&result).unwrap();
+            let kind = result.value.kind().unwrap();
+            native.release_invocation().unwrap();
+            assert!(unsafe { (native.api.result)(native.state.as_ptr()) }.is_null());
+            assert_eq!(
+                result.value.kind().unwrap(),
+                kind,
+                "snapshot owns its references"
+            );
             if let Some(value) = previous {
                 assert_eq!(value, hashes);
             }

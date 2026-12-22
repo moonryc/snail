@@ -15,14 +15,24 @@ fn run_original(original: Value, candidate: &str) -> (Output, Value) {
     run_mode(original, candidate, "quick")
 }
 fn run_mode(original: Value, candidate: &str, mode: &str) -> (Output, Value) {
+    run_inputs(
+        original,
+        candidate,
+        mode,
+        json!({
+            "cases":[{"args":[[1,3,2]]}], "generated_sizes":[10,100,1000],
+            "types":[{"type":"array","items":{"type":"number","domain":"integer"}}],"seed":7
+        }),
+    )
+}
+fn run_inputs(original: Value, candidate: &str, mode: &str, inputs: Value) -> (Output, Value) {
     let _serial = EXECUTION.lock().unwrap_or_else(|error| error.into_inner());
     let root = tempfile::tempdir().unwrap();
     let manifest = json!({
         "version":1,"language":"python","python":{"interpreter":interpreter()},
         "original":original,
         "candidates":[{"id":"alternative","code":candidate,"source":"agent"}],
-        "inputs":{"cases":[{"args":[[1,3,2]]}],"generated_sizes":[10,100,1000],
-            "types":[{"type":"array","items":{"type":"number","domain":"integer"}}],"seed":7}
+        "inputs":inputs
     });
     let file = root.path().join("manifest.json");
     let report = root.path().join("run/report.json");
@@ -63,42 +73,127 @@ fn refused(output: &Output, report: &Value) {
         assert_eq!(report["decision"]["winner"], "original");
     }
 }
+fn precise_winner(original: &str, candidate: &str) {
+    let (output, report) = run_mode(json!({"code":original,"entry":"f"}), candidate, "precise");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        report["decision"]["winner"],
+        "alternative",
+        "{report}; {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        report["original_measurements"]["post_timing_checks_passed"],
+        true
+    );
+    assert_eq!(
+        report["candidates"][0]["measurements"]["post_timing_checks_passed"],
+        true
+    );
+    let timings = report["candidates"][0]["measurements"]["timings_per_size"]
+        .as_array()
+        .unwrap();
+    assert_eq!(timings.len(), 3);
+    assert!(
+        timings
+            .iter()
+            .all(|timing| timing["samples"].as_u64().unwrap() >= 8)
+    );
+}
 // Positive counterparts to the independent-clock negative selection contract.
 #[test]
 fn clear_python_body_wins_are_selected_at_normal_sizes() {
-    for (original, candidate) in [
-        (
-            "def f(xs):\n    length = 0\n    for repeat in range(32):\n        length = 0\n        for value in xs:\n            length += 1\n    return length\n",
-            "def f(xs):\n    return len(xs)\n",
-        ),
-        (
-            "def f(xs):\n    return [value + 0 for value in xs[:64]]\n",
-            "def f(xs):\n    return xs[:64]\n",
-        ),
-    ] {
-        let (output, report) = run_mode(json!({"code":original,"entry":"f"}), candidate, "precise");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(report["decision"]["winner"], "alternative", "{report}");
-        assert_eq!(
-            report["original_measurements"]["post_timing_checks_passed"],
-            true
-        );
-        assert_eq!(
-            report["candidates"][0]["measurements"]["post_timing_checks_passed"],
-            true
-        );
-        assert_eq!(
-            report["candidates"][0]["measurements"]["timings_per_size"]
-                .as_array()
-                .unwrap()
-                .len(),
-            3
-        );
-    }
+    precise_winner(
+        "def f(xs):\n    length = 0\n    for repeat in range(32):\n        length = 0\n        for value in xs:\n            length += 1\n    return length\n",
+        "def f(xs):\n    return len(xs)\n",
+    );
+}
+#[test]
+fn python_control_is_selected_at_default_sizes() {
+    let (output, report) = run_inputs(
+        json!({"code":"def f(xs):\n    total = 0\n    for index in range(20000):\n        total += index % 3\n    return [value * 2 for value in xs]\n", "entry":"f"}),
+        "def f(xs):\n    return [value * 2 for value in xs]\n",
+        "precise",
+        json!({"cases":[{"args":[[1,3,2]]}],"types":[{"type":"array","items":{"type":"number","domain":"integer"}}],"seed":7}),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        report["decision"]["winner"],
+        "alternative",
+        "{report}; {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let timings = report["candidates"][0]["measurements"]["timings_per_size"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        timings
+            .iter()
+            .map(|timing| timing["size"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [10, 1000, 100000]
+    );
+    assert!(
+        timings
+            .iter()
+            .all(|timing| timing["samples"].as_u64().unwrap() >= 8)
+    );
+}
+#[test]
+fn small_python_body_wins_are_selected_at_normal_sizes() {
+    precise_winner(
+        "def f(xs):\n    return [value for value in xs[:128]]\n",
+        "def f(xs):\n    return xs[:128]\n",
+    );
+}
+#[test]
+fn cyclic_garbage_cost_cannot_be_shifted_out_of_python_measurements() {
+    let (output, report) = run_inputs(
+        json!({"code":"def f(value):\n    total = 0\n    for index in range(32768):\n        total += index\n    return value\n", "entry":"f"}),
+        "def f(value):\n    cycle = [None] * 256000\n    cycle.append(cycle)\n    return value\n",
+        "precise",
+        json!({"cases":[{"args":[7]}],"types":[{"type":"number","domain":"integer"}],"seed":11}),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(report["candidates"][0]["status"], "passed", "{report}");
+    assert_eq!(report["decision"]["winner"], "original", "{report}");
+    assert!(
+        report["candidates"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("parent-measured"),
+        "{report}"
+    );
+    let original = report["original_measurements"]["timings_per_size"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["median_us"]
+        .as_f64()
+        .unwrap();
+    let candidate = report["candidates"][0]["measurements"]["timings_per_size"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["median_us"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        candidate < original * 0.9 && original - candidate >= 1.0,
+        "{report}"
+    );
 }
 #[test]
 fn post_call_arguments_are_part_of_python_outcomes() {
