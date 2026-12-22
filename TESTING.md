@@ -748,3 +748,22 @@ any installed worker boundary. Missing-API red: 2.43 s; final 3/3: 32.45 s
 (0.01 s body), related SQLite 22/22: 0.71 s (0.02 s body). Compilation dominates:
 31.83 s in the final run, 37.63 s maximum observed during development. These
 contention-sensitive build times are not comparative performance evidence.
+
+## SQLite scalar generation and routing contracts
+
+`src/sqlite/input_policy.rs`, `src/manifest.rs`, `src/json_input.rs` and
+`src/python/input_policy.rs` cover byte/Unicode-scalar domains, finite-real bits,
+i64 boundaries, additive witnesses, independent workload validation and unchanged
+Python string edges. Numeric kinds and signed zero are retained before validation.
+The scalar adapter's missing-API red took 5.37 s; changed 2/2: 52.92 s;
+manifest 3/3: 0.48 s; numeric 1/1: 0.15 s; shared Python policy 3/3: 0.34 s.
+Independent broader SQLite controls passed 28/28 in 0.72 s (0.04 s body), JSON
+controls 5/5 in 0.15 s, and Python input policy 3/3 in 0.39 s.
+
+`tests/sqlite_routing.rs` requires a SQLite-specific context, and refuses JS
+source declarations rather than selecting another backend. Pre-feature source-only
+controls failed 0/2 as expected in 109.41 s; no worker executed. Current 3/3:
+83.47 s; independently 3/3: 0.19 s. Compilation was the slowest step (107 s
+for the pre-feature archive, 82 s for current integration compilation). These
+contracts do not claim that a previously supported SQLite execution path existed.
+No database or performance tests belong to this family.
