@@ -47,8 +47,9 @@ macro_rules! api {
     }
 }
 api! {
-    create: unsafe extern "C" fn(*const c_char,*const c_char,*const c_char,u64)->Ptr,
+    create: unsafe extern "C" fn(*const c_char,*const c_char,*const c_char,*const c_char,*const c_char,*const *const c_char,usize,u64)->Ptr,
     error: unsafe extern "C" fn(Ptr)->*const c_char,
+    settings: unsafe extern "C" fn(Ptr)->*const c_char,
     inc: unsafe extern "C" fn(Ptr), dec: unsafe extern "C" fn(Ptr),
     allow: unsafe extern "C" fn(Ptr,*const c_char)->c_int,
     preload: unsafe extern "C" fn(Ptr,*const c_char)->c_int,
@@ -174,11 +175,39 @@ impl Loaded {
         Ok(Self(Rc::new(unsafe { Api::load(handle)? })))
     }
     pub(crate) fn initialize(self, metadata: &Metadata, seed: u64) -> Result<Native, Error> {
+        self.initialize_with_paths(metadata, seed, &[])
+    }
+    pub(crate) fn initialize_with_paths(
+        self,
+        metadata: &Metadata,
+        seed: u64,
+        paths: &[PathBuf],
+    ) -> Result<Native, Error> {
+        if paths.len() > 32 {
+            return Err(unsupported("Python search path exceeds 32 roots"));
+        }
         let program = path_string(&metadata.selected)?;
         let home = path_string(&metadata.base_root)?;
         let stdlib = path_string(&metadata.stdlib)?;
-        let raw =
-            unsafe { (self.0.create)(program.as_ptr(), home.as_ptr(), stdlib.as_ptr(), seed) };
+        let prefix = path_string(&metadata.environment_root)?;
+        let base_program = path_string(&metadata.resolved)?;
+        let paths = paths
+            .iter()
+            .map(|path| path_string(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let pointers = paths.iter().map(|path| path.as_ptr()).collect::<Vec<_>>();
+        let raw = unsafe {
+            (self.0.create)(
+                program.as_ptr(),
+                home.as_ptr(),
+                stdlib.as_ptr(),
+                prefix.as_ptr(),
+                base_program.as_ptr(),
+                pointers.as_ptr(),
+                pointers.len(),
+                seed,
+            )
+        };
         let message = unsafe { (self.0.error)(raw) };
         let message = if message.is_null() {
             "adapter initialization failed".into()
@@ -220,6 +249,18 @@ impl Native {
     }
     fn object(&self, raw: Ptr) -> Result<Object, Error> {
         Object::owned(self.api.clone(), raw)
+    }
+    pub(crate) fn settings(&self) -> Result<super::RuntimeSettings, Error> {
+        let raw = unsafe { (self.api.settings)(self.state.as_ptr()) };
+        if raw.is_null() {
+            self.check(0)?;
+            return Err(unsupported("Python interpreter settings unavailable"));
+        }
+        let bytes = unsafe { CStr::from_ptr(raw) }.to_bytes();
+        let value: super::RuntimeSettings = serde_json::from_slice(bytes)
+            .map_err(|error| Error::internal("decode Python interpreter settings", error))?;
+        value.validate()?;
+        Ok(value)
     }
     pub(crate) fn allow(&self, name: &str) -> Result<(), Error> {
         let name = cstring(name)?;
@@ -478,6 +519,34 @@ mod tests {
             ])
             .unwrap()
     }
+    fn module_attribute(native: &Native, metadata: &Metadata, module: &str, name: &str) -> Object {
+        let library = path_string(&metadata.library).unwrap();
+        let library = unsafe { dlopen(library.as_ptr(), 2 | 8) };
+        assert!(!library.is_null());
+        macro_rules! symbol {
+            ($name:literal,$kind:ty) => {{
+                let pointer = unsafe { dlsym(library, concat!($name, "\0").as_ptr().cast()) };
+                assert!(!pointer.is_null());
+                unsafe { std::mem::transmute::<Ptr, $kind>(pointer) }
+            }};
+        }
+        let modules = symbol!("PyImport_GetModuleDict", unsafe extern "C" fn() -> Ptr);
+        let item = symbol!(
+            "PyDict_GetItemString",
+            unsafe extern "C" fn(Ptr, *const c_char) -> Ptr
+        );
+        let attribute = symbol!(
+            "PyObject_GetAttrString",
+            unsafe extern "C" fn(Ptr, *const c_char) -> Ptr
+        );
+        let module = cstring(module).unwrap();
+        let name = cstring(name).unwrap();
+        let module = unsafe { item(modules(), module.as_ptr()) };
+        assert!(!module.is_null());
+        native
+            .object(unsafe { attribute(module, name.as_ptr()) })
+            .unwrap()
+    }
     #[test]
     fn native_bridge_contracts() {
         let mode = std::env::var("SNAIL_NATIVE_TEST_CASE").ok();
@@ -495,6 +564,7 @@ mod tests {
                 "profile_state",
                 "isolation",
                 "timezone",
+                "prefix",
             ] {
                 let directory = tempfile::tempdir().unwrap();
                 let result = Command::new(std::env::current_exe().unwrap())
@@ -520,7 +590,7 @@ mod tests {
         let interpreter = std::env::var_os("SNAIL_TEST_PYTHON")
             .map(PathBuf::from)
             .unwrap_or_else(|| "python3.12".into());
-        let metadata = Metadata::discover(&interpreter, Path::new(".")).unwrap();
+        let mut metadata = Metadata::discover(&interpreter, Path::new(".")).unwrap();
         let directory = std::env::var_os("SNAIL_NATIVE_TEST_DIRECTORY").map(PathBuf::from);
         let owned = if directory.is_none() {
             Some(tempfile::tempdir().unwrap())
@@ -534,6 +604,23 @@ mod tests {
             mode != "isolation" || owned.is_none(),
             "isolated fixture needs a parent-owned directory"
         );
+        if mode == "prefix" {
+            use std::os::unix::fs::symlink;
+            let root = directory.join("environment");
+            let bin = root.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let selected = bin.join("python");
+            symlink(&metadata.resolved, &selected).unwrap();
+            std::fs::write(
+                root.join("pyvenv.cfg"),
+                format!(
+                    "home = {}\ninclude-system-site-packages = false\n",
+                    metadata.resolved.parent().unwrap().display()
+                ),
+            )
+            .unwrap();
+            metadata = Metadata::discover(&selected, &root).unwrap();
+        }
         let path = extract(directory).unwrap();
         let loaded = Loaded::open(&metadata, &path).unwrap();
         if mode == "isolation" {
@@ -547,7 +634,9 @@ mod tests {
                 "def f(xs):\n    return (True,1,1.0,-0.0,float('nan'),float('inf'),10**200,'\\ud800',{'a':xs,1:2},set([3,1,2]),frozenset([2,1]))\n"
             }
             "mutation" => "def f(xs):\n    xs.reverse()\n    return xs\n",
-            "alias" | "trace_state" | "profile_state" | "timezone" => "def f(xs):\n    return xs\n",
+            "alias" | "trace_state" | "profile_state" | "timezone" | "prefix" => {
+                "def f(xs):\n    return xs\n"
+            }
             "isolation" => {
                 "def f(xs):\n    import math\n    import unicodedata\n    return (sorted(xs),math.sqrt(4),unicodedata.normalize('NFC','e\\u0301'))\n"
             }
@@ -587,43 +676,45 @@ mod tests {
         native.compile(source, "f").unwrap();
         native.seal().unwrap();
         if mode == "timezone" {
-            let library = path_string(&metadata.library).unwrap();
-            let library = unsafe { dlopen(library.as_ptr(), 2 | 8) };
-            let modules = unsafe {
-                std::mem::transmute::<Ptr, unsafe extern "C" fn() -> Ptr>(dlsym(
-                    library,
-                    c"PyImport_GetModuleDict".as_ptr(),
-                ))
-            };
-            let item = unsafe {
-                std::mem::transmute::<Ptr, unsafe extern "C" fn(Ptr, *const c_char) -> Ptr>(dlsym(
-                    library,
-                    c"PyDict_GetItemString".as_ptr(),
-                ))
-            };
-            let attribute = unsafe {
-                std::mem::transmute::<Ptr, unsafe extern "C" fn(Ptr, *const c_char) -> Ptr>(dlsym(
-                    library,
-                    c"PyObject_GetAttrString".as_ptr(),
-                ))
-            };
-            let integer = unsafe {
-                std::mem::transmute::<Ptr, unsafe extern "C" fn(Ptr) -> i64>(dlsym(
-                    library,
-                    c"PyLong_AsLong".as_ptr(),
-                ))
-            };
-            let module = unsafe { item(modules(), c"time".as_ptr()) };
-            assert!(!module.is_null());
             for (zone, expected) in [("America/New_York", 18000), ("UTC", 0)] {
                 native.timezone(zone).unwrap();
                 assert_eq!(std::env::var("TZ").unwrap(), zone);
-                let value = unsafe { attribute(module, c"timezone".as_ptr()) };
-                assert!(!value.is_null());
-                assert_eq!(unsafe { integer(value) }, expected);
-                unsafe { (native.api.dec)(value) };
+                assert_eq!(
+                    module_attribute(&native, &metadata, "time", "timezone")
+                        .scalar_bytes()
+                        .unwrap(),
+                    native
+                        .integer(&expected.to_string())
+                        .unwrap()
+                        .scalar_bytes()
+                        .unwrap()
+                );
                 native.validate().unwrap();
             }
+            return;
+        }
+        if mode == "prefix" {
+            for (field, path) in [
+                ("prefix", &metadata.environment_root),
+                ("exec_prefix", &metadata.environment_root),
+                ("base_prefix", &metadata.base_root),
+                ("base_exec_prefix", &metadata.base_root),
+                ("executable", &metadata.selected),
+                ("_base_executable", &metadata.resolved),
+            ] {
+                assert_eq!(
+                    module_attribute(&native, &metadata, "sys", field)
+                        .scalar_bytes()
+                        .unwrap(),
+                    native
+                        .string(path.to_str().unwrap())
+                        .unwrap()
+                        .scalar_bytes()
+                        .unwrap(),
+                    "{field}"
+                );
+            }
+            native.validate().unwrap();
             return;
         }
         if matches!(mode.as_str(), "trace_state" | "profile_state") {

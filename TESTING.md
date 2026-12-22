@@ -611,3 +611,16 @@ private timezone-import and C success-convention fix it passed1/1,0.49 s
 (compile1.83 s). Only the pinned C timezone operation can resolve its existing
 private time module; this does not admit an extra candidate import. The first
 post-call mutation CLI proof passed1/1,6.39 s (compile2.15 s).
+
+Selected-environment native prefix contract first failed0/1,0.63 s: the
+interpreter used the base prefix despite selected-environment metadata. Explicit
+prefix/base-prefix/executable fields, without overriding them with a base home,
+now pass1/1,0.62 s (compile1.58 s). The same initializer has a bounded snapshot
+search-path interface for dependency preparation. Actual native GC thresholds,
+frozen count, recursion limit, switch interval and OS thread count are reported
+and validated across variants and correctness hash seeds; normal GC must start
+enabled. The missing-settings CLI assertion failed0/1,6.45 s; after wiring it
+passed1/1,6.45 s (compile5.15 s). Related native1/1,6.66 s now covers13 isolated
+fixtures (compile4.42 s); metadata/admission9/9,0.79 s (compile0.09 s).
+Changed Python CLI file6/6,62.93 s (compile0.10 s); related JS numeric CLI
+control1/1,3.59 s (compile0.37 s). No timeout, calibration or limit changes.

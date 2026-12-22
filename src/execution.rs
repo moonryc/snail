@@ -1505,6 +1505,27 @@ pub fn evaluate_cached<'a>(
                     .unwrap_or("worker not ready")
                     .to_owned());
             }
+            #[cfg(snail_python_native)]
+            if backend.second_seed().is_some() {
+                let settings: crate::python::RuntimeSettings =
+                    serde_json::from_value(ready["interpreter_settings"].clone())
+                        .map_err(|error| format!("invalid Python interpreter settings: {error}"))?;
+                settings.validate().map_err(|error| error.to_string())?;
+                if index == 0 {
+                    report
+                        .python
+                        .as_mut()
+                        .ok_or("missing Python runtime identity")?["interpreter_settings"] =
+                        ready["interpreter_settings"].clone();
+                } else if report
+                    .python
+                    .as_ref()
+                    .ok_or("missing Python runtime identity")?["interpreter_settings"]
+                    != ready["interpreter_settings"]
+                {
+                    return Err("Python interpreter settings differ across variants".to_owned());
+                }
+            }
             if let Some(details) = &mut report.execution {
                 details.startup_ms += worker_start.elapsed().as_secs_f64() * 1000.0;
             }
@@ -1531,15 +1552,18 @@ pub fn evaluate_cached<'a>(
                 if index == 0 {
                     secondary.unresolved_name = Arc::clone(&original_unresolved);
                 }
-                let ready = secondary.receive(deadline)?;
-                if ready["unsupported"] == true
-                    || ready["unavailable"] == true
-                    || ready["invalid"] == true
+                let secondary_ready = secondary.receive(deadline)?;
+                if secondary_ready["unsupported"] == true
+                    || secondary_ready["unavailable"] == true
+                    || secondary_ready["invalid"] == true
                 {
-                    return Ok((None, None, Some(backend.startup_error(&ready))));
+                    return Ok((None, None, Some(backend.startup_error(&secondary_ready))));
                 }
-                if ready["ready"] != true {
+                if secondary_ready["ready"] != true {
                     return Err("Python secondary correctness worker not ready".to_owned());
+                }
+                if secondary_ready["interpreter_settings"] != ready["interpreter_settings"] {
+                    return Err("Python interpreter settings depend on hash seed".to_owned());
                 }
                 if let Some(details) = &mut report.execution {
                     details.startup_ms += secondary_start.elapsed().as_secs_f64() * 1000.0;

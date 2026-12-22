@@ -28,6 +28,7 @@ typedef struct {
     mach_msg_type_number_t threads_base;
     uint64_t elapsed_ns;
     char error[256];
+    char settings[512];
 } Sp;
 static Sp *current;
 static char initial_error[256];
@@ -199,7 +200,9 @@ static int scalar_state(Sp *s, int *enabled, long threshold[3], Py_ssize_t *froz
     Py_XDECREF(a); Py_XDECREF(b); Py_XDECREF(c); Py_XDECREF(d);
     return ok;
 }
-SP_EXPORT Sp *sp_create(const char *program, const char *home, const char *stdlib, uint64_t seed) {
+SP_EXPORT Sp *sp_create(const char *program, const char *home, const char *stdlib,
+                       const char *prefix, const char *base_program,
+                       const char *const *paths, size_t path_count, uint64_t seed) {
     if (current || Py_IsInitialized()) {
         snprintf(initial_error, sizeof(initial_error), "one interpreter per owned worker is required");
         return NULL;
@@ -211,14 +214,25 @@ SP_EXPORT Sp *sp_create(const char *program, const char *home, const char *stdli
     config.use_hash_seed = 1; config.hash_seed = (unsigned long)seed;
     PyStatus status = PyConfig_SetBytesString(&config, &config.program_name, program);
     if (!PyStatus_Exception(status)) status = PyConfig_SetBytesString(&config, &config.executable, program);
-    if (!PyStatus_Exception(status)) status = PyConfig_SetBytesString(&config, &config.home, home);
+    if (!PyStatus_Exception(status)) status = PyConfig_SetBytesString(&config, &config.prefix, prefix);
+    if (!PyStatus_Exception(status)) status = PyConfig_SetBytesString(&config, &config.exec_prefix, prefix);
+    if (!PyStatus_Exception(status)) status = PyConfig_SetBytesString(&config, &config.base_prefix, home);
+    if (!PyStatus_Exception(status)) status = PyConfig_SetBytesString(&config, &config.base_exec_prefix, home);
+    if (!PyStatus_Exception(status)) status = PyConfig_SetBytesString(&config, &config.base_executable, base_program);
     wchar_t *path = Py_DecodeLocale(stdlib, NULL);
     char dynamic[4096];
     int fit = snprintf(dynamic, sizeof(dynamic), "%s/lib-dynload", stdlib);
     wchar_t *extensions = fit > 0 && (size_t)fit < sizeof(dynamic) ? Py_DecodeLocale(dynamic, NULL) : NULL;
     if (path && extensions && !PyStatus_Exception(status)) {
         config.module_search_paths_set = 1;
-        status = PyWideStringList_Append(&config.module_search_paths, path);
+        if (path_count > 32) status = PyStatus_Error("Python search path exceeds 32 roots");
+        for (size_t i=0; i<path_count && !PyStatus_Exception(status); ++i) {
+            wchar_t *extra=Py_DecodeLocale(paths[i], NULL);
+            if (!extra) { status=PyStatus_Error("invalid Python snapshot search path"); break; }
+            status=PyWideStringList_Append(&config.module_search_paths,extra);
+            PyMem_RawFree(extra);
+        }
+        if (!PyStatus_Exception(status)) status = PyWideStringList_Append(&config.module_search_paths, path);
         if (!PyStatus_Exception(status)) status = PyWideStringList_Append(&config.module_search_paths, extensions);
     } else {
         status = PyStatus_Error("invalid runtime search path");
@@ -322,6 +336,7 @@ SP_EXPORT int sp_seal(Sp *s) {
     if (s->error[0] || s->violation || !s->function || s->sealed) return fail(s, "cannot seal interpreter baseline");
     if (!scalar_state(s, &s->enabled_base, s->threshold_base, &s->frozen_base, &s->switch_base)
         || !threads(&s->threads_base)) return fail(s, "cannot capture interpreter state");
+    if (!s->enabled_base) return fail(s, "normal GC must be enabled before the interpreter baseline");
     s->recursion_base = Py_GetRecursionLimit();
     s->trace_base = PyObject_CallNoArgs(s->get_trace); s->profile_base = PyObject_CallNoArgs(s->get_profile);
     PyThreadState *thread = PyThreadState_Get();
@@ -389,6 +404,15 @@ SP_EXPORT int sp_validate(Sp *s) {
     Py_XDECREF(attrs);
     if (!unchanged) return fail(s, "not supported: function attribute state changed");
     return 1;
+}
+SP_EXPORT const char *sp_settings(Sp *s) {
+    if (!sp_validate(s)) return NULL;
+    int length=snprintf(s->settings,sizeof(s->settings),
+        "{\"gc_enabled\":true,\"gc_thresholds\":[%ld,%ld,%ld],\"gc_frozen_objects\":%lld,\"recursion_limit\":%d,\"thread_switch_interval_seconds\":%.17g,\"live_os_threads\":%u}",
+        s->threshold_base[0],s->threshold_base[1],s->threshold_base[2],(long long)s->frozen_base,
+        s->recursion_base,s->switch_base,(unsigned)s->threads_base);
+    if (length<0 || (size_t)length>=sizeof(s->settings)) {fail(s,"interpreter settings exceeded bounds");return NULL;}
+    return s->settings;
 }
 SP_EXPORT int sp_timezone(Sp *s, const char *zone) {
     if (strcmp(zone, "UTC") && strcmp(zone, "America/New_York")) return fail(s, "unsupported correctness timezone");

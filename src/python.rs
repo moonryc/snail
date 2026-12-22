@@ -90,6 +90,34 @@ pub struct Metadata {
     pub configuration: Option<String>,
     pub file_hashes: BTreeMap<PathBuf, String>,
 }
+#[cfg(snail_python_native)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RuntimeSettings {
+    pub gc_enabled: bool,
+    pub gc_thresholds: [i64; 3],
+    pub gc_frozen_objects: u64,
+    pub recursion_limit: u32,
+    pub thread_switch_interval_seconds: f64,
+    pub live_os_threads: u64,
+}
+#[cfg(snail_python_native)]
+impl RuntimeSettings {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        if !self.gc_enabled
+            || self.recursion_limit == 0
+            || self.live_os_threads == 0
+            || !self.thread_switch_interval_seconds.is_finite()
+            || self.thread_switch_interval_seconds <= 0.0
+        {
+            return Err(Error::new(
+                ExitCode::Unsupported,
+                "invalid Python interpreter settings",
+            ));
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Import {
     pub module: String,

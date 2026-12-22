@@ -530,7 +530,7 @@ pub(crate) fn run(path: PathBuf) -> Result<(), Error> {
     let plan: Plan = serde_json::from_slice(&bytes)
         .map_err(|error| Error::internal("invalid Python worker plan", error))?;
     let mut driver = Driver::open(plan)?;
-    emit(&json!({"ready":true}))?;
+    emit(&json!({"ready":true,"interpreter_settings":driver.native.settings()?}))?;
     let mut input = std::io::stdin().lock();
     loop {
         let mut bytes = vec![];

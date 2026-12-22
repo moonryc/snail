@@ -102,6 +102,33 @@ fn python_equivalent_mutation_control_passes() {
         report["candidates"][0]["measurements"]["post_timing_checks_passed"],
         true
     );
+    assert_eq!(report["python"]["interpreter_settings"]["gc_enabled"], true);
+    assert_eq!(
+        report["python"]["interpreter_settings"]["gc_thresholds"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(
+        report["python"]["interpreter_settings"]["recursion_limit"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(
+        report["python"]["interpreter_settings"]["thread_switch_interval_seconds"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+    assert!(
+        report["python"]["interpreter_settings"]["live_os_threads"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(report["execution"]["heap_limit_mib"].is_null());
 }
 #[test]
 fn python_deferred_finalizers_are_refused_before_execution() {
