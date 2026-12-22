@@ -737,3 +737,14 @@ not database provenance. Missing-API red: 29.30 s, no tests executed; changed 4/
 4.19 s warm; related SQLite 19/19: 0.46 s. Independent 19/19: 22.61 s including
 selected-runtime compilation. Slowest step: cold compilation, 29.53 s.
 No database, timing or containment probes were added by this family.
+
+## Non-owning SQLite worker snapshot contracts
+
+`src/sqlite/snapshot.rs`: three contracts cover descriptor round-trip, reopening
+without cleanup ownership, fresh identity/content rejection, and equal-byte inode
+replacement refusal with evidence retained. Small ordinary byte fixtures establish
+no database or OS-enforcement claim. Intentional fixture mutations occur outside
+any installed worker boundary. Missing-API red: 2.43 s; final 3/3: 32.45 s
+(0.01 s body), related SQLite 22/22: 0.71 s (0.02 s body). Compilation dominates:
+31.83 s in the final run, 37.63 s maximum observed during development. These
+contention-sensitive build times are not comparative performance evidence.

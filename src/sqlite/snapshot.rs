@@ -20,7 +20,8 @@ use super::source::{self, MAX_TEMPLATE_BYTES, SourceIdentity};
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 const FILE_NAME: &CStr = c"snapshot.db";
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 struct Inode {
     dev: u64,
     ino: u64,
@@ -40,6 +41,11 @@ fn openat(dir: RawFd, name: &CStr, flags: i32, mode: libc::mode_t) -> Result<Fil
         return Err("cannot open owned SQLite snapshot entry");
     }
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+// libc inode widths vary across Unix ABIs; widen without truncating.
+fn unsigned_inode<T: Into<u64>>(number: T) -> u64 {
+    number.into()
 }
 
 fn entry_inode(dir: RawFd, name: &CStr) -> Result<Option<Inode>, &'static str> {
@@ -63,7 +69,7 @@ fn entry_inode(dir: RawFd, name: &CStr) -> Result<Option<Inode>, &'static str> {
     let stat = unsafe { stat.assume_init() };
     Ok(Some(Inode {
         dev: stat.st_dev as u64,
-        ino: stat.st_ino as u64,
+        ino: unsigned_inode(stat.st_ino),
     }))
 }
 
@@ -261,6 +267,24 @@ impl OwnedSnapshot {
         &self.path
     }
 
+    /// Export identity for a non-owning worker view of this exact copy.
+    /// This record carries no schema facts or worker execution permission.
+    pub(crate) fn worker_descriptor(&self) -> Result<SnapshotDescriptor, &'static str> {
+        self.validate()?;
+        let copy = SourceIdentity::capture(&self.path)?;
+        if copy.digest != self.digest || self.snapshot_identity.as_ref() != Some(&copy.file) {
+            return Err("SQLite copy identity changed");
+        }
+        self.validate()?;
+        Ok(SnapshotDescriptor {
+            path: copy.path,
+            canonical: copy.canonical,
+            file: copy.file,
+            digest: copy.digest,
+            directory: self.directory_inode,
+        })
+    }
+
     /// Recheck the owned directory, copy identity and copy content before use.
     /// Same-UID entry replacement is not made atomic by this validation.
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -354,9 +378,134 @@ impl Drop for OwnedSnapshot {
     }
 }
 
+/// Internal transport from the actual snapshot owner, not manifest metadata.
+/// Deserializing this record is not validation or an execution capability.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SnapshotDescriptor {
+    path: PathBuf,
+    canonical: PathBuf,
+    file: source::FileIdentity,
+    digest: [u8; 32],
+    directory: Inode,
+}
+
+/// A verified non-owning view. It holds only the private copy directory and a
+/// read-only copy descriptor; dropping it closes handles but never unlinks.
+/// Fresh validation is still required before installation and preparation.
+/// It does not protect against an outside local writer racing a later reopen.
+pub(crate) struct WorkerSnapshot {
+    expected: SnapshotDescriptor,
+    directory: File,
+    file: File,
+    // Validation owns the descriptor cursor and is confined to its worker thread.
+    _not_send_or_sync: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl WorkerSnapshot {
+    pub(crate) fn open_verified(expected: &SnapshotDescriptor) -> Result<Self, &'static str> {
+        if !expected.path.is_absolute()
+            || expected.path != expected.canonical
+            || expected.path.file_name() != Some(std::ffi::OsStr::new("snapshot.db"))
+            || fs::canonicalize(&expected.path).map_err(|_| "cannot resolve SQLite copy")?
+                != expected.canonical
+        {
+            return Err("invalid SQLite worker copy path");
+        }
+        let directory_path = expected
+            .path
+            .parent()
+            .ok_or("invalid SQLite copy directory")?;
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(directory_path)
+            .map_err(|_| "cannot open SQLite copy directory")?;
+        let file = openat(
+            directory.as_raw_fd(),
+            FILE_NAME,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0,
+        )?;
+        let view = Self {
+            expected: expected.clone(),
+            directory,
+            file,
+            _not_send_or_sync: std::marker::PhantomData,
+        };
+        view.validate()?;
+        Ok(view)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.expected.path
+    }
+
+    fn check_entries(&self) -> Result<(), &'static str> {
+        let directory_path = self
+            .path()
+            .parent()
+            .ok_or("invalid SQLite copy directory")?;
+        let named = fs::symlink_metadata(directory_path)
+            .map_err(|_| "cannot inspect SQLite copy directory")?;
+        let held = self
+            .directory
+            .metadata()
+            .map_err(|_| "cannot inspect SQLite copy directory")?;
+        if !named.is_dir()
+            || !held.is_dir()
+            || inode(&named) != self.expected.directory
+            || inode(&held) != self.expected.directory
+        {
+            return Err("SQLite directory identity changed");
+        }
+        for sidecar in [
+            c"snapshot.db-journal",
+            c"snapshot.db-wal",
+            c"snapshot.db-shm",
+        ] {
+            if entry_inode(self.directory.as_raw_fd(), sidecar)?.is_some() {
+                return Err("unexpected SQLite sidecar");
+            }
+        }
+        let held_file = self
+            .file
+            .metadata()
+            .map_err(|_| "cannot inspect SQLite copy")?;
+        if source::identity(&held_file)? != self.expected.file
+            || entry_inode(self.directory.as_raw_fd(), FILE_NAME)? != Some(inode(&held_file))
+            || source::identity(
+                &fs::symlink_metadata(self.path()).map_err(|_| "cannot inspect SQLite copy")?,
+            )? != self.expected.file
+        {
+            return Err("SQLite copy identity changed");
+        }
+        Ok(())
+    }
+
+    /// Hash freshly on the pinned read-only handle, checking identities around
+    /// both bounded passes. No prior validation result is reused.
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        self.check_entries()?;
+        let mut reader = self
+            .file
+            .try_clone()
+            .map_err(|_| "cannot read SQLite copy")?;
+        let first = source::hash_stream(&mut reader)?;
+        self.check_entries()?;
+        let second = source::hash_stream(&mut reader)?;
+        self.check_entries()?;
+        if first != self.expected.digest || second != self.expected.digest {
+            return Err("SQLite copy content changed");
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     #[test]
     fn copies_owned_bytes_and_cleans_without_touching_source() {
         let temp = tempfile::tempdir().unwrap();
@@ -400,6 +549,8 @@ mod tests {
         let captured = SourceIdentity::capture(&source).unwrap();
         let snapshot = OwnedSnapshot::create(&captured, &work, &[]).unwrap();
         let descriptor = snapshot.worker_descriptor().unwrap();
+        let wire = serde_json::to_vec(&descriptor).unwrap();
+        let descriptor: SnapshotDescriptor = serde_json::from_slice(&wire).unwrap();
         let view = WorkerSnapshot::open_verified(&descriptor).unwrap();
         view.validate().unwrap();
         assert_eq!(view.path(), snapshot.path());
@@ -444,6 +595,8 @@ mod tests {
         let snapshot = OwnedSnapshot::create(&captured, &work, &[]).unwrap();
         let descriptor = snapshot.worker_descriptor().unwrap();
         let view = WorkerSnapshot::open_verified(&descriptor).unwrap();
+        // Mutate only this test's owned fixture, outside any worker boundary.
+        fs::set_permissions(snapshot.path(), fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(snapshot.path(), b"changed fixture bytes").unwrap();
         assert!(view.validate().is_err());
         drop(view);

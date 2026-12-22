@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 pub const MAX_TEMPLATE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct FileIdentity {
     dev: u64,
     ino: u64,
