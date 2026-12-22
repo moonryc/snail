@@ -132,6 +132,21 @@ def inspect_function(node, source, packages, entry):
     return globals_used
 
 
+def import_requests(node):
+    requests = []
+    for value in ast.walk(node):
+        if isinstance(value, ast.Import):
+            requests.extend({'module': alias.name, 'names': [], 'level': 0}
+                            for alias in value.names)
+        elif isinstance(value, ast.ImportFrom):
+            requests.append({'module': value.module or '',
+                             'names': [alias.name for alias in value.names],
+                             'level': value.level})
+        if len(requests) > 4096:
+            refuse('import graph exceeds 4096 modules')
+    return requests
+
+
 def dedent_tokens(source, indent):
     if not indent:
         return source
@@ -191,7 +206,7 @@ def analyze(request):
     selected = ''.join(lines[node.lineno - 1:node.end_lineno])
     indent = lines[node.lineno - 1][:node.col_offset]
     measured = dedent_tokens(selected, indent)
-    receiver = None
+    receiver, receiver_prefix, receiver_comma = None, None, False
     if parent is not None and decorators != ['staticmethod']:
         args = node.args.posonlyargs + node.args.args
         if not args:
@@ -226,6 +241,8 @@ def analyze(request):
         def offset(position):
             rows = measured.splitlines(keepends=True)
             return sum(map(len, rows[:position[0] - 1])) + position[1]
+        receiver_prefix = measured[offset(tokens[left].end):offset(stop)]
+        receiver_comma = any(token.string == ',' and token.end == stop for token in tokens)
         measured = measured[:offset(tokens[left].end)] + measured[offset(stop):]
     normalized = ast.parse(measured)
     expected = copy.deepcopy(node)
@@ -300,7 +317,9 @@ def analyze(request):
             refuse('unknown wildcard module context')
     return {'code': measured, 'entry': entry,
             'ast': ast.dump(normalized, include_attributes=False),
-            'indent': indent, 'receiver': receiver, 'decorators': decorators}
+            'indent': indent, 'receiver': receiver, 'decorators': decorators,
+            'receiver_prefix': receiver_prefix, 'receiver_comma': receiver_comma,
+            'imports': import_requests(declaration)}
 
 
 try:

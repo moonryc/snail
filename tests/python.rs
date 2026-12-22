@@ -1,11 +1,15 @@
 //! Python contracts exercise values, admission and state, not containment.
 use serde_json::{Value, json};
 use std::process::{Command, Output};
+use std::sync::Mutex;
+
+static EXECUTION: Mutex<()> = Mutex::new(());
 
 fn interpreter() -> String {
     std::env::var("SNAIL_TEST_PYTHON").unwrap_or_else(|_| "python3.12".into())
 }
 fn run(original: &str, candidate: &str) -> (Output, Value) {
+    let _serial = EXECUTION.lock().unwrap_or_else(|error| error.into_inner());
     let root = tempfile::tempdir().unwrap();
     let manifest = json!({
         "version":1,"language":"python","python":{"interpreter":interpreter()},

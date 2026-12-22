@@ -86,6 +86,12 @@ pub struct Metadata {
     pub file_hashes: BTreeMap<PathBuf, String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Import {
+    pub module: String,
+    pub names: Vec<String>,
+    pub level: u32,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Declaration {
     pub code: String,
     pub entry: String,
@@ -93,6 +99,9 @@ pub struct Declaration {
     pub indent: String,
     pub receiver: Option<String>,
     pub decorators: Vec<String>,
+    pub imports: Vec<Import>,
+    pub receiver_prefix: Option<String>,
+    pub receiver_comma: bool,
 }
 /// Internal process dispatch, called before CLI parsing and usage collection.
 #[doc(hidden)]
@@ -362,6 +371,29 @@ mod tests {
             .unwrap();
         assert_eq!(declaration.entry, "f");
         assert!(declaration.receiver.is_none());
+    }
+    #[test]
+    fn python_admission_records_imports_and_the_complete_unused_receiver() {
+        let runtime = runtime();
+        let declaration = runtime
+            .analyze(
+                "def f(xs):\n    from math import floor\n    return [floor(x) for x in xs]\n",
+                Some("f"),
+                &[],
+            )
+            .unwrap();
+        let data = serde_json::to_value(declaration).unwrap();
+        assert_eq!(
+            data["imports"],
+            json!([{"module":"math","names":["floor"],"level":0}])
+        );
+        let source =
+            "class C:\n    def f(self: 'receiver' = None, xs: 'data' = ()):\n        return xs\n";
+        let declaration = runtime.analyze_range(source, 2, 3, Some("f"), &[]).unwrap();
+        let data = serde_json::to_value(declaration).unwrap();
+        assert_eq!(data["receiver_prefix"], "self: 'receiver' = None,");
+        assert_eq!(data["receiver_comma"], true);
+        assert_eq!(data["code"], "def f( xs: 'data' = ()):\n    return xs\n");
     }
     #[test]
     fn python_admission_names_deferred_capabilities_and_defaults() {

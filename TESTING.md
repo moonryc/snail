@@ -568,6 +568,11 @@ Execution preparation is separated from the shared scheduler. JavaScript still
 uses the same harness, bounds, source adaptation, package resolution, formatter,
 policies and timing loop. Numeric edge control1/1,3.59 s (compile5.42 s);
 recursive relative-source control1/1,4.55 s (compile0.36 s); contextual-range
-control1/1,5.19 s (compile0.62 s). An initial extraction type mismatch was a
-compile failure, not a completed test run. These are related correctness
+control1/1,5.19 s (compile0.62 s). These are related correctness
 checks, not new timing claims or a native execution proof.
+
+Python AST admission records static import requests and the exact unused receiver
+prefix, including inert annotations, immutable defaults and the delimiter.
+The regression requires those facts rather than merely a receiver name.
+Focused1/1,0.23 s (compile3.80 s); related admission7/7,0.32 s
+(compile0.09 s). CLI contract invocations use a shared serial guard.
