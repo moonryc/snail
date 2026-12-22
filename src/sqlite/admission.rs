@@ -199,7 +199,7 @@ pub(crate) fn analyze(sql: &str, schema: &VerifiedSchema) -> Result<AdmissionFac
     let name = match &select.from[0].relation {
         TableFactor::Table { name, alias, args, with_hints, version, with_ordinality, partitions, json_path, sample, index_hints }
             if alias.is_none() && args.is_none() && with_hints.is_empty() && version.is_none()
-                && !with_ordinality && partitions.is_empty() && json_path.is_none() && sample.is_none() && index_hints.is_empty() => &name.0,
+                && !*with_ordinality && partitions.is_empty() && json_path.is_none() && sample.is_none() && index_hints.is_empty() => &name.0,
         _ => return Err("unsupported table source or alias"),
     };
     let table_name = match name.as_slice() {
