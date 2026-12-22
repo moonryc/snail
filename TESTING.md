@@ -832,3 +832,12 @@ single normal binary using `scripts/test.py`'s `worker_binary_artifact`, and set
 that environment variable. Never guess an existing executable path. After a
 successful archived-baseline build sharing a target directory, clean the package
 before building the current source; timestamp freshness alone is insufficient.
+
+## Typed SQLite outcome fingerprints
+
+The pure result controls include canonical typed fingerprints for private worker
+outcomes: storage tags, real-value bits, names, duplicate multiplicity and ordered
+versus multiset policy. Non-finite results are refused. The encoding uses the
+existing standard SHA-256 library; result real values do not round-trip through
+JSON numbers. Missing-API red: 5.95 s; exact changed control: 1/1, 60.33 s;
+related result controls: 3/3, 0.16 s. Slowest step: compilation, 59.73 s.

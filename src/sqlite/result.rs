@@ -1,6 +1,7 @@
 //! Typed result comparison. The native materializer must enforce limits while
 //! collecting rows, not only when it eventually calls this module.
 
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 
 use super::resources::{MAX_RESULT_BYTES, MAX_RESULT_ROWS};
@@ -19,6 +20,16 @@ pub enum Cell {
 pub struct ResultSet {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Cell>>,
+}
+
+/// Compact typed outcome identity for the private worker protocol. Floating
+/// values enter the canonical encoding as bits, never lossy JSON numbers.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Fingerprint {
+    pub digest: [u8; 32],
+    pub rows: usize,
+    pub columns: usize,
 }
 
 impl Cell {
@@ -56,7 +67,7 @@ fn row_cmp(a: &[Cell], b: &[Cell]) -> Ordering {
 }
 
 impl ResultSet {
-    fn validate(&self) -> Result<(), &'static str> {
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.rows.len() > MAX_RESULT_ROWS {
             return Err("SQLite result row limit exceeded");
         }
@@ -92,6 +103,44 @@ impl ResultSet {
             }
         }
         Ok(())
+    }
+}
+
+impl ResultSet {
+    pub(crate) fn fingerprint(&self, ordered: bool) -> Result<Fingerprint, &'static str> {
+        self.validate()?;
+        let mut hash = Sha256::new();
+        hash.update(b"snail-sqlite-result-v1");
+        hash.update([u8::from(ordered)]);
+        hash.update((self.columns.len() as u64).to_le_bytes());
+        for column in &self.columns {
+            hash.update((column.len() as u64).to_le_bytes());
+            hash.update(column.as_bytes());
+        }
+        hash.update((self.rows.len() as u64).to_le_bytes());
+        let mut rows: Vec<_> = self.rows.iter().map(Vec::as_slice).collect();
+        if !ordered {
+            rows.sort_unstable_by(|left, right| row_cmp(left, right));
+        }
+        for row in rows {
+            for cell in row {
+                hash.update([cell.tag()]);
+                match cell {
+                    Cell::Null => (),
+                    Cell::Integer(value) => hash.update(value.to_le_bytes()),
+                    Cell::Real(value) => hash.update(value.to_bits().to_le_bytes()),
+                    Cell::Text(bytes) | Cell::Blob(bytes) => {
+                        hash.update((bytes.len() as u64).to_le_bytes());
+                        hash.update(bytes);
+                    }
+                }
+            }
+        }
+        Ok(Fingerprint {
+            digest: hash.finalize().into(),
+            rows: self.rows.len(),
+            columns: self.columns.len(),
+        })
     }
 }
 
@@ -133,6 +182,55 @@ mod tests {
             rows,
         }
     }
+    #[test]
+    fn fingerprints_preserve_bits_types_duplicates_names_and_row_policy() {
+        let left = result(vec![
+            vec![Cell::Real(-0.0)],
+            vec![Cell::Integer(i64::MAX)],
+            vec![Cell::Integer(i64::MAX)],
+        ]);
+        let swapped = result(vec![
+            vec![Cell::Integer(i64::MAX)],
+            vec![Cell::Real(-0.0)],
+            vec![Cell::Integer(i64::MAX)],
+        ]);
+        assert_eq!(left.fingerprint(false), swapped.fingerprint(false));
+        assert_ne!(left.fingerprint(true), swapped.fingerprint(true));
+        for other in [
+            result(vec![vec![Cell::Real(0.0)]]),
+            result(vec![vec![Cell::Integer(0)]]),
+            result(vec![vec![Cell::Text(vec![0])]]),
+            result(vec![vec![Cell::Blob(vec![0])]]),
+        ] {
+            assert_ne!(left.fingerprint(false), other.fingerprint(false));
+        }
+        assert_ne!(
+            result(vec![vec![Cell::Real(-0.0)]]).fingerprint(false),
+            result(vec![vec![Cell::Real(0.0)]]).fingerprint(false)
+        );
+        assert_ne!(
+            result(vec![vec![Cell::Text(vec![0])]]).fingerprint(false),
+            result(vec![vec![Cell::Blob(vec![0])]]).fingerprint(false)
+        );
+        assert_ne!(
+            left.fingerprint(false),
+            result(vec![vec![Cell::Real(-0.0)], vec![Cell::Integer(i64::MAX)]]).fingerprint(false)
+        );
+        let mut renamed = left.clone();
+        renamed.columns[0] = "renamed".into();
+        assert_ne!(left.fingerprint(false), renamed.fingerprint(false));
+        assert!(
+            result(vec![vec![Cell::Real(f64::INFINITY)]])
+                .fingerprint(false)
+                .is_err()
+        );
+        assert!(
+            result(vec![vec![Cell::Real(f64::NAN)]])
+                .fingerprint(false)
+                .is_err()
+        );
+    }
+
     #[test]
     fn ordering_duplicates_and_storage_classes() {
         let a = result(vec![
