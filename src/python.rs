@@ -384,7 +384,7 @@ impl Metadata {
         }
         Ok(metadata)
     }
-    pub fn validate_identity(&self) -> Result<(), Error> {
+    pub(crate) fn validate_selection(&self) -> Result<(), Error> {
         if std::fs::canonicalize(&self.selected).ok().as_ref() != Some(&self.resolved)
             || self.environment_root.join("pyvenv.cfg").is_file() != self.configuration.is_some()
         {
@@ -393,6 +393,10 @@ impl Metadata {
                 "selected Python environment changed since admission",
             ));
         }
+        Ok(())
+    }
+    pub fn validate_identity(&self) -> Result<(), Error> {
+        self.validate_selection()?;
         for (path, hash) in &self.file_hashes {
             if identity(path)? != *hash {
                 return Err(Error::new(

@@ -53,6 +53,13 @@ identities are pinned; package names and import names are distinct. Native
 site-package extensions, editable installs and `.pth` execution/fallback are not
 supported. Imports and initialization are outside timed calls. Missing or changed
 dependencies cause refusal rather than an alternative environment being used.
+Each startup validation pass checks every inventory file freshly, without
+repeating SDK reads/hashes within that pass. Runtime metadata must name the same
+canonical files and expected hashes as the inventory. Dependency bytes are
+checked first; selection/configuration, runtime aliases and runtime bytes are
+checked last, immediately before loading the shared interpreter in the child.
+The SDK and dependency tree must remain trusted and unchanged during the run;
+revalidation does not make checking and loading atomic against another process.
 
 ## Correctness and measurement
 
@@ -104,6 +111,9 @@ Both hash-seed correctness runs remain mandatory. The post-check reserve uses
 only the active workers' primary-seed check costs, because those are the checks
 repeated after timing. If correctness and its required post-check reserve exhaust
 the quick budget, the report says that calibration and sampling never started.
+If interpreter startup instead consumes the budget before checks can begin,
+the report says `quick budget exhausted during interpreter startup; use precise`;
+it does not present an unmeasured comparison as a verdict.
 Workload sets are independently checked; a winner must qualify on all required
 sets. Measurements are empirical, not a proof for inputs outside the checked cases.
 

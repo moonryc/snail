@@ -517,8 +517,16 @@ fn post_check_reserve(primary: &[Duration], active: &[bool]) -> Duration {
 
 const CHECKS_EXHAUSTED: &str = "quick budget reached: correctness checks consumed the budget; calibration and sampling never started";
 
+const INTERPRETER_STARTUP_EXHAUSTED: &str =
+    "quick budget exhausted during interpreter startup; use precise";
+
 fn checks_budget_reason(exhausted: bool) -> Option<&'static str> {
     exhausted.then_some(CHECKS_EXHAUSTED)
+}
+fn pre_sampling_budget_reason(checks: bool, interpreter_startup: bool) -> Option<&'static str> {
+    interpreter_startup
+        .then_some(INTERPRETER_STARTUP_EXHAUSTED)
+        .or_else(|| checks_budget_reason(checks))
 }
 
 fn baseline_incomplete_reason(status: Option<&str>, budget: bool, location: &str) -> String {
@@ -931,8 +939,7 @@ impl Backend {
                     .and_then(Option::as_ref)
                     .ok_or_else(|| Error::invalid("missing admitted Python declaration"))?
                     .clone();
-                plan.metadata.validate_identity()?;
-                plan.inventory.validate()?;
+                plan.inventory.validate_metadata(&plan.metadata)?;
                 plan.hash_seed = seed;
                 let file = root.join(format!("variant-{index}-seed-{seed}.json"));
                 let data = serde_json::to_vec(&plan)
@@ -1494,6 +1501,7 @@ pub fn evaluate_cached<'a>(
     let mut checks: Vec<Option<Vec<Value>>> = Vec::new();
     let mut primary_check_costs = vec![Duration::ZERO; codes.len()];
     let mut checks_exhausted_budget = false;
+    let mut interpreter_startup_exhausted = false;
     for (index, code) in codes.iter().enumerate() {
         let error = if index > 0 {
             admission_errors[index - 1].clone()
@@ -1532,8 +1540,10 @@ pub fn evaluate_cached<'a>(
             checks.push(None);
             continue;
         }
-        let c = backend.command(index, code, root, parsed)?;
         let worker_start = Instant::now();
+        let c = backend.command(index, code, root, parsed)?;
+        let mut startup_elapsed = None;
+        let mut checks_started = false;
         let evaluated = (|| {
             if Instant::now() >= deadline {
                 return Err("quick budget reached before correctness checks".to_owned());
@@ -1583,9 +1593,11 @@ pub fn evaluate_cached<'a>(
                     return Err("Python interpreter settings differ across variants".to_owned());
                 }
             }
-            if let Some(details) = &mut report.execution {
-                details.startup_ms += worker_start.elapsed().as_secs_f64() * 1000.0;
+            startup_elapsed = Some(worker_start.elapsed());
+            if Instant::now() >= deadline {
+                return Err("quick budget reached before correctness checks".to_owned());
             }
+            checks_started = true;
             let validation_start = Instant::now();
             let checked = worker
                 .request(json!({"op":"check"}), deadline)
@@ -1671,6 +1683,24 @@ pub fn evaluate_cached<'a>(
                 .clone();
             Ok((Some(worker), Some(values), None))
         })();
+        if let Some(details) = &mut report.execution {
+            details.startup_ms += startup_elapsed
+                .unwrap_or_else(|| worker_start.elapsed())
+                .as_secs_f64()
+                * 1000.0;
+        }
+        let startup_expired = manifest.language == "python"
+            && matches!(mode, Mode::Quick)
+            && !checks_started
+            && Instant::now() >= deadline;
+        interpreter_startup_exhausted |= startup_expired;
+        let evaluated = evaluated.map_err(|reason| {
+            if startup_expired {
+                format!("{INTERPRETER_STARTUP_EXHAUSTED}: {reason}")
+            } else {
+                reason
+            }
+        });
         match evaluated {
             Ok((worker, values, unsupported)) => {
                 if let Some(error) = unsupported {
@@ -1695,7 +1725,7 @@ pub fn evaluate_cached<'a>(
                     if original_unresolved.load(Ordering::Relaxed) {
                         "original has an unresolved name: the measured context is incomplete"
                     } else if report.quick_budget_reached {
-                        checks_budget_reason(checks_exhausted_budget).unwrap_or(
+                        pre_sampling_budget_reason(checks_exhausted_budget, interpreter_startup_exhausted).unwrap_or(
                             "quick budget reached: correctness checks incomplete; original retained",
                         )
                     } else {
@@ -2554,15 +2584,16 @@ pub fn evaluate_cached<'a>(
         });
     }
     if !baseline_eligible || report.original_measurements.timings_per_size.len() != size_count {
-        let reason = checks_budget_reason(checks_exhausted_budget)
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                baseline_incomplete_reason(
-                    report.original_measurements.sampling_status.as_deref(),
-                    budget_capped,
-                    &sampling_location,
-                )
-            });
+        let reason =
+            pre_sampling_budget_reason(checks_exhausted_budget, interpreter_startup_exhausted)
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    baseline_incomplete_reason(
+                        report.original_measurements.sampling_status.as_deref(),
+                        budget_capped,
+                        &sampling_location,
+                    )
+                });
         report.decision =
             selection::Decision::original(&format!("baseline_timing_incomplete: {reason}"));
     } else {
@@ -2629,7 +2660,9 @@ pub fn evaluate_cached<'a>(
     if budget_capped {
         report.quick_budget_reached = matches!(mode, Mode::Quick);
         if baseline_eligible && !report.original_measurements.from_cache {
-            report.original_measurements.sampling_status = Some(if checks_exhausted_budget {
+            report.original_measurements.sampling_status = Some(if interpreter_startup_exhausted {
+                INTERPRETER_STARTUP_EXHAUSTED.to_owned()
+            } else if checks_exhausted_budget {
                 CHECKS_EXHAUSTED.to_owned()
             } else {
                 format!(
@@ -4006,6 +4039,23 @@ mod tests {
         assert!(reason.contains("correctness checks consumed the budget"));
         assert!(reason.contains("calibration and sampling never started"));
         assert_eq!(super::checks_budget_reason(false), None);
+    }
+
+    #[test]
+    fn python_startup_budget_is_distinct_from_correctness_budget() {
+        assert_eq!(
+            super::pre_sampling_budget_reason(false, true),
+            Some("quick budget exhausted during interpreter startup; use precise")
+        );
+        assert_eq!(
+            super::pre_sampling_budget_reason(true, true),
+            Some("quick budget exhausted during interpreter startup; use precise")
+        );
+        assert_eq!(super::pre_sampling_budget_reason(false, false), None);
+        assert_eq!(
+            super::pre_sampling_budget_reason(true, false),
+            Some(super::CHECKS_EXHAUSTED)
+        );
     }
 
     // End-to-end positive counterpart: tests/python.rs normal-size precise wins.

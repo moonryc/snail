@@ -17,6 +17,14 @@ pub(crate) struct Anchors {
     // Equal graphs must have the same reference-release traversal.
     retained: Vec<Object>,
 }
+impl Drop for Anchors {
+    fn drop(&mut self) {
+        // Vec's public contract does not specify element destruction order.
+        for object in self.retained.drain(..) {
+            drop(object);
+        }
+    }
+}
 impl Anchors {
     fn id(&mut self, value: &Object) -> Result<u64, Error> {
         if let Some(id) = self.nodes.get(&value.identity()) {

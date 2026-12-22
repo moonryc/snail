@@ -79,9 +79,7 @@ impl Driver {
         {
             return Err(unsupported("invalid Python worker bounds"));
         }
-        plan.metadata.validate_identity()?;
-        plan.inventory.validate()?;
-        let loaded = Loaded::open(&plan.metadata, &plan.adapter)?;
+        let loaded = Loaded::open_with_inventory(&plan.metadata, &plan.adapter, &plan.inventory)?;
         install(&plan.inventory.profile(&plan.adapter), plan.cpu_seconds)?;
         let native = loaded.initialize_with_paths(
             &plan.metadata,

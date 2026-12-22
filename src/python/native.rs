@@ -143,6 +143,17 @@ pub(crate) fn build_identity() -> String {
 impl Loaded {
     pub(crate) fn open(metadata: &Metadata, adapter: &Path) -> Result<Self, Error> {
         metadata.validate_identity()?;
+        Self::open_validated(metadata, adapter)
+    }
+    pub(crate) fn open_with_inventory(
+        metadata: &Metadata,
+        adapter: &Path,
+        inventory: &super::isolation::Inventory,
+    ) -> Result<Self, Error> {
+        inventory.validate_metadata(metadata)?;
+        Self::open_validated(metadata, adapter)
+    }
+    fn open_validated(metadata: &Metadata, adapter: &Path) -> Result<Self, Error> {
         let library = path_string(&metadata.library)?;
         // SAFETY: the explicitly selected, pinned runtime is user-trusted.
         let python = unsafe { dlopen(library.as_ptr(), 2 | 8) };

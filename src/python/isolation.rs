@@ -111,20 +111,54 @@ impl Inventory {
             .insert(path, format!("{:x}", Sha256::digest(data)));
         Ok(())
     }
+    fn validate_file(path: &Path, expected: &str) -> Result<(), Error> {
+        let info = std::fs::metadata(path)
+            .map_err(|_| Error::invalid("Python read inventory changed since admission"))?;
+        if !info.is_file() || info.len() > 64 * 1024 * 1024 {
+            return Err(Error::invalid(
+                "Python read inventory changed since admission",
+            ));
+        }
+        let actual = read_bounded(path)?;
+        if format!("{:x}", Sha256::digest(actual)) != expected {
+            return Err(Error::invalid(
+                "Python read inventory changed since admission",
+            ));
+        }
+        Ok(())
+    }
     pub(crate) fn validate(&self) -> Result<(), Error> {
         for (path, expected) in &self.files {
-            let info = std::fs::metadata(path)
-                .map_err(|_| Error::invalid("Python read inventory changed since admission"))?;
-            if !info.is_file() || info.len() > 64 * 1024 * 1024 {
-                return Err(Error::invalid(
-                    "Python read inventory changed since admission",
-                ));
+            Self::validate_file(path, expected)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn validate_metadata(&self, metadata: &Metadata) -> Result<(), Error> {
+        let changed = || Error::invalid("Python runtime inventory differs from admitted identity");
+        let mut runtime = BTreeMap::new();
+        for (path, expected) in &metadata.file_hashes {
+            let canonical = path.canonicalize().map_err(|_| changed())?;
+            if self.files.get(&canonical) != Some(expected) {
+                return Err(changed());
             }
-            let actual = read_bounded(path)?;
-            if format!("{:x}", Sha256::digest(actual)) != *expected {
-                return Err(Error::invalid(
-                    "Python read inventory changed since admission",
-                ));
+            runtime.insert(canonical, expected);
+        }
+        // Verify non-runtime files first. Runtime aliases, selection/configuration
+        // and bytes remain the final checks immediately before loading Python.
+        for (path, expected) in &self.files {
+            if !runtime.contains_key(path) {
+                Self::validate_file(path, expected)?;
+            }
+        }
+        metadata.validate_selection()?;
+        let mut checked = BTreeSet::new();
+        for (path, expected) in &metadata.file_hashes {
+            let canonical = path.canonicalize().map_err(|_| changed())?;
+            if runtime.get(&canonical).copied() != Some(expected) {
+                return Err(changed());
+            }
+            if checked.insert(canonical.clone()) {
+                Self::validate_file(&canonical, expected)?;
             }
         }
         Ok(())
@@ -214,4 +248,80 @@ pub(crate) fn install(profile: &str, cpu_seconds: u64) -> Result<(), Error> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combined_inventory_preserves_runtime_identity_checks() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let runtime = root.join("runtime");
+        let dependency = root.join("dependency.py");
+        std::fs::write(&runtime, b"runtime fixture").unwrap();
+        std::fs::write(&dependency, b"VALUE = 7\n").unwrap();
+        let runtime_hash = format!("{:x}", Sha256::digest(b"runtime fixture"));
+        let dependency_hash = format!("{:x}", Sha256::digest(b"VALUE = 7\n"));
+        let metadata = Metadata {
+            selected: runtime.clone(),
+            resolved: runtime.clone(),
+            version: "3.12.0".into(),
+            implementation: "cpython".into(),
+            abi: "fixture".into(),
+            library: runtime.clone(),
+            environment_root: root.clone(),
+            base_root: root.clone(),
+            stdlib: root.clone(),
+            include: root.clone(),
+            site_packages: vec![],
+            native: BTreeMap::new(),
+            builtin_modules: vec![],
+            configuration: None,
+            file_hashes: BTreeMap::from([(runtime.clone(), runtime_hash.clone())]),
+        };
+        let inventory = Inventory {
+            files: BTreeMap::from([
+                (runtime.clone(), runtime_hash),
+                (dependency.clone(), dependency_hash),
+            ]),
+            directories: BTreeSet::new(),
+            executable_files: BTreeSet::new(),
+        };
+        inventory.validate_metadata(&metadata).unwrap();
+        let alias = root.join("runtime-alias");
+        std::os::unix::fs::symlink(&runtime, &alias).unwrap();
+        let mut aliased = metadata.clone();
+        aliased.file_hashes =
+            BTreeMap::from([(alias.clone(), metadata.file_hashes[&runtime].clone())]);
+        inventory.validate_metadata(&aliased).unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&dependency, &alias).unwrap();
+        assert!(inventory.validate_metadata(&aliased).is_err());
+        let mut missing = inventory.clone();
+        missing.files.remove(&runtime);
+        assert!(missing.validate_metadata(&metadata).is_err());
+        let mut mismatched = inventory.clone();
+        mismatched.files.insert(runtime.clone(), "different".into());
+        assert!(mismatched.validate_metadata(&metadata).is_err());
+        std::fs::write(&runtime, b"changed runtime").unwrap();
+        assert!(inventory.validate_metadata(&metadata).is_err());
+        std::fs::write(&runtime, b"runtime fixture").unwrap();
+        std::fs::remove_file(&runtime).unwrap();
+        std::fs::create_dir(&runtime).unwrap();
+        assert!(inventory.validate_metadata(&metadata).is_err());
+        std::fs::remove_dir(&runtime).unwrap();
+        std::fs::write(&runtime, b"runtime fixture").unwrap();
+        std::fs::write(&dependency, b"VALUE = 8\n").unwrap();
+        assert!(inventory.validate_metadata(&metadata).is_err());
+        std::fs::write(&dependency, b"VALUE = 7\n").unwrap();
+        std::fs::write(root.join("pyvenv.cfg"), b"fixture\n").unwrap();
+        assert!(inventory.validate_metadata(&metadata).is_err());
+        std::fs::remove_file(root.join("pyvenv.cfg")).unwrap();
+        let mut different_selection = metadata.clone();
+        different_selection.resolved = dependency;
+        assert!(inventory.validate_metadata(&different_selection).is_err());
+        inventory.validate_metadata(&metadata).unwrap();
+    }
 }
