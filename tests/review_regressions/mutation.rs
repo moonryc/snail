@@ -130,3 +130,60 @@ fn owned_mock_argument_state_is_compared() {
             .contains("mutates its arguments differently")
     );
 }
+
+fn deferred_failure(input: &Value) {
+    let root = tempfile::tempdir().unwrap();
+    let report = run(root.path(), input);
+    assert_eq!(report["candidates"][0]["status"], "failed");
+    assert!(
+        report["candidates"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("mutates its arguments differently"),
+        "{}",
+        report["candidates"][0]
+    );
+}
+
+#[test]
+fn deferred_sync_mutation_is_checked() {
+    let mut input: Value = serde_json::from_str(include_str!("late3.json")).unwrap();
+    deferred_failure(&input);
+    input["candidates"][0]["code"] = json!(
+        input["candidates"][0]["code"]
+            .as_str()
+            .unwrap()
+            .replace("i < 3;", "i < 50;")
+    );
+    deferred_failure(&input);
+}
+
+#[test]
+fn deferred_async_mutation_is_checked() {
+    let input: Value = serde_json::from_str(include_str!("lateasync.json")).unwrap();
+    deferred_failure(&input);
+}
+
+#[test]
+fn deferred_nonmutating_controls_are_allowed() {
+    for fixture in [include_str!("late3.json"), include_str!("lateasync.json")] {
+        let root = tempfile::tempdir().unwrap();
+        let mut input: Value = serde_json::from_str(fixture).unwrap();
+        input["candidates"][0]["code"] = json!(
+            input["candidates"][0]["code"]
+                .as_str()
+                .unwrap()
+                .replace("xs.reverse()", "xs.length")
+        );
+        let report = run(root.path(), &input);
+        assert_eq!(
+            report["candidates"][0]["status"], "passed",
+            "{}",
+            report["candidates"][0]
+        );
+        assert_eq!(
+            report["candidates"][0]["measurements"]["post_timing_checks_passed"],
+            true
+        );
+    }
+}
