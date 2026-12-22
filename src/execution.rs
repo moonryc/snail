@@ -13,6 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+#[cfg(snail_python_native)]
+use sha2::Digest;
 
 use crate::Mode;
 use crate::error::{Error, ExitCode};
@@ -366,6 +368,16 @@ impl Worker {
                     "violation",
                     "unresolved_name",
                 ],
+                "native_sample" => &[
+                    "nonce",
+                    "op",
+                    "us",
+                    "total_ns",
+                    "phases_ns",
+                    "violation",
+                    "unresolved_name",
+                ],
+                "batch_result" => &["nonce", "op", "hashes", "violation", "unresolved_name"],
                 "result" => &["nonce", "op", "hash", "violation", "unresolved_name"],
                 _ => return Err("protocol integrity: unknown request op".to_owned()),
             }
@@ -411,7 +423,7 @@ impl Worker {
                     && (response["leaf"].is_null() || response["leaf"].is_object())
             }
             "prepare" => response["prepared"] == true,
-            "oracle" => response["hashes"].as_array().is_some_and(|xs| {
+            "oracle" | "batch_result" => response["hashes"].as_array().is_some_and(|xs| {
                 Some(xs.len() as u64) == request["count"].as_u64()
                     && xs.iter().all(valid_outcome_hash)
             }),
@@ -430,6 +442,24 @@ impl Worker {
                                     * response["hashes"].as_array().map_or(0, Vec::len) as f64
                     })
             }
+            "native_sample" => {
+                response["us"]
+                    .as_f64()
+                    .is_some_and(|us| us.is_finite() && us > 0.0)
+                    && request["count"].as_u64().is_some_and(|count| {
+                        count > 0
+                            && count <= 65_536
+                            && response["total_ns"].as_u64().is_some_and(|ns| {
+                                ns as f64
+                                    >= response["us"].as_f64().unwrap_or(f64::INFINITY)
+                                        * count as f64
+                                        * 1000.0
+                            })
+                    })
+                    && response["phases_ns"].as_array().is_some_and(|phases| {
+                        phases.len() == 3 && phases.iter().all(|phase| phase.as_u64().is_some())
+                    })
+            }
             "call" => response["us"]
                 .as_f64()
                 .is_some_and(|us| us.is_finite() && us > 0.0),
@@ -443,6 +473,12 @@ impl Worker {
         }
         if op == "sample" {
             check_timing_integrity(response["total_us"].as_f64().unwrap(), wall_us)?;
+        }
+        if op == "native_sample" {
+            check_timing_integrity(
+                response["total_ns"].as_u64().unwrap() as f64 / 1000.0,
+                wall_us,
+            )?;
         }
         Ok(response)
     }
@@ -467,6 +503,30 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn post_check_reserve(primary: &[Duration], active: &[bool]) -> Duration {
+    let total: f64 = primary
+        .iter()
+        .zip(active)
+        .filter(|(_, active)| **active)
+        .map(|(duration, _)| duration.as_secs_f64())
+        .sum();
+    Duration::from_secs_f64(total * 1.25 + 0.1)
+}
+
+const CHECKS_EXHAUSTED: &str = "quick budget reached: correctness checks consumed the budget; calibration and sampling never started";
+
+const INTERPRETER_STARTUP_EXHAUSTED: &str =
+    "quick budget exhausted during interpreter startup; use precise";
+
+fn checks_budget_reason(exhausted: bool) -> Option<&'static str> {
+    exhausted.then_some(CHECKS_EXHAUSTED)
+}
+fn pre_sampling_budget_reason(checks: bool, interpreter_startup: bool) -> Option<&'static str> {
+    interpreter_startup
+        .then_some(INTERPRETER_STARTUP_EXHAUSTED)
+        .or_else(|| checks_budget_reason(checks))
 }
 
 fn baseline_incomplete_reason(status: Option<&str>, budget: bool, location: &str) -> String {
@@ -776,37 +836,181 @@ fn narrow_package_reads(
     Ok(())
 }
 
-pub fn evaluate<'a>(
-    parsed: &'a mut ParsedManifest,
-    mode: Mode,
-    workspace: &Workspace,
-) -> Result<Report<'a>, Error> {
-    evaluate_cached(parsed, mode, workspace, None)
+struct PreparedExecution {
+    directory: RunDirectory,
+    backend: Backend,
+    sizes: Vec<u64>,
+    version: String,
+    style: Option<Result<StyleWorkspace, String>>,
+    codes: Vec<Result<String, Error>>,
+    admission_errors: Vec<Option<String>>,
 }
-pub fn evaluate_cached<'a>(
-    parsed: &'a mut ParsedManifest,
+enum Backend {
+    JavaScript {
+        node: PathBuf,
+        harness: PathBuf,
+        plan: PathBuf,
+    },
+    #[cfg(snail_python_native)]
+    Python {
+        plans: Vec<Option<crate::python::worker::Plan>>,
+        info: Value,
+    },
+}
+impl Backend {
+    fn node(&self) -> Option<&Path> {
+        match self {
+            Self::JavaScript { node, .. } => Some(node),
+            #[cfg(snail_python_native)]
+            Self::Python { .. } => None,
+        }
+    }
+    fn heap_limit(&self) -> Option<u64> {
+        self.node().map(|_| 192)
+    }
+    fn second_seed(&self) -> Option<u32> {
+        match self {
+            Self::JavaScript { .. } => None,
+            #[cfg(snail_python_native)]
+            Self::Python { .. } => Some(1),
+        }
+    }
+    fn sandbox(&self) -> &'static str {
+        match self {
+            Self::JavaScript { .. } => {
+                "macOS Seatbelt deny-default/deny-network + Node --permission"
+            }
+            #[cfg(snail_python_native)]
+            Self::Python { .. } => {
+                "macOS Seatbelt deny-default/deny-network + native CPython adapter"
+            }
+        }
+    }
+    fn startup_error(&self, ready: &Value) -> Error {
+        let code = if ready["unavailable"] == true {
+            ExitCode::RuntimeUnavailable
+        } else if ready["invalid"] == true {
+            ExitCode::InvalidManifest
+        } else {
+            ExitCode::Unsupported
+        };
+        let reason = ready["error"]
+            .as_str()
+            .unwrap_or("worker initialization failed");
+        let message = if self.node().is_some() {
+            format!("TypeScript syntax not supported (erasable syntax only): {reason}")
+        } else {
+            reason.to_owned()
+        };
+        Error::new(code, message)
+    }
+    fn record_runtime(&self, report: &mut Report<'_>, version: String) {
+        match self {
+            Self::JavaScript { .. } => report.runtime_versions.detected_node = Some(version),
+            #[cfg(snail_python_native)]
+            Self::Python { info, .. } => {
+                report.python = Some(info.clone());
+                report.runtime_versions.status = "selected CPython identity verified";
+            }
+        }
+    }
+    fn command(
+        &self,
+        index: usize,
+        code: &str,
+        root: &Path,
+        parsed: &ParsedManifest,
+    ) -> Result<Command, Error> {
+        self.command_seed(index, code, root, parsed, 0)
+    }
+    fn command_seed(
+        &self,
+        index: usize,
+        code: &str,
+        root: &Path,
+        parsed: &ParsedManifest,
+        seed: u32,
+    ) -> Result<Command, Error> {
+        match self {
+            #[cfg(snail_python_native)]
+            Self::Python { plans, .. } => {
+                let mut plan = plans
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| Error::invalid("missing admitted Python declaration"))?
+                    .clone();
+                plan.inventory.validate_metadata(&plan.metadata)?;
+                plan.hash_seed = seed;
+                let file = root.join(format!("variant-{index}-seed-{seed}.json"));
+                let data = serde_json::to_vec(&plan)
+                    .map_err(|e| Error::internal("encode Python plan", e))?;
+                if data.len() > MAX_RESPONSE {
+                    return Err(Error::new(
+                        ExitCode::Unsupported,
+                        "Python worker plan exceeded 8 MiB",
+                    ));
+                }
+                put(&file, data)?;
+                let executable = std::env::current_exe()
+                    .map_err(|e| Error::internal("resolve native worker", e))?;
+                let mut c = Command::new(executable);
+                c.arg("__snail-python-worker")
+                    .arg(file)
+                    .current_dir(root)
+                    .env_clear()
+                    .env("TZ", "UTC")
+                    .env("LANG", "en_US.UTF-8")
+                    .env("HOME", root)
+                    .env("TMPDIR", root)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    c.process_group(0);
+                }
+                Ok(c)
+            }
+            Self::JavaScript {
+                node,
+                harness,
+                plan,
+            } => {
+                if seed != 0 {
+                    return Err(Error::invalid("unexpected JavaScript hash seed"));
+                }
+                let file = root.join(format!("variant-{index}.{}", parsed.manifest.language));
+                let policy = root.join(format!("variant-{index}.sb"));
+                put(&file, code)?;
+                let mut policy_text = profile(node, &[harness, plan, &file], None);
+                for path in &parsed.resolved_packages.provenance.read_allowlist {
+                    policy_text.push_str(&format!(
+                        "(allow file-read* (literal {}))\n",
+                        json!(path.to_string_lossy())
+                    ));
+                }
+                put(&policy, policy_text)?;
+                let mut c = command(node, &policy, root);
+                for path in [harness, plan, &file] {
+                    c.arg(format!("--allow-fs-read={}", path.display()));
+                }
+                for path in &parsed.resolved_packages.provenance.read_allowlist {
+                    c.arg(format!("--allow-fs-read={}", path.display()));
+                }
+                c.arg(harness).arg(plan).arg(&file);
+                Ok(c)
+            }
+        }
+    }
+}
+fn prepare_javascript(
+    parsed: &mut ParsedManifest,
     mode: Mode,
     workspace: &Workspace,
-    context: Option<&crate::cache::Context<'_>>,
-) -> Result<Report<'a>, Error> {
-    let start = context.map_or_else(Instant::now, |c| c.start);
-    let deadline = context.map_or_else(
-        || start + Duration::from_secs(if matches!(mode, Mode::Quick) { 8 } else { 60 }),
-        |c| c.deadline(mode),
-    );
-    let sources = parsed
-        .code_files
-        .iter()
-        .map(|r| r.path.clone())
-        .collect::<Vec<_>>();
-    let links = if let Some(repo) = &parsed.manifest.repo {
-        crate::readonly_links::Links::new(repo, &parsed.manifest.link_readonly, &sources)?
-    } else {
-        if !parsed.manifest.link_readonly.is_empty() {
-            return Err(Error::invalid("link_readonly requires repo or --repo"));
-        }
-        crate::readonly_links::Links::default()
-    };
+    links: &crate::readonly_links::Links,
+    deadline: Instant,
+) -> Result<Option<PreparedExecution>, Error> {
     let node = find_node()?;
     if !cfg!(target_os = "macos") || !Path::new("/usr/bin/sandbox-exec").is_file() {
         return Err(unavailable(
@@ -814,10 +1018,6 @@ pub fn evaluate_cached<'a>(
         ));
     }
     let manifest = &parsed.manifest;
-    let request_cap = match mode {
-        Mode::Quick => Duration::from_secs(2),
-        Mode::Precise => Duration::from_secs(5),
-    };
     if manifest.candidates.len() > 16
         || manifest.inputs.cases.len() > 256
         || manifest.original.code.len() > 256 * 1024
@@ -1021,7 +1221,7 @@ pub fn evaluate_cached<'a>(
     let mut probe = Worker::spawn(probe).map_err(unavailable)?;
     let detected = match probe.receive(deadline) {
         Err(_) if matches!(mode, Mode::Quick) && Instant::now() >= deadline => {
-            return Ok(Report::budget_reached(parsed, mode, "startup incomplete"));
+            return Ok(None);
         }
         result => {
             result.map_err(|e| unavailable(format!("Node/sandbox startup probe failed: {e}")))?
@@ -1052,7 +1252,7 @@ pub fn evaluate_cached<'a>(
             root,
             &parsed.manifest.original.code,
             &parsed.manifest.language,
-            &links,
+            links,
             parsed
                 .code_files
                 .iter()
@@ -1063,11 +1263,222 @@ pub fn evaluate_cached<'a>(
     });
     format_candidates(parsed, &mut style, &node, deadline);
     let stripped = strip_variant_types("formatted", parsed, &node, root, deadline)?;
+    // Formatting is trusted but admission is repeated on the measured bytes.
+    let codes = stripped
+        .iter()
+        .map(|code| prepare(code, &allowed))
+        .collect::<Vec<_>>();
+    Ok(Some(PreparedExecution {
+        directory,
+        backend: Backend::JavaScript {
+            node,
+            harness,
+            plan,
+        },
+        sizes,
+        version,
+        style,
+        codes,
+        admission_errors,
+    }))
+}
+
+#[cfg(not(snail_python_native))]
+fn prepare_python(
+    _parsed: &mut ParsedManifest,
+    _mode: Mode,
+    _workspace: &Workspace,
+    _deadline: Instant,
+) -> Result<Option<PreparedExecution>, Error> {
+    Err(unavailable("this build has no native Python adapter"))
+}
+#[cfg(snail_python_native)]
+fn prepare_python(
+    parsed: &mut ParsedManifest,
+    mode: Mode,
+    workspace: &Workspace,
+    deadline: Instant,
+) -> Result<Option<PreparedExecution>, Error> {
+    use crate::python::{Metadata, isolation::Inventory, native, worker::Plan};
+    let manifest = &parsed.manifest;
+    let options = manifest
+        .python
+        .as_ref()
+        .ok_or_else(|| Error::invalid("language:python requires python.interpreter"))?;
+    if manifest.candidates.len() > 16
+        || manifest.inputs.cases.len() > 256
+        || manifest.original.code.len() > 256 * 1024
+        || manifest
+            .candidates
+            .iter()
+            .any(|c| c.code.len() > 256 * 1024)
+        || manifest
+            .inputs
+            .generated_sizes
+            .as_ref()
+            .is_some_and(|s| s.iter().any(|n| *n > 1_000_000))
+    {
+        return Err(Error::new(
+            ExitCode::Unsupported,
+            "execution limits: 16 candidates, 256 cases, 256 KiB code per variant, generated sizes <=1000000",
+        ));
+    }
+    let metadata = Metadata::discover(&options.interpreter, workspace.root())?;
+    let directory = RunDirectory::create(workspace.root())?;
+    let root = &directory.0;
+    let adapter = native::extract(root)?;
+    let adapter = std::fs::canonicalize(&adapter)
+        .map_err(|error| Error::internal("resolve Python adapter", error))?;
+    let _loaded = native::Loaded::open(&metadata, &adapter)?;
+    let mut inventory = Inventory::runtime(&metadata)?;
+    inventory.add_file(&adapter)?;
+    crate::python::input_policy::Policy::new(
+        manifest.inputs.types.clone().unwrap_or_default(),
+        parsed.generation_seed,
+    )?;
+    let sizes = manifest
+        .inputs
+        .generated_sizes
+        .clone()
+        .unwrap_or_else(|| vec![10, 1000, 100000]);
+    let mut graph =
+        crate::python::dependencies::Graph::new(&metadata, &manifest.packages, deadline)?;
+    let package_roots = graph.roots();
+    let mut plans = Vec::new();
+    let mut codes = Vec::new();
+    let mut admission_errors = Vec::new();
+    for (index, source) in std::iter::once(&manifest.original.code)
+        .chain(manifest.candidates.iter().map(|candidate| &candidate.code))
+        .enumerate()
+    {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let declaration = metadata
+            .analyze(source, manifest.original.entry.as_deref(), &package_roots)
+            .and_then(|declaration| {
+                let admitted = graph.admit(&declaration.imports)?;
+                Ok((declaration, admitted))
+            });
+        match declaration {
+            Ok((declaration, admitted)) => {
+                let dependencies = admitted.prepare(&[]);
+                let preloads = dependencies.public.clone();
+                codes.push(Ok(declaration.code.clone()));
+                plans.push(Some(Plan {
+                    metadata: metadata.clone(),
+                    inventory: inventory.clone(),
+                    adapter: adapter.clone(),
+                    declaration,
+                    preloads,
+                    dependencies,
+                    inputs: manifest.inputs.clone(),
+                    sizes: sizes.iter().map(|size| *size as u32).collect(),
+                    generation_seed: parsed.generation_seed,
+                    hash_seed: 0,
+                    workload: parsed.active_workload,
+                    cpu_seconds: if matches!(mode, Mode::Quick) { 8 } else { 60 },
+                }));
+                if index > 0 {
+                    admission_errors.push(None);
+                }
+            }
+            Err(error) => {
+                if index == 0 {
+                    return Err(error);
+                }
+                admission_errors.push(Some(error.to_string()));
+                codes.push(Err(error));
+                plans.push(None);
+            }
+        }
+    }
+    let runtime_files: std::collections::BTreeMap<_, _> = inventory
+        .files
+        .iter()
+        .filter(|(path, _)| **path != adapter)
+        .map(|(path, hash)| (path.clone(), hash.clone()))
+        .collect();
+    let (paths, graph_info) = graph.snapshot(root, &mut inventory)?;
+    for plan in plans.iter_mut().flatten() {
+        plan.inventory = inventory.clone();
+        plan.dependencies.paths = paths.clone();
+    }
+    let info = json!({"runtime":metadata,"adapter_build":native::build_identity(),"runtime_files":runtime_files,"distributions":graph_info["distributions"],"source_files":graph_info["source_files"],"correctness_hash_seeds":[0,1],"timing_hash_seed":0,"gc_policy":"normal enabled; private full collection at check-phase boundaries","hard_rss_limit":null});
+    let version = format!(
+        "{:x}",
+        sha2::Sha256::digest(
+            crate::json_input::canonical(&info, true).expect("serializable Python identity")
+        )
+    );
+    Ok(Some(PreparedExecution {
+        directory,
+        backend: Backend::Python { plans, info },
+        sizes,
+        version,
+        style: None,
+        codes,
+        admission_errors,
+    }))
+}
+
+pub fn evaluate<'a>(
+    parsed: &'a mut ParsedManifest,
+    mode: Mode,
+    workspace: &Workspace,
+) -> Result<Report<'a>, Error> {
+    evaluate_cached(parsed, mode, workspace, None)
+}
+pub fn evaluate_cached<'a>(
+    parsed: &'a mut ParsedManifest,
+    mode: Mode,
+    workspace: &Workspace,
+    context: Option<&crate::cache::Context<'_>>,
+) -> Result<Report<'a>, Error> {
+    let start = context.map_or_else(Instant::now, |c| c.start);
+    let deadline = context.map_or_else(
+        || start + Duration::from_secs(if matches!(mode, Mode::Quick) { 8 } else { 60 }),
+        |c| c.deadline(mode),
+    );
+    let sources = parsed
+        .code_files
+        .iter()
+        .map(|r| r.path.clone())
+        .collect::<Vec<_>>();
+    let links = if let Some(repo) = &parsed.manifest.repo {
+        crate::readonly_links::Links::new(repo, &parsed.manifest.link_readonly, &sources)?
+    } else {
+        if !parsed.manifest.link_readonly.is_empty() {
+            return Err(Error::invalid("link_readonly requires repo or --repo"));
+        }
+        crate::readonly_links::Links::default()
+    };
+    let Some(PreparedExecution {
+        directory,
+        backend,
+        sizes,
+        version,
+        mut style,
+        codes,
+        admission_errors,
+    }) = (if parsed.manifest.language == "python" {
+        prepare_python(parsed, mode, workspace, deadline)?
+    } else {
+        prepare_javascript(parsed, mode, workspace, &links, deadline)?
+    })
+    else {
+        return Ok(Report::budget_reached(parsed, mode, "startup incomplete"));
+    };
+    let root = &directory.0;
+    let request_cap = match mode {
+        Mode::Quick => Duration::from_secs(2),
+        Mode::Precise => Duration::from_secs(5),
+    };
     let manifest = &parsed.manifest;
     let mut report = Report::step1(parsed, mode);
     report.execution = Some(ExecutionDetails {
-        sandbox: "macOS Seatbelt deny-default/deny-network + Node --permission",
-        heap_limit_mib: 192,
+        sandbox: backend.sandbox(),
+        heap_limit_mib: backend.heap_limit(),
         request_timeout_ms: request_cap.as_millis() as u64,
         budget_ms: deadline.duration_since(start).as_millis() as u64,
         total_wall_ms: 0.0,
@@ -1082,17 +1493,15 @@ pub fn evaluate_cached<'a>(
         scaling: json!({"status":"unknown","path":null}),
     });
     let cache = crate::cache::Session::new(context, parsed, &version, None, mode);
-    report.runtime_versions.detected_node = Some(version);
     report.runtime_versions.status = "detected; requested versions are advisory, not constraints";
+    backend.record_runtime(&mut report, version);
     report.decision = selection::Decision::original("no_qualifying_candidate");
     let mut workers: Vec<Option<Worker>> = Vec::new();
     let original_unresolved = Arc::new(AtomicBool::new(false));
     let mut checks: Vec<Option<Vec<Value>>> = Vec::new();
-    // Formatting is trusted but admission is repeated on the measured bytes.
-    let codes = stripped
-        .iter()
-        .map(|code| prepare(code, &allowed))
-        .collect::<Vec<_>>();
+    let mut primary_check_costs = vec![Duration::ZERO; codes.len()];
+    let mut checks_exhausted_budget = false;
+    let mut interpreter_startup_exhausted = false;
     for (index, code) in codes.iter().enumerate() {
         let error = if index > 0 {
             admission_errors[index - 1].clone()
@@ -1131,26 +1540,10 @@ pub fn evaluate_cached<'a>(
             checks.push(None);
             continue;
         }
-        let file = root.join(format!("variant-{index}.{}", parsed.manifest.language));
-        let policy = root.join(format!("variant-{index}.sb"));
-        put(&file, code)?;
-        let mut policy_text = profile(&node, &[&harness, &plan, &file], None);
-        for path in &parsed.resolved_packages.provenance.read_allowlist {
-            policy_text.push_str(&format!(
-                "(allow file-read* (literal {}))\n",
-                json!(path.to_string_lossy())
-            ));
-        }
-        put(&policy, policy_text)?;
-        let mut c = command(&node, &policy, root);
-        for path in [&harness, &plan, &file] {
-            c.arg(format!("--allow-fs-read={}", path.display()));
-        }
-        for path in &parsed.resolved_packages.provenance.read_allowlist {
-            c.arg(format!("--allow-fs-read={}", path.display()));
-        }
-        c.arg(&harness).arg(&plan).arg(&file);
         let worker_start = Instant::now();
+        let c = backend.command(index, code, root, parsed)?;
+        let mut startup_elapsed = None;
+        let mut checks_started = false;
         let evaluated = (|| {
             if Instant::now() >= deadline {
                 return Err("quick budget reached before correctness checks".to_owned());
@@ -1167,17 +1560,11 @@ pub fn evaluate_cached<'a>(
             }
             worker.request_cap = request_cap;
             let ready = worker.receive(deadline).map_err(startup_reason)?;
-            if ready["unsupported"] == true {
-                return Ok((
-                    None,
-                    None,
-                    Some(
-                        ready["error"]
-                            .as_str()
-                            .unwrap_or("non-erasable TypeScript")
-                            .to_owned(),
-                    ),
-                ));
+            if ready["unsupported"] == true
+                || ready["unavailable"] == true
+                || ready["invalid"] == true
+            {
+                return Ok((None, None, Some(backend.startup_error(&ready))));
             }
             if ready["ready"] != true {
                 return Err(ready["error"]
@@ -1185,9 +1572,32 @@ pub fn evaluate_cached<'a>(
                     .unwrap_or("worker not ready")
                     .to_owned());
             }
-            if let Some(details) = &mut report.execution {
-                details.startup_ms += worker_start.elapsed().as_secs_f64() * 1000.0;
+            #[cfg(snail_python_native)]
+            if backend.second_seed().is_some() {
+                let settings: crate::python::RuntimeSettings =
+                    serde_json::from_value(ready["interpreter_settings"].clone())
+                        .map_err(|error| format!("invalid Python interpreter settings: {error}"))?;
+                settings.validate().map_err(|error| error.to_string())?;
+                if index == 0 {
+                    report
+                        .python
+                        .as_mut()
+                        .ok_or("missing Python runtime identity")?["interpreter_settings"] =
+                        ready["interpreter_settings"].clone();
+                } else if report
+                    .python
+                    .as_ref()
+                    .ok_or("missing Python runtime identity")?["interpreter_settings"]
+                    != ready["interpreter_settings"]
+                {
+                    return Err("Python interpreter settings differ across variants".to_owned());
+                }
             }
+            startup_elapsed = Some(worker_start.elapsed());
+            if Instant::now() >= deadline {
+                return Err("quick budget reached before correctness checks".to_owned());
+            }
+            checks_started = true;
             let validation_start = Instant::now();
             let checked = worker
                 .request(json!({"op":"check"}), deadline)
@@ -1197,10 +1607,52 @@ pub fn evaluate_cached<'a>(
                         variant_name(parsed, index)
                     )
                 });
+            let primary_cost = validation_start.elapsed();
+            primary_check_costs[index] = primary_cost;
+            checks_exhausted_budget |= matches!(mode, Mode::Quick) && Instant::now() >= deadline;
             if let Some(details) = &mut report.execution {
-                details.validation_ms += validation_start.elapsed().as_secs_f64() * 1000.0;
+                details.validation_ms += primary_cost.as_secs_f64() * 1000.0;
             }
             let result = checked?;
+            if let Some(seed) = backend.second_seed() {
+                let secondary_start = Instant::now();
+                let c = backend
+                    .command_seed(index, code, root, parsed, seed)
+                    .map_err(|error| error.to_string())?;
+                let mut secondary = Worker::spawn(c)?;
+                secondary.request_cap = request_cap;
+                if index == 0 {
+                    secondary.unresolved_name = Arc::clone(&original_unresolved);
+                }
+                let secondary_ready = secondary.receive(deadline)?;
+                if secondary_ready["unsupported"] == true
+                    || secondary_ready["unavailable"] == true
+                    || secondary_ready["invalid"] == true
+                {
+                    return Ok((None, None, Some(backend.startup_error(&secondary_ready))));
+                }
+                if secondary_ready["ready"] != true {
+                    return Err("Python secondary correctness worker not ready".to_owned());
+                }
+                if secondary_ready["interpreter_settings"] != ready["interpreter_settings"] {
+                    return Err("Python interpreter settings depend on hash seed".to_owned());
+                }
+                if let Some(details) = &mut report.execution {
+                    details.startup_ms += secondary_start.elapsed().as_secs_f64() * 1000.0;
+                }
+                let seed_start = Instant::now();
+                let repeated = secondary.request(json!({"op":"check"}), deadline);
+                checks_exhausted_budget |=
+                    matches!(mode, Mode::Quick) && Instant::now() >= deadline;
+                let repeated = repeated?;
+                if let Some(details) = &mut report.execution {
+                    details.validation_ms += seed_start.elapsed().as_secs_f64() * 1000.0;
+                }
+                secondary.finish()?;
+                if repeated["checks"] != result["checks"] {
+                    return Err("Python outcome depends on hash seed".to_owned());
+                }
+            }
             if index == 0
                 && let Some(details) = &mut report.execution
             {
@@ -1209,6 +1661,14 @@ pub fn evaluate_cached<'a>(
                     .get("input_types")
                     .ok_or("missing generator types")?
                     .clone();
+                crate::json_input::sort_keys(
+                    &mut details.scaling,
+                    parsed.manifest.language == "python",
+                );
+                crate::json_input::sort_keys(
+                    &mut details.input_types,
+                    parsed.manifest.language == "python",
+                );
             }
             if index == 0 {
                 let unscaled = result["scaling"]["status"] == "unscaled";
@@ -1223,18 +1683,36 @@ pub fn evaluate_cached<'a>(
                 .clone();
             Ok((Some(worker), Some(values), None))
         })();
+        if let Some(details) = &mut report.execution {
+            details.startup_ms += startup_elapsed
+                .unwrap_or_else(|| worker_start.elapsed())
+                .as_secs_f64()
+                * 1000.0;
+        }
+        let startup_expired = manifest.language == "python"
+            && matches!(mode, Mode::Quick)
+            && !checks_started
+            && Instant::now() >= deadline;
+        interpreter_startup_exhausted |= startup_expired;
+        let evaluated = evaluated.map_err(|reason| {
+            if startup_expired {
+                format!("{INTERPRETER_STARTUP_EXHAUSTED}: {reason}")
+            } else {
+                reason
+            }
+        });
         match evaluated {
             Ok((worker, values, unsupported)) => {
-                if let Some(reason) = unsupported {
-                    return Err(Error::new(
-                        ExitCode::Unsupported,
-                        format!("TypeScript syntax not supported (erasable syntax only): {reason}"),
-                    ));
+                if let Some(error) = unsupported {
+                    return Err(error);
                 }
                 workers.push(worker);
                 checks.push(values);
             }
             Err(reason) if index == 0 => {
+                if reason.contains("Python outcome depends on hash seed") {
+                    return Err(Error::new(ExitCode::Unsupported, reason));
+                }
                 if reason.contains(" requires built-in ")
                     || reason.contains("package module not supported:")
                     || reason.contains("package dependency not supported:")
@@ -1243,14 +1721,17 @@ pub fn evaluate_cached<'a>(
                 }
                 report.quick_budget_reached =
                     matches!(mode, Mode::Quick) && Instant::now() >= deadline;
-                report.decision =
-                    selection::Decision::original(if original_unresolved.load(Ordering::Relaxed) {
+                report.decision = selection::Decision::original(
+                    if original_unresolved.load(Ordering::Relaxed) {
                         "original has an unresolved name: the measured context is incomplete"
                     } else if report.quick_budget_reached {
-                        "quick budget reached: correctness checks incomplete; original retained"
+                        pre_sampling_budget_reason(checks_exhausted_budget, interpreter_startup_exhausted).unwrap_or(
+                            "quick budget reached: correctness checks incomplete; original retained",
+                        )
                     } else {
                         "baseline_execution_failed"
-                    });
+                    },
+                );
                 report.original_measurements.edge_cases_failed.push(reason);
                 for c in &mut report.candidates {
                     c.status = "not evaluated";
@@ -1260,6 +1741,7 @@ pub fn evaluate_cached<'a>(
                 if let Some(details) = &mut report.execution {
                     details.total_wall_ms = start.elapsed().as_secs_f64() * 1000.0;
                 }
+                report.validate_runtime_sources()?;
                 return Ok(report);
             }
             Err(reason) => {
@@ -1277,7 +1759,11 @@ pub fn evaluate_cached<'a>(
         .ok_or_else(|| Error::new(ExitCode::Internal, "missing baseline checks"))?;
     report.original_measurements.edge_cases_passed = Some(baseline.len() as u64);
     report.original_measurements.check_digest = Some(crate::diagnostics::digest(
-        &serde_json::to_string(baseline).unwrap(),
+        &String::from_utf8(crate::json_input::canonical(
+            &Value::Array(baseline.clone()),
+            false,
+        )?)
+        .expect("JSON is UTF-8"),
     ));
     let original_refusal = if original_unresolved.load(Ordering::Relaxed) {
         Some("original has an unresolved name: the measured context is incomplete")
@@ -1301,13 +1787,18 @@ pub fn evaluate_cached<'a>(
             candidate.reason = Some(reason.into());
             candidate.not_selected_reason = Some(reason.into());
         }
+        report.validate_runtime_sources()?;
         return Ok(report);
     }
     for index in 1..workers.len() {
         let candidate = &mut report.candidates[index - 1];
         if let Some(results) = &checks[index] {
             candidate.measurements.check_digest = Some(crate::diagnostics::digest(
-                &serde_json::to_string(results).unwrap(),
+                &String::from_utf8(crate::json_input::canonical(
+                    &Value::Array(results.clone()),
+                    false,
+                )?)
+                .expect("JSON is UTF-8"),
             ));
             let mut passed = 0;
             for (i, base) in baseline.iter().enumerate() {
@@ -1363,14 +1854,14 @@ pub fn evaluate_cached<'a>(
         }
     }
     // Reuse the same trusted repo copy/configuration that formatted candidates.
-    if let Some(style) = &mut style {
+    if let (Some(style), Some(node)) = (&mut style, backend.node()) {
         for index in 1..workers.len() {
             if workers[index].is_some() {
                 let checks = match style {
                     Ok(style) => style.checks(
                         &manifest.original.code,
                         &manifest.candidates[index - 1].code,
-                        &node,
+                        node,
                         deadline,
                     ),
                     Err(reason) => skipped_style(reason),
@@ -1397,6 +1888,12 @@ pub fn evaluate_cached<'a>(
     let size_count = sizes.len();
     let count = workers.len();
     let mut samples = vec![vec![Vec::<f64>::new(); size_count]; count];
+    let mut parent_samples = backend
+        .second_seed()
+        .map(|_| vec![vec![Vec::<f64>::new(); size_count]; count]);
+    let mut native_samples = parent_samples
+        .as_ref()
+        .map(|_| vec![vec![Vec::<BatchMeasurement>::new(); size_count]; count]);
     let max_rounds = match mode {
         Mode::Quick => 3,
         Mode::Precise => selection::MAX_PRECISE_ROUNDS,
@@ -1407,12 +1904,9 @@ pub fn evaluate_cached<'a>(
         .iter()
         .map(|size| 8_usize.min((100_000 / size).max(1) as usize))
         .collect();
-    let validation_reserve = Duration::from_secs_f64(
-        report.execution.as_ref().unwrap().validation_ms / 1000.0
-            * workers.iter().filter(|w| w.is_some()).count() as f64
-            / count as f64
-            * 1.25
-            + 0.1,
+    let validation_reserve = post_check_reserve(
+        &primary_check_costs,
+        &workers.iter().map(Option::is_some).collect::<Vec<_>>(),
     );
     let sampling_deadline = deadline
         .checked_sub(validation_reserve + Duration::from_millis(200))
@@ -1422,10 +1916,57 @@ pub fn evaluate_cached<'a>(
         .then(|| crate::workload::Batch::new(&parsed.manifest.inputs.cases));
     let mut previous_round = Duration::ZERO;
     let mut budget_capped = Instant::now() >= sampling_deadline;
+    checks_exhausted_budget |= matches!(mode, Mode::Quick) && budget_capped;
     let all_cached = workers
         .iter()
         .enumerate()
         .all(|(i, w)| w.is_none() || cache.hit(i));
+    // Keep reference hashing out of BOTH measured actors. Otherwise only the
+    // original gets an extra encoder/allocator warm-up before every sample.
+    let mut reference_worker = if native_samples.is_some() && !all_cached && !budget_capped {
+        let reference_start = Instant::now();
+        let reference_root = root.join("reference");
+        fs::create_dir(&reference_root)
+            .map_err(|error| Error::internal("create reference directory", error))?;
+        let mut command = backend.command(
+            0,
+            codes[0]
+                .as_deref()
+                .map_err(|error| Error::internal("missing reference declaration", error))?,
+            &reference_root,
+            parsed,
+        )?;
+        // Same runtime environment as both timed actors; only the owned plan
+        // file differs. No function warm-up is added to either timed actor.
+        command
+            .current_dir(root)
+            .env("HOME", root)
+            .env("TMPDIR", root);
+        let mut worker = Worker::spawn(command).map_err(unavailable)?;
+        worker.request_cap = request_cap;
+        worker.unresolved_name = Arc::clone(&original_unresolved);
+        let ready = worker.receive(deadline).map_err(unavailable)?;
+        if ready["ready"] != true {
+            return Err(backend.startup_error(&ready));
+        }
+        if Some(&ready["interpreter_settings"])
+            != report
+                .python
+                .as_ref()
+                .and_then(|identity| identity.get("interpreter_settings"))
+        {
+            return Err(Error::new(
+                ExitCode::Unsupported,
+                "Python reference interpreter settings differ",
+            ));
+        }
+        if let Some(details) = &mut report.execution {
+            details.startup_ms += reference_start.elapsed().as_secs_f64() * 1000.0;
+        }
+        Some(worker)
+    } else {
+        None
+    };
     let mut sampling_location = String::new();
     // A shared count starts at the baseline target; the fastest body's work
     // floor can raise it within the slowest wall and input-memory caps.
@@ -1465,7 +2006,8 @@ pub fn evaluate_cached<'a>(
             // The soft cutoff stops new work. Finish admitted protocol exchanges
             // within the unchanged hard deadline, avoiding a late reply poisoning
             // the reserved post-timing checks.
-            let expected = match workers[0].as_mut().ok_or("baseline worker unavailable".to_owned()).and_then(|w| {
+            let oracle = reference_worker.as_mut().or(workers[0].as_mut());
+            let expected = match oracle.ok_or("baseline worker unavailable".to_owned()).and_then(|w| {
                 w.request(json!({"op":"oracle","index":size_index,"batch":round,"count":iterations[size_index]}),deadline)
             }) {
                 Ok(value) => value["hashes"].as_array().unwrap().clone(),
@@ -1479,6 +2021,7 @@ pub fn evaluate_cached<'a>(
                     break 'sampling;
                 }
             };
+            let mut observed = vec![None; count];
             for offset in 0..active.len() {
                 let index = active[(round + offset) % active.len()];
                 sampling_location = format!(
@@ -1494,10 +2037,20 @@ pub fn evaluate_cached<'a>(
                     continue;
                 }
                 if let Some(worker) = &mut workers[index] {
-                    match sample_batch(worker, size_index, round, &expected, deadline)
-                        .map_err(|reason| format!("{sampling_location}: {reason}"))
+                    match sample_batch(
+                        worker,
+                        size_index,
+                        round,
+                        &expected,
+                        deadline,
+                        parent_samples.is_some(),
+                    )
+                    .map_err(|reason| format!("{sampling_location}: {reason}"))
                     {
-                        Ok((us, wall_per_call)) => {
+                        Ok(measured) => {
+                            let us = measured.body_us;
+                            let wall_per_call = measured.work_wall_us;
+                            observed[index] = Some(measured);
                             if round < 2 {
                                 fastest_us = fastest_us.min(us);
                                 slowest_wall = slowest_wall.max(wall_per_call);
@@ -1580,6 +2133,24 @@ pub fn evaluate_cached<'a>(
                         });
                 }
             }
+            if round >= 2
+                && let (Some(parent), Some(native)) = (&mut parent_samples, &mut native_samples)
+            {
+                for (index, measured) in observed.into_iter().enumerate() {
+                    if let Some(measured) = measured {
+                        native[index][size_index].push(measured);
+                    }
+                }
+                refresh_native_parent_size(native, parent, size_index);
+                for index in &active {
+                    stable &= summarize(sizes[size_index], &parent[*index][size_index])
+                        .is_some_and(|timing| {
+                            (timing.confidence_us.upper - timing.confidence_us.lower)
+                                / timing.median_us
+                                <= 0.05
+                        });
+                }
+            }
             if round < 2 && fastest_us.is_finite() {
                 let wall_cap = sampling_deadline
                     .saturating_duration_since(Instant::now())
@@ -1606,13 +2177,20 @@ pub fn evaluate_cached<'a>(
             &samples,
             &sizes,
             manifest.thresholds,
-        );
+        ) && parent_samples.as_ref().is_none_or(|parent| {
+            cache.sampling_decided(
+                &workers.iter().map(Option::is_some).collect::<Vec<_>>(),
+                parent,
+                &sizes,
+                manifest.thresholds,
+            )
+        });
         if round > selection::minimum_samples(mode) && (stable || decided) {
             stopped_by_bounds = decided && !stable;
             break;
         }
     }
-    if budget_capped {
+    if budget_capped || native_samples.is_some() {
         retain_complete_rounds(
             &mut samples,
             &workers
@@ -1621,6 +2199,16 @@ pub fn evaluate_cached<'a>(
                 .map(|(i, w)| w.is_some() && !cache.hit(i))
                 .collect::<Vec<_>>(),
         );
+    }
+    if let (Some(parent), Some(native)) = (&mut parent_samples, &mut native_samples) {
+        for (variant, body) in native.iter_mut().zip(&samples) {
+            for (size, body) in variant.iter_mut().zip(body) {
+                size.truncate(body.len());
+            }
+        }
+        for size_index in 0..size_count {
+            refresh_native_parent_size(native, parent, size_index);
+        }
     }
     report
         .execution
@@ -1664,16 +2252,18 @@ pub fn evaluate_cached<'a>(
                     [index, 0]
                 };
                 for i in order {
-                    let (time, wall) = sample_batch(
+                    let measured = sample_batch(
                         workers[i].as_mut().unwrap(),
                         size_index,
                         batch,
                         &expected,
                         deadline,
+                        parent_samples.is_some(),
                     )
                     .map_err(|e| (i, e))?;
+                    let time = measured.body_us;
                     pair_times[usize::from(i != 0)] = time;
-                    slowest_wall = slowest_wall.max(wall);
+                    slowest_wall = slowest_wall.max(measured.work_wall_us);
                     if round >= 2 {
                         fresh[usize::from(i != 0)].push(time);
                     }
@@ -1829,6 +2419,9 @@ pub fn evaluate_cached<'a>(
             }
         }
     }
+    if let Some(reference) = reference_worker.take() {
+        reference.finish().map_err(unavailable)?;
+    }
     let unresolved_name = original_unresolved.load(Ordering::Relaxed);
     // Join the bounded reader after killing the worker, so trailing unsolicited
     // frames are checked too, not ignored after the final useful response.
@@ -1862,6 +2455,7 @@ pub fn evaluate_cached<'a>(
         if let Some(details) = &mut report.execution {
             details.total_wall_ms = start.elapsed().as_secs_f64() * 1000.0;
         }
+        report.validate_runtime_sources()?;
         return Ok(report);
     }
     fn measurements(
@@ -1913,6 +2507,13 @@ pub fn evaluate_cached<'a>(
     if baseline_eligible {
         cache.apply(0, &mut report.original_measurements);
     }
+    if let Some(parent) = &parent_samples {
+        report.original_measurements.parent_wall_timings_per_size = parent[0]
+            .iter()
+            .zip(&sizes)
+            .filter_map(|(values, size)| summarize(*size, values))
+            .collect();
+    }
     let mut evaluations = Vec::new();
     for index in 1..count {
         let candidate = &mut report.candidates[index - 1];
@@ -1926,19 +2527,73 @@ pub fn evaluate_cached<'a>(
         if candidate.status == "passed" && candidate.measurements.post_timing_checks_passed {
             cache.apply(index, &mut candidate.measurements);
         }
+        let mut parent_passed = true;
+        if let Some(parent) = &parent_samples {
+            candidate.measurements.parent_wall_timings_per_size = parent[index]
+                .iter()
+                .zip(&sizes)
+                .filter_map(|(values, size)| summarize(*size, values))
+                .collect();
+            let measured = Evaluation {
+                id: candidate.id.to_owned(),
+                passed: candidate.status == "passed"
+                    && candidate.measurements.post_timing_checks_passed,
+                timings: candidate.measurements.parent_wall_timings_per_size.clone(),
+            };
+            if let Some(native) = &native_samples
+                && let Some(upper) = native_phase_upper_bounds(&native[0][size_count - 1])
+                && let (Some(base), Some(timing)) = (
+                    report
+                        .original_measurements
+                        .parent_wall_timings_per_size
+                        .last(),
+                    measured.timings.last(),
+                )
+            {
+                candidate.measurements.native_gain_floor = crate::report::NativeGainFloor::new(
+                    base,
+                    timing,
+                    manifest.thresholds,
+                    mode,
+                    native_excess_median(&native[index][size_count - 1], &upper),
+                )
+                .and_then(|floor| {
+                    floor.with_phase_excess(native_phase_excess_medians(
+                        &native[index][size_count - 1],
+                        &upper,
+                    ))
+                });
+            }
+            parent_passed = native_wall_qualifies(
+                &report.original_measurements.parent_wall_timings_per_size,
+                &measured,
+                manifest.thresholds,
+                mode,
+            );
+            if !parent_passed && candidate.status == "passed" {
+                candidate.reason =
+                    Some("parent-measured batch walls do not confirm the required gain".to_owned());
+            }
+        }
         evaluations.push(Evaluation {
             id: candidate.id.to_owned(),
             passed: candidate.status == "passed"
-                && candidate.measurements.post_timing_checks_passed,
+                && candidate.measurements.post_timing_checks_passed
+                && parent_passed,
             timings: candidate.measurements.timings_per_size.clone(),
         });
     }
     if !baseline_eligible || report.original_measurements.timings_per_size.len() != size_count {
-        let reason = baseline_incomplete_reason(
-            report.original_measurements.sampling_status.as_deref(),
-            budget_capped,
-            &sampling_location,
-        );
+        let reason =
+            pre_sampling_budget_reason(checks_exhausted_budget, interpreter_startup_exhausted)
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    baseline_incomplete_reason(
+                        report.original_measurements.sampling_status.as_deref(),
+                        budget_capped,
+                        &sampling_location,
+                    )
+                });
         report.decision =
             selection::Decision::original(&format!("baseline_timing_incomplete: {reason}"));
     } else {
@@ -2005,15 +2660,25 @@ pub fn evaluate_cached<'a>(
     if budget_capped {
         report.quick_budget_reached = matches!(mode, Mode::Quick);
         if baseline_eligible && !report.original_measurements.from_cache {
-            report.original_measurements.sampling_status = Some(format!(
-                "{sampling_location}: quick budget reached / wall budget cap; retained complete rounds"
-            ));
+            report.original_measurements.sampling_status = Some(if interpreter_startup_exhausted {
+                INTERPRETER_STARTUP_EXHAUSTED.to_owned()
+            } else if checks_exhausted_budget {
+                CHECKS_EXHAUSTED.to_owned()
+            } else {
+                format!(
+                    "{sampling_location}: quick budget reached / wall budget cap; retained complete rounds"
+                )
+            });
         }
         for candidate in &mut report.candidates {
             if candidate.status == "passed" && !candidate.measurements.from_cache {
-                candidate.measurements.sampling_status = Some(format!(
-                    "{sampling_location}: quick budget reached / wall budget cap; retained complete rounds"
-                ));
+                candidate.measurements.sampling_status = Some(if checks_exhausted_budget {
+                    CHECKS_EXHAUSTED.to_owned()
+                } else {
+                    format!(
+                        "{sampling_location}: quick budget reached / wall budget cap; retained complete rounds"
+                    )
+                });
             }
         }
     }
@@ -2021,6 +2686,7 @@ pub fn evaluate_cached<'a>(
         details.total_wall_ms = start.elapsed().as_secs_f64() * 1000.0;
     }
     report.refresh_timing_sources(&cache);
+    report.validate_runtime_sources()?;
     cache.store(&report);
     Ok(report)
 }
@@ -2141,23 +2807,169 @@ fn retain_complete_rounds(samples: &mut [Vec<Vec<f64>>], active: &[bool]) {
         }
     }
 }
+fn native_wall_qualifies(
+    original: &[Timing],
+    candidate: &Evaluation,
+    thresholds: crate::manifest::Thresholds,
+    mode: Mode,
+) -> bool {
+    selection::select(original, std::slice::from_ref(candidate), thresholds, mode).winner
+        == candidate.id
+}
+
+#[derive(Clone, Copy)]
+struct BatchMeasurement {
+    body_us: f64,
+    // Full physical driver work remains the calibration/budget estimate.
+    work_wall_us: f64,
+    rpc_ns: u64,
+    calls: usize,
+    // Direct Rust monotonic intervals: guards, outcome hashing, GC/retained rehash.
+    phases_ns: [u64; 3],
+}
+impl BatchMeasurement {
+    fn phase_us(&self, phase: usize) -> f64 {
+        self.phases_ns[phase] as f64 / 1000.0 / self.calls as f64
+    }
+    fn excess_trusted_phase_us(&self, upper: &[f64; 3]) -> f64 {
+        (0..3)
+            .map(|phase| (self.phase_us(phase) - upper[phase]).max(0.0))
+            .sum()
+    }
+    fn parent_wall_us(&self, upper: &[f64; 3]) -> f64 {
+        // The same original-distribution bound caps EVERY variant, including
+        // the original. Positive-only paired differences would charge noise.
+        // These intervals never use the adapter's body-clock value.
+        let excluded: f64 = (0..3)
+            .map(|phase| self.phase_us(phase).min(upper[phase]))
+            .sum();
+        self.rpc_ns as f64 / 1000.0 / self.calls as f64 - excluded
+    }
+}
+fn native_phase_upper_bounds(original: &[BatchMeasurement]) -> Option<[f64; 3]> {
+    if original.len() < 3 {
+        return None;
+    }
+    let (rank, _) = selection::median_interval_parameters(original.len())?;
+    let mut upper = [0.0; 3];
+    for (phase, bound) in upper.iter_mut().enumerate() {
+        let mut values: Vec<_> = original
+            .iter()
+            .map(|sample| sample.phase_us(phase))
+            .collect();
+        values.sort_by(f64::total_cmp);
+        *bound = values[values.len() - rank - 1];
+    }
+    Some(upper)
+}
+fn refresh_native_parent_size(
+    native: &[Vec<Vec<BatchMeasurement>>],
+    parent: &mut [Vec<Vec<f64>>],
+    size: usize,
+) {
+    let upper = native_phase_upper_bounds(&native[0][size]);
+    for (actor, measured) in native.iter().enumerate() {
+        parent[actor][size] = upper.map_or_else(Vec::new, |upper| {
+            measured[size]
+                .iter()
+                .map(|sample| sample.parent_wall_us(&upper))
+                .collect()
+        });
+    }
+}
+fn native_excess_median(samples: &[BatchMeasurement], upper: &[f64; 3]) -> f64 {
+    native_median_cost(samples, |sample| sample.excess_trusted_phase_us(upper))
+}
+fn native_phase_excess_medians(samples: &[BatchMeasurement], upper: &[f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|phase| {
+        native_median_cost(samples, |sample| {
+            (sample.phase_us(phase) - upper[phase]).max(0.0)
+        })
+    })
+}
+fn native_median_cost(
+    samples: &[BatchMeasurement],
+    cost: impl Fn(&BatchMeasurement) -> f64,
+) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut values: Vec<_> = samples.iter().map(cost).collect();
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        (values[mid - 1] + values[mid]) / 2.0
+    } else {
+        values[mid]
+    }
+}
+fn trusted_phase_intervals(result: &Value, parent_ns: u64) -> Result<[u64; 3], String> {
+    let phases: [u64; 3] = serde_json::from_value(result["phases_ns"].clone())
+        .map_err(|_| "invalid trusted phase intervals".to_owned())?;
+    let excluded = phases
+        .iter()
+        .try_fold(0u64, |sum, value| sum.checked_add(*value))
+        .ok_or("trusted phase interval overflow")?;
+    let worker_ns = result["total_ns"]
+        .as_u64()
+        .ok_or("missing worker wall interval")?;
+    if excluded > worker_ns || worker_ns > parent_ns {
+        return Err("trusted phase intervals exceed observed parent wall".to_owned());
+    }
+    Ok(phases)
+}
 fn sample_batch(
     worker: &mut Worker,
     index: usize,
     batch: usize,
     expected: &[Value],
     deadline: Instant,
-) -> Result<(f64, f64), String> {
-    let start = Instant::now();
+    phased: bool,
+) -> Result<BatchMeasurement, String> {
+    if expected.is_empty() {
+        return Err("empty measured batch".to_owned());
+    }
+    let work_start = Instant::now();
     worker.request(
         json!({"op":"prepare","index":index,"batch":batch,"count":expected.len()}),
         deadline,
     )?;
-    let result = worker.request(json!({"op":"sample","index":index,"batch":batch}), deadline)?;
-    if result["hashes"].as_array().unwrap() != expected {
-        let call = result["hashes"]
-            .as_array()
-            .unwrap()
+    // One RPC covers the whole prepared batch, not one round trip per call.
+    let parent_start = Instant::now();
+    let request = if phased {
+        json!({"op":"native_sample","index":index,"batch":batch,"count":expected.len()})
+    } else {
+        json!({"op":"sample","index":index,"batch":batch})
+    };
+    let timing = worker.request(request, deadline)?;
+    let rpc_ns = parent_start
+        .elapsed()
+        .as_nanos()
+        .try_into()
+        .map_err(|_| "parent interval overflow")?;
+    let body_us = timing["us"]
+        .as_f64()
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .ok_or("invalid sample body interval")?;
+    let phases_ns = if phased {
+        trusted_phase_intervals(&timing, rpc_ns)?
+    } else {
+        [0; 3]
+    };
+    // Native replies carry timing metadata only. Hash transfer/parsing is untimed.
+    let result = if phased {
+        worker.request(
+            json!({"op":"batch_result","count":expected.len()}),
+            deadline,
+        )?
+    } else {
+        timing
+    };
+    let hashes = result["hashes"]
+        .as_array()
+        .ok_or("missing measured outcomes")?;
+    if hashes != expected {
+        let call = hashes
             .iter()
             .zip(expected)
             .position(|(a, b)| a != b)
@@ -2171,10 +2983,14 @@ fn sample_batch(
             "timed output/error/mock-call mismatch{mutation} at batch {batch}, size index {index}, call {call}"
         ));
     }
-    Ok((
-        result["us"].as_f64().unwrap(),
-        start.elapsed().as_secs_f64() * 1e6 / expected.len() as f64,
-    ))
+    let measured = BatchMeasurement {
+        body_us,
+        work_wall_us: work_start.elapsed().as_secs_f64() * 1e6 / expected.len() as f64,
+        rpc_ns,
+        calls: expected.len(),
+        phases_ns,
+    };
+    Ok(measured)
 }
 
 /// Reject overlap before creating a workdir or copying a repository. Resolve
@@ -3095,6 +3911,197 @@ fn copy_tree(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_parent_walls_charge_extra_candidate_phase_work() {
+        let original = BatchMeasurement {
+            body_us: 60.0,
+            work_wall_us: 100.0,
+            rpc_ns: 100_000,
+            calls: 1,
+            phases_ns: [10_000, 20_000, 10_000],
+        };
+        let upper = std::array::from_fn(|phase| original.phase_us(phase));
+        assert_eq!(original.parent_wall_us(&upper), 60.0);
+        for phase in 0..3 {
+            let mut candidate = BatchMeasurement {
+                body_us: 10.0,
+                rpc_ns: 110_000,
+                ..original
+            };
+            candidate.phases_ns[phase] += 60_000;
+            // Subtracting all candidate overhead would falsely report 10us.
+            assert_eq!(candidate.parent_wall_us(&upper), 70.0);
+            let timing = |median_us| Timing {
+                samples: 128,
+                size: 1000,
+                median_us,
+                confidence_us: ConfidenceRange {
+                    lower: median_us,
+                    upper: median_us,
+                },
+            };
+            let baseline = [timing(original.parent_wall_us(&upper))];
+            let measured = Evaluation {
+                id: "candidate".into(),
+                passed: true,
+                timings: vec![timing(candidate.parent_wall_us(&upper))],
+            };
+            assert!(!native_wall_qualifies(
+                &baseline,
+                &measured,
+                crate::manifest::Thresholds::default(),
+                Mode::Precise
+            ));
+        }
+    }
+    #[test]
+    fn native_phase_caps_use_the_original_distribution_and_charge_both_sides() {
+        let original: Vec<_> = (10..18)
+            .map(|value| {
+                let calls = if value % 2 == 0 { 1 } else { 2 };
+                let phases_ns =
+                    [value * 1000, value * 2000, value * 3000].map(|ns| ns * calls as u64);
+                BatchMeasurement {
+                    body_us: 10.0,
+                    work_wall_us: 200.0,
+                    rpc_ns: 10_000 * calls as u64 + phases_ns.iter().sum::<u64>(),
+                    calls,
+                    phases_ns,
+                }
+            })
+            .collect();
+        let upper = native_phase_upper_bounds(&original).unwrap();
+        assert_eq!(upper, [17.0, 34.0, 51.0]);
+        // Higher than one paired observation, but inside the original interval.
+        let candidate = BatchMeasurement {
+            body_us: 10.0,
+            work_wall_us: 82.0,
+            rpc_ns: 82_000,
+            calls: 1,
+            phases_ns: [12_000, 24_000, 36_000],
+        };
+        assert_eq!(candidate.parent_wall_us(&upper), 10.0);
+        assert_eq!(candidate.excess_trusted_phase_us(&upper), 0.0);
+        // Above the shared bound remains charged even to an original outlier.
+        let outlier = BatchMeasurement {
+            phases_ns: [30_000, 60_000, 90_000],
+            rpc_ns: 190_000,
+            ..candidate
+        };
+        assert_eq!(outlier.parent_wall_us(&upper), 88.0);
+        assert_eq!(outlier.excess_trusted_phase_us(&upper), 78.0);
+        assert_eq!(
+            native_phase_excess_medians(&[outlier], &upper),
+            [13.0, 26.0, 39.0]
+        );
+        assert_eq!(
+            native_phase_excess_medians(&[candidate, outlier], &upper),
+            [6.5, 13.0, 19.5]
+        );
+        assert_eq!(native_excess_median(&[candidate, outlier], &upper), 39.0);
+        let native = vec![vec![original], vec![vec![candidate]]];
+        let mut parent = vec![vec![vec![]]; 2];
+        refresh_native_parent_size(&native, &mut parent, 0);
+        assert!(parent[0][0].iter().all(|value| *value == 10.0));
+        assert_eq!(parent[1][0], vec![10.0]);
+        assert!(native_phase_upper_bounds(&native[0][0][..2]).is_none());
+    }
+    #[test]
+    fn native_phase_intervals_are_bounded_by_both_observers() {
+        let valid = json!({"phases_ns":[10,20,30],"total_ns":80});
+        assert_eq!(trusted_phase_intervals(&valid, 100).unwrap(), [10, 20, 30]);
+        for invalid in [
+            json!({"phases_ns":[10,20,30],"total_ns":59}),
+            json!({"phases_ns":[10,20,30],"total_ns":101}),
+            json!({"phases_ns":[10,20],"total_ns":80}),
+            json!({"phases_ns":[u64::MAX,1,0],"total_ns":u64::MAX}),
+        ] {
+            assert!(trusted_phase_intervals(&invalid, 100).is_err());
+        }
+    }
+    #[test]
+    fn primary_active_check_reserve_and_exhaustion_reason() {
+        use std::time::Duration;
+        let primary = [
+            Duration::from_millis(100),
+            Duration::from_millis(900),
+            Duration::from_millis(300),
+        ];
+        assert_eq!(
+            super::post_check_reserve(&primary, &[true, false, true]),
+            Duration::from_millis(600)
+        );
+        assert_eq!(
+            super::post_check_reserve(&primary, &[false, false, false]),
+            Duration::from_millis(100)
+        );
+        let reason = super::checks_budget_reason(true).unwrap();
+        assert!(reason.contains("correctness checks consumed the budget"));
+        assert!(reason.contains("calibration and sampling never started"));
+        assert_eq!(super::checks_budget_reason(false), None);
+    }
+
+    #[test]
+    fn python_startup_budget_is_distinct_from_correctness_budget() {
+        assert_eq!(
+            super::pre_sampling_budget_reason(false, true),
+            Some("quick budget exhausted during interpreter startup; use precise")
+        );
+        assert_eq!(
+            super::pre_sampling_budget_reason(true, true),
+            Some("quick budget exhausted during interpreter startup; use precise")
+        );
+        assert_eq!(super::pre_sampling_budget_reason(false, false), None);
+        assert_eq!(
+            super::pre_sampling_budget_reason(true, false),
+            Some(super::CHECKS_EXHAUSTED)
+        );
+    }
+
+    // End-to-end positive counterpart: tests/python.rs normal-size precise wins.
+    #[test]
+    fn native_selection_requires_independent_parent_wall_gain() {
+        let timing = |value| Timing {
+            samples: 128,
+            size: 1000,
+            median_us: value,
+            confidence_us: ConfidenceRange {
+                lower: value,
+                upper: value,
+            },
+        };
+        let baseline = vec![timing(100.0)];
+        let mut candidate = Evaluation {
+            id: "candidate".into(),
+            passed: true,
+            timings: vec![timing(50.0)],
+        };
+        let thresholds = crate::manifest::Thresholds::default();
+        assert_eq!(
+            selection::select(
+                &baseline,
+                std::slice::from_ref(&candidate),
+                thresholds,
+                Mode::Precise
+            )
+            .winner,
+            "candidate"
+        );
+        candidate.timings = vec![timing(125.0)];
+        assert!(!native_wall_qualifies(
+            &[timing(120.0)],
+            &candidate,
+            thresholds,
+            Mode::Precise
+        ));
+        candidate.timings = vec![timing(70.0)];
+        assert!(native_wall_qualifies(
+            &[timing(120.0)],
+            &candidate,
+            thresholds,
+            Mode::Precise
+        ));
+    }
     #[test]
     fn specific_post_timing_failure_precedes_budget_label() {
         let reason =

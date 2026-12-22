@@ -103,3 +103,28 @@ class CiSkipPolicy(unittest.TestCase):
                     self.assertIn('SKIP', branch, str(path.relative_to(runner.ROOT)))
                     self.assertIn('eprintln!', branch, str(path.relative_to(runner.ROOT)))
         self.assertGreater(guards, 0)
+
+
+class TimingArtifactSelection(unittest.TestCase):
+    @staticmethod
+    def artifact(path='build/release/snail', opt='3', debug=False, kind='bin'):
+        import json
+        return json.dumps({'reason':'compiler-artifact', 'target':{'name':'snail','kind':[kind]},
+            'profile':{'test':False,'opt_level':opt,'debug_assertions':debug}, 'executable':path})
+
+    def test_uses_the_fresh_release_binary_artifact(self):
+        text=self.artifact(kind='lib')+'\n'+self.artifact(opt='2',debug=True)+'\n'+self.artifact()
+        self.assertEqual(runner.timing_binary_artifact(text),'build/release/snail')
+
+    def test_refuses_a_debug_binary_without_a_release_artifact(self):
+        with self.assertRaises(ValueError):
+            runner.timing_binary_artifact(self.artifact(opt='2',debug=True))
+
+    def test_missing_or_ambiguous_release_artifacts_are_errors(self):
+        for text in ('',self.artifact()+'\n'+self.artifact('other/release/snail')):
+            with self.assertRaises(ValueError):
+                runner.timing_binary_artifact(text)
+
+    def test_malformed_artifact_output_has_no_path_fallback(self):
+        with self.assertRaises(ValueError):
+            runner.timing_binary_artifact('not a Cargo artifact')

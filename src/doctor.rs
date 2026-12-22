@@ -47,6 +47,26 @@ pub fn run_with_repo(
     no_usage: bool,
     repo: Option<&Path>,
 ) -> Result<(), Error> {
+    run_with_interpreter(
+        workdir,
+        pg_url,
+        allow_remote,
+        json_output,
+        no_usage,
+        repo,
+        None,
+    )
+}
+
+pub fn run_with_interpreter(
+    workdir: Option<&Path>,
+    pg_url: Option<&str>,
+    allow_remote: bool,
+    json_output: bool,
+    no_usage: bool,
+    repo: Option<&Path>,
+    interpreter: Option<&Path>,
+) -> Result<(), Error> {
     let temporary = if workdir.is_none() {
         let base = std::env::temp_dir();
         let path = (0..100)
@@ -60,7 +80,7 @@ pub fn run_with_repo(
     let root = workdir.unwrap_or_else(|| &temporary.as_ref().unwrap().0);
     let workspace = crate::report::Workspace::create(root);
     let mut checks = Vec::new();
-    if let Some(repo) = repo {
+    if let Some(repo) = repo.filter(|_| interpreter.is_none()) {
         match crate::packages::declared(repo)
             .and_then(|names| crate::packages::presence(repo, &names))
         {
@@ -106,51 +126,73 @@ pub fn run_with_repo(
         writable,
         "temporary workdir write and cleanup",
     ));
-    let node = crate::execution::find_node();
-    let probe = workspace
-        .as_ref()
-        .ok()
-        .and_then(|w| crate::execution::doctor_node(w.root()).ok());
-    let node_ok = probe.as_ref().is_some_and(|v| {
-        v["version"]
-            .as_str()
-            .and_then(|s| {
-                s.trim_start_matches('v')
-                    .split('.')
-                    .next()?
-                    .parse::<u32>()
-                    .ok()
-            })
-            .is_some_and(|n| n >= 24)
-            && v["release"] == "node"
-            && v["source"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("https://nodejs.org/"))
-    });
-    if let Err(error) = node {
+    if let Some(interpreter) = interpreter {
+        #[cfg(snail_python_native)]
+        let result = crate::python::doctor::check(interpreter, root);
+        #[cfg(not(snail_python_native))]
+        let result: Result<(), Error> = {
+            let _ = interpreter;
+            Err(Error::new(
+                ExitCode::RuntimeUnavailable,
+                "this build has no native Python adapter",
+            ))
+        };
+
         checks.push(Check {
-            check: "node",
-            status: "failed",
-            detail: error.to_string(),
-        });
-        checks.push(Check {
-            check: "sandbox",
-            status: "skipped",
-            detail: "node not found".into(),
+            check: "python_worker",
+            status: if result.is_ok() { "ok" } else { "failed" },
+            detail: result.err().map_or_else(
+                || "selected Python worker startup and fixed control".into(),
+                |error| error.to_string(),
+            ),
         });
     } else {
-        checks.push(check(
-            "node",
-            node_ok,
-            "official Node 24+ compatible startup (no provenance attestation)",
-        ));
-        checks.push(check(
-            "sandbox",
-            probe
-                .as_ref()
-                .is_some_and(|v| v["permission"] == false && v["network_denied"] == true),
-            "Seatbelt startup, filesystem permission and network denial",
-        ));
+        let node = crate::execution::find_node();
+        let probe = workspace
+            .as_ref()
+            .ok()
+            .and_then(|w| crate::execution::doctor_node(w.root()).ok());
+        let node_ok = probe.as_ref().is_some_and(|v| {
+            v["version"]
+                .as_str()
+                .and_then(|s| {
+                    s.trim_start_matches('v')
+                        .split('.')
+                        .next()?
+                        .parse::<u32>()
+                        .ok()
+                })
+                .is_some_and(|n| n >= 24)
+                && v["release"] == "node"
+                && v["source"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("https://nodejs.org/"))
+        });
+        if let Err(error) = node {
+            checks.push(Check {
+                check: "node",
+                status: "failed",
+                detail: error.to_string(),
+            });
+            checks.push(Check {
+                check: "sandbox",
+                status: "skipped",
+                detail: "node not found".into(),
+            });
+        } else {
+            checks.push(check(
+                "node",
+                node_ok,
+                "official Node 24+ compatible startup (no provenance attestation)",
+            ));
+            checks.push(check(
+                "sandbox",
+                probe
+                    .as_ref()
+                    .is_some_and(|v| v["permission"] == false && v["network_denied"] == true),
+                "Seatbelt startup, filesystem permission and network denial",
+            ));
+        }
     }
     checks.push(check(
         "cache_permissions",
@@ -203,6 +245,11 @@ pub fn run_with_repo(
         }
     }
     if checks
+        .iter()
+        .any(|c| c.check == "python_worker" && c.status == "failed")
+    {
+        Err(Error::new(ExitCode::CheckFailed, "doctor check failed"))
+    } else if checks
         .iter()
         .any(|c| c.check == "postgres_reach" && c.status == "ok")
         && checks

@@ -2,11 +2,11 @@
 
 ## What snail is
 
-snail is a local CLI that selects a correct, faster TS/JS function or PostgreSQL
+snail is a local CLI that selects a correct, faster TS/JS or Python function, or PostgreSQL
 query from supplied candidates using a JSON manifest, generated correctness
 checks and measured timings. It is one Rust binary with no runtime installs,
 downloads, telemetry or updates. macOS only today for the complete TS/JS workflow,
-with the official nodejs.org Node 24+ build; PostgreSQL is optional (the SQL-only
+with the official nodejs.org Node 24+ build for TS/JS; Python has a separate native CPython requirement; PostgreSQL is optional (the SQL-only
 workflow also runs on Linux). See the quick start below.
 
 **v1.2.0:** strict manifest v1, workdir-only atomic reports and hash/timing cache,
@@ -15,6 +15,14 @@ checks/timing, doctor/init/source-range adoption, installed-package allowlists,
 deterministic known-fix proposals,
 exploratory quick mode and adaptive precise timing. Candidates must pass every
 correctness check, every timed output check and post-timing checks before selection.
+
+## Python execution
+
+The development tree includes a native Python function backend for explicitly
+selected macOS shared 64-bit release GIL CPython 3.12. Runtime, source-range,
+package, resource, measurement and build restrictions are described in the
+[Python guide](docs/python.md). Python CLI integration is in progress; no release
+or final gate is implied.
 
 ## Query counts for ORM tests
 
@@ -116,7 +124,7 @@ see the [type grammar](docs/manifest.md#type-description-grammar).
 - [Public examples](examples/README.md)
 - [Supplemental real input sets and patch output](docs/workloads-and-patches.md)
 - [Read-only relative source imports](docs/relative-imports.md)
-- [Proposed Python/SQLite design (not implemented)](docs/design-python-sqlite.md)
+- [Approved Python/SQLite design proposal](docs/design-python-sqlite.md)
 - [Agent guide](docs/agent-guide.md)
 - [Manifest/schema, examples, selection rule](docs/manifest.md)
 - [Execution, sandbox, tests, equality, timing, repository checks, limitations](docs/execution.md)
@@ -158,7 +166,8 @@ wall times and keeps logs under `target/test-groups/`. `cargo test --locked
 Known-fix proposals are enabled by default (`--known-fixes off` disables them).
 They receive no trust and must pass exactly the same checks as supplied candidates.
 
-Cached timing may order/prune work, but never alone selects a winner: any reused
+For native Python, timing reuse is disabled and `--cache-timings` is ignored.
+For other supported execution paths, cached timing may order/prune work, but never alone selects a winner: any reused
 comparison needs a short fresh alternating confirmation at the largest size,
 inside the same budget and with unchanged gain floors. Reports distinguish
 `timings: measured`, `cached (confirmed)` and `cached (unconfirmed, not selected)`.

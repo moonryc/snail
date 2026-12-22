@@ -125,6 +125,22 @@ def ci_skip_errors(target, text, allowed):
         errors.append("UNAPPROVED SKIP " + target + ": uncaptured diagnostic; use captured eprintln")
     return errors
 
+def timing_binary_artifact(text):
+    """Select the exact production CLI emitted by this release build, never a guessed path."""
+    paths = []
+    for line in text.splitlines():
+        item = json.loads(line)
+        profile = item.get("profile", {})
+        target = item.get("target", {})
+        if (item.get("reason") == "compiler-artifact" and target.get("name") == "snail"
+                and "bin" in target.get("kind", []) and profile.get("test") is False
+                and profile.get("opt_level") == "3" and profile.get("debug_assertions") is False
+                and item.get("executable")):
+            paths.append(item["executable"])
+    if len(paths) != 1:
+        raise ValueError("expected exactly one release CLI artifact for native timing contracts")
+    return paths[0]
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--group", help="only this Cargo test target (development)")
@@ -178,6 +194,18 @@ def main():
             artifacts.append((target, executable, tests))
     if not artifacts:
         raise SystemExit("no test targets discovered")
+    if any(target == "python" for target, _, _ in artifacts):
+        release = subprocess.run(["cargo", "build", "--release", "--locked", "--offline",
+                                  "--bin", "snail", "--message-format=json"], capture_output=True, text=True)
+        if release.returncode:
+            print(release.stderr)
+            return release.returncode
+        try:
+            os.environ["SNAIL_TEST_TIMING_BINARY"] = timing_binary_artifact(release.stdout)
+        except ValueError as error:
+            print("ERROR: " + str(error))
+            return 1
+        print("Native timing contracts: fresh release CLI; other contracts: dev/test CLI", flush=True)
     setup = time.monotonic() - started
     logdir = ROOT / "target" / "test-groups"
     logdir.mkdir(parents=True, exist_ok=True)

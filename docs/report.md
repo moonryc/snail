@@ -71,6 +71,18 @@ in a successful report with original retention if needed.
 - `original_measurements` and each candidate's `measurements`:
   - `timings_per_size`: actual `{size, samples, median_us, confidence_us:{lower,upper}}`.
     Empty/partial means no complete eligible timing set, never fabricated data.
+  - `native_gain_floor` (optional): a local diagnostic for native parent-clock
+    evidence at `size`, with `parent_noise_us`, `excess_trusted_phase_us`, and
+    `minimum_confirmable_body_gain_us`. The noise is the observed baseline
+    median-to-lower-bound plus candidate upper-bound-to-median uncertainty. The
+    estimate combines that uncertainty with the applicable parent gain floors
+    and the measured excess trusted-phase cost per call. `excess_by_phase_us`
+    separates charged median `guards`, `encoding`, and `finalization` costs
+    (the latter includes private GC and retained-value rehash). These separate
+    medians need not sum to the aggregate excess median. It describes these
+    observed intervals and costs, not a guarantee that another body improvement
+    can be confirmed. It is not a qualification or replacement for one: both
+    independent body-clock and parent-clock qualification rules are unchanged.
   - `confidence_level`: actual fixed-n IID order-statistic coverage (minimum
     across reported sizes), e.g. **0.75** at 3 samples and **0.9921875** at 8.
     Precise deciding intervals require at least 8 fresh samples and at least 95%

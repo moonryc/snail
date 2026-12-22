@@ -85,7 +85,7 @@ fn malformed_manifests_have_fixed_codes_and_no_stdout() {
 fn unknown_language_and_candidate_ui_are_unsupported() {
     let parent = tempfile::tempdir().unwrap();
     let mut manifest: Value = serde_json::from_str(FULL).unwrap();
-    manifest["language"] = json!("python");
+    manifest["language"] = json!("other");
     assert_error(
         &run(parent.path(), &["--workdir", "work"], &manifest.to_string()),
         4,

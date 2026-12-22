@@ -8,12 +8,55 @@ permissions:
 jobs:
   rust:
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     env:
       SNAIL_CI: '1'
       SNAIL_TEST_PRETTIER_PACKAGE: ${{ github.workspace }}/tests/tools/node_modules/prettier
     steps:
       - uses: actions/checkout@v4
+      # CPython 3.12.16 is a source-only security release on macOS.
+      - name: Cache the selected CPython shared SDK
+        id: python-sdk
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/snail-python-sdk
+          key: cpython-3.12.16-shared-no-openssl-v4-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageOS }}
+      - name: Build the selected CPython shared SDK
+        if: steps.python-sdk.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 --output Python-3.12.16.tgz https://www.python.org/ftp/python/3.12.16/Python-3.12.16.tgz
+          echo '710c3e75dac8b2f258d9cd0f76e5c4c2e9175fac9e249c98901552f7cf33b7dd  Python-3.12.16.tgz' | shasum -a 256 -c -
+          tar -xzf Python-3.12.16.tgz
+          cd Python-3.12.16
+          # Network modules are not supported; avoid ambient OpenSSL headers.
+          py_cv_module__ssl=n/a py_cv_module__hashlib=n/a ./configure --prefix="$RUNNER_TEMP/snail-python-sdk" --enable-shared --without-ensurepip --disable-test-modules
+          make -j3
+          make altinstall
+      - name: Verify and select the release shared CPython SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          python_path="$RUNNER_TEMP/snail-python-sdk/bin/python3.12"
+          "$python_path" -I -S -B - "$python_path" <<'PY'
+          import hashlib, importlib.util, os, struct, sys, sysconfig
+          assert importlib.util.find_spec('_ssl') is None
+          assert importlib.util.find_spec('_hashlib') is None
+          assert hashlib.sha256(b'').hexdigest() == 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+          assert sys.implementation.name == 'cpython' and sys.version_info[:3] == (3, 12, 16)
+          assert not any(sysconfig.get_config_var(name) for name in ('Py_DEBUG', 'Py_GIL_DISABLED', 'Py_TRACE_REFS'))
+          assert struct.calcsize('P') == 8
+          assert os.path.realpath(sys.executable) == os.path.realpath(sys.argv[1]), 'select the CPython binary directly'
+          assert sysconfig.get_config_var('Py_ENABLE_SHARED') and not sysconfig.get_config_var('PYTHONFRAMEWORK')
+          assert os.path.isfile(os.path.join(sysconfig.get_path('include'), 'Python.h'))
+          libdir, name = (sysconfig.get_config_var(k) for k in ('LIBDIR', 'LDLIBRARY'))
+          candidates = ([os.path.join(libdir, name)] if libdir and name else []) + [os.path.join(sys.base_prefix, 'Python')]
+          assert any(os.path.isfile(path) for path in candidates), 'shared libpython is not discoverable'
+          PY
+          echo "SNAIL_BUILD_PYTHON=$python_path" >> "$GITHUB_ENV"
+          echo "SNAIL_TEST_PYTHON=$python_path" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -54,6 +97,20 @@ jobs:
       - run: cargo fmt --check
       - run: cargo build --locked --offline
       - run: cargo clippy --locked --offline --all-targets -- -D warnings
+      - name: Verify Python native and integration contracts are discovered
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --offline --lib --test python --test python_dependencies --test python_tools -- --list > "$RUNNER_TEMP/python-tests.txt"
+          for test in \
+            'python::tests::selected_shared_python_metadata_and_pure_declaration' \
+            'python::native::tests::native_bridge_contracts' \
+            'python::inputs::tests::json_literals_preserve_precision_order_absence_and_scalar_kinds' \
+            'post_call_arguments_are_part_of_python_outcomes' \
+            'distribution_and_import_names_resolve_in_the_selected_environment' \
+            'init_python_emits_explicit_schema_and_selected_interpreter'; do
+            grep -Fx "$test: test" "$RUNNER_TEMP/python-tests.txt"
+          done
       - run: python3 scripts/test.py
       - name: Stop owned macOS PostgreSQL fixtures
         if: always()
@@ -71,7 +128,7 @@ jobs:
         with:
           name: rust-test-logs
           path: target/test-groups/*.log
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 7
   postgres:
     runs-on: ubuntu-latest

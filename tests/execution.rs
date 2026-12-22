@@ -71,7 +71,7 @@ fn failed(report: &Value, index: usize) {
 #[test]
 fn numeric_edge_cases_reject_negative_zero_and_nan_rewrites() {
     let dir = tempfile::tempdir().unwrap();
-    let input = manifest(
+    let mut input = manifest(
         "function f(x) { return x; }",
         &[
             "function f(x) { return x === 0 ? 0 : x; }",
@@ -80,6 +80,7 @@ fn numeric_edge_cases_reject_negative_zero_and_nan_rewrites() {
         ],
         json!([{"type":"number"}]),
     );
+    input["inputs"]["cases"] = json!([{"args":[1]},{"args":[1.0]},{"args":[-0.0]}]);
     let (_, report) = run(dir.path(), &input);
     failed(&report, 0);
     failed(&report, 1);

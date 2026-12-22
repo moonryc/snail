@@ -17,7 +17,11 @@ runs explicitly allowlisted isolated correctness-only tests as six parallel
 processes, then runs timing-verdict and real-DB groups serially. Unknown new tests
 default to serial. Every discovered test must appear in passed/failed/ignored
 counts; a missing result, nonzero process or mismatch fails the gate. No retries
-or discarded failures. Per-group logs: `target/test-groups/`. Development:
+or discarded failures. The root crate uses optimization level 2 in dev/test,
+with debug assertions and overflow checks explicitly enabled: native timing
+contracts must measure a representative verifier rather than unoptimized
+canonical-encoding overhead. Dependency profiles remain unchanged.
+Per-group logs: `target/test-groups/`. Development:
 `python3 scripts/test.py --group cache`. Plain `cargo test --locked --offline`
 remains supported and executes the same tests.
 
@@ -94,10 +98,23 @@ post-checks: imported numbers are correctly discarded, but the report must still
 say cached/unconfirmed, not measured. It failed before the metadata fix (0.01 s)
 and passes afterward. The original correctness failure reason remains intact.
 
+Native timing contracts use the production release CLI. The full runner (also
+`python3 scripts/test.py --group python`) builds it offline and selects its exact
+Cargo JSON executable artifact, never a guessed or stale path. Direct Cargo runs
+of `tests/python.rs` need `SNAIL_TEST_TIMING_BINARY` set to that freshly built
+release executable. Only the four precise timing contracts use it; all other
+contracts retain the optimized dev/test CLI and assertion/overflow guards.
+The default-size gating positive requires at least a twofold body win, complete
+body/parent samples and both post-checks. A roughly 25% body improvement is a
+non-gating diagnostic: overlapping parent intervals must still refuse it.
+
 ## 8. New test type log
 
 | Date | Type / file | Wall time | Slowest step | Lesson |
 |---|---|---|---|---|
+| 2026-12-22 | Combined runtime inventory identity and startup-budget classification, `src/python/isolation.rs`, `src/execution.rs`; related `tests/python_dependencies.rs` | Red missing APIs: 2.98 s, no tests executed; green units 2/2 under 0.01 s each plus 28.50/0.48 s compile; dependency file 4/4 in 23.62 s plus 36.13 s compile | Related dependency target compilation 36.13 s | Require metadata's canonical paths and expected hashes to be present in the inventory; check all bytes freshly once per validation pass, with SDK checks last before loading. Distinguish interpreter startup from correctness-budget exhaustion; keep fixed budgets and guarded profiles. |
+| 2026-12-22 | Exact release artifact selection, `tests/test_test_runner.py`, `scripts/test.py`, `tests/python.rs` | Red 24 contracts/four errors 0.31 s; green 24/24 0.33 s | Fixture-free CLI subprocesses and process startup | Select the exact fresh Cargo release binary artifact; reject debug/missing/ambiguous/malformed artifacts. Only native timing contracts use it; other contracts retain guarded opt2 builds. |
+| 2026-12-22 | Native phase lifetime, distribution caps and gain diagnostic, `src/execution.rs`, `src/python/native.rs`, `src/report.rs`, `tests/python.rs` | Native/protocol/report contracts 8/8: 7.98 s body plus 5.73 s compile; default-size positive 0/1: 59.437 s external wall | Unoptimized canonical encoding and retained-argument rehash at 100k values | Release results/tracebacks inside the measured snapshot phase before private GC. Use the original phase upper order-statistic bound for every variant, not positive-only paired differences. Expose residual uncertainty without lowering the gain floors or trusting the body clock alone. |
 | 2026-12-21 | Additive workload sets, `src/workload.rs`, `tests/workload.rs` | schema + TS/JS 5/5 in 32.21 s; SQL 1/1 in 2.04 s; library 129/129 in 1.34 s | Independent precise TS/JS sets | Require one shared qualifier across generated inputs and all real sets; cover every real case equally in timed batches, preserve fresh inputs and typed SQL binds, and report each set independently. |
 | 2026-12-21 | Snapshot-checked unified patch contracts, `src/patch.rs`, `tests/patch.rs` | unit 4/4 in 0.06 s; CLI 4/4 in 8.06 s | Precise positive winner and apply check | Apply the emitted zero-context diff with ordinary Git, verify export/class context and unchanged surrounding lines, and refuse any changed file snapshot, even outside the measured range. |
 | 2026-12-21 | Method context in nested template expressions and unresolved original names, `src/source_lex.rs`, `tests/code_file.rs`, `tests/execution.rs`, `tests/fixtures/method-context/` | units 0.39 s; source suite 5.81 s; execution suite 68.81 s; focused unresolved-name checks 1.24 s and 0.94 s | Existing execution timeout contracts | Literal text stays protected; interpolation identifiers, escaped names and Unicode whitespace are inspected. ReferenceError metadata persists across checked sampling calls and worker disposal. |
@@ -462,3 +479,250 @@ contracts. Setup/build took 17.254 s and parallel isolated groups 31.415 s.
 The slowest group was execution (45 tests, 157.956 s); all 22 review regressions
 passed in 76.103 s. Formatting, warning-denying all-target clippy and
 locked/offline build passed; disposable PostgreSQL fixtures were stopped.
+
+## Python correctness and admission contracts
+
+`tests/python.rs` covers post-call arguments, return/input aliasing, equivalent
+mutation controls, deferred finalizers and trace/profile registration. These are
+functional contracts, not containment probes. Set `SNAIL_TEST_PYTHON` to an
+explicit user-provisioned shared CPython 3.12 interpreter. The first argument
+contract fails against the pre-Python schema: 0.70 s test body after 43.95 s cold
+compilation, with the expected unrecognized `python` field.
+
+`python::tests` checks selected-environment metadata and declaration-only source
+analysis: four contracts passed in 4.01 s (12.48 s compilation). Submitted code is
+parsed, never executed, by this metadata subprocess. Method checks preserve
+multiline string content and reject used receivers or multi-method ranges.
+
+Source adaptation now independently compares the measured AST with the original
+selection, normalizing only the agreed receiver/decorator context. The initial
+formatted-string contract failed (5/6 passed, 4.32 s); protecting formatted-string
+token spans makes all six declaration contracts pass in 4.27 s.
+
+The native bridge has an isolated-child unit contract for exact values and
+aliases, equivalent mutation, state/callback refusals, resource failures, and
+private full-GC revalidation of an earlier argument graph. Its initial seven
+fixtures pass (one Rust contract, 25.98 s; compile 6.94 s). Child startup and
+selected-runtime inventory checks dominate this contract. The GC fixture is
+internal and independently exercises the guard; manifest admission still refuses
+its finalizer/default constructs. No candidate can enable this fixture, and no
+candidate invokes GC. Execution manifests remain disabled until the isolated
+worker and selection integration are complete.
+
+The related declaration/native set passes **7/7** in 29.42 s (compile 2.46 s).
+A focused exception-class contract then failed in 3.59 s: identity admission must
+not invoke a custom metaclass hash. Comparing strongly pinned class pointers
+fixes it. The expanded native contract passes all ten isolated fixtures in
+36.38 s (compile 3.05 s), including private trace/profile function/object state
+changes that do not alter the public getter's `None` result. No state is reset
+and no timing is retained after a violation.
+
+The positive isolated-function contract installs deny-default Seatbelt and an
+inherited-or-lower CPU limit before Python source initialization. It runs normal
+container/numeric/Unicode work, loads the six pinned standard-library native
+extensions, and completes private GC/argument checks. The eleven-fixture native
+set passes in 5.62 s (compile 10.49 s); the focused isolated import control passes
+in 0.73 s (compile 1.50 s). Runtime reads are exact files and directory entries,
+not an environment/site-packages prefix grant. SHA-256 is optimized in the
+development profile so unchanged worker deadlines include identity validation;
+no request, shared wall, test timeout, sampling or calibration limit changed.
+
+Literal-input representation contracts (`src/json_input.rs`) verify dictionary
+insertion order, exact wide integers, distinct integer/float and signed-zero
+values, legacy configuration canonicalization, and refusal of reserved JSON
+metadata fields. Changed tests: 3/3, <0.01 s (compile10.31 s). Related library
+contracts:145/145,6.14 s (compile0.31 s). Python literals are preserved while
+configuration keys remain canonical. Builds/tests remain locked and offline;
+ordering support requires the dependencies recorded in the lockfile to be cached.
+
+Native literal materialization (`src/python/inputs.rs`, `src/python/native.rs`)
+keeps integer/float kinds, dictionary order, null versus absent optional fields,
+and UTF-16 surrogate data. Exact Unicode storage is converted directly in the
+native adapter without registered codec callbacks. Literal contracts:2/2 in
+<0.01 s (compile4.67 s); related Python library contracts:9/9 in5.65 s.
+The extended native value control passed1/1 in0.59 s (compile2.75 s), including
+lone-surrogate/astral string bytes and typed ordered-dictionary materialization.
+
+Native input-policy conformance (`src/python/input_policy.rs`) compares bounded
+neutral case descriptions with the existing input generator, reusing its source
+rather than a second reference implementation. It covers edge/seeded/coverage
+and fresh batches, integer/float mapping, nullable/optional fields, Unicode field
+ordering, patterns/samples, nested scaling and finite unique-key domains.
+The reference runtime is a test dependency only. The native generator has no
+runtime dependency on it. A failing-before scaled-batch optional-field mismatch
+was fixed by selecting freshness witnesses only for unscaled inputs, as required
+by the common policy. Changed tests:2/2 in0.19 s (compile5.38 s); related Python
+library contracts:11/11 in5.79 s (compile0.09 s). No timing claims.
+
+JSON feature compatibility: `src/cache.rs`, `src/json_input.rs`, `src/sql.rs`
+and `tests/execution.rs` retain legacy manifest/cache identities, floating-point
+parsing/serialization, JS negative-zero/NaN outcomes, and typed SQL wire-row
+fingerprints. A cache-reference contract failed before explicit recursive key
+sorting. Cache contexts, package graph/workload hashes and check digests now
+canonicalize keys explicitly; report metadata does too. Number normalization
+uses typed legacy deserialization exactly once; canonical key sorting never
+reparses decimal digits. The floating-point contract includes boundary values,
+integer/float distinctions and non-finite report serialization.
+
+Changed contracts: cache1/1,0.01 s (compile3.51 s); JSON4/4,<0.01 s
+(compile0.10 s); SQL1/1,<0.01 s (compile0.08 s); JS1/1,3.63 s
+(compile7.88 s). Related library152/152,6.01 s (compile0.10 s), no ignored
+contracts. SQL equality here is a wire-format unit contract, not a database
+transaction claim. These are correctness checks, not performance measurements.
+
+Reserved JSON field refusals name the decoded offending key and retain exit4;
+`json_input::tests::reserved_metadata_keys_are_refused_not_reinterpreted`1/1,
+<0.01 s (compile1.62 s). The input-limits guide documents both keys and the
+string-value control.
+
+Private timezone control accepts only the two declared correctness zones and
+uses the captured native callable, with interpreter-state checks around sealed
+switches. Native value control1/1,0.50 s (compile4.17 s); related Python11/11,
+5.64 s (compile3.80 s). This validates the bridge controls, not an end-to-end
+native worker protocol run.
+
+Execution preparation is separated from the shared scheduler. JavaScript still
+uses the same harness, bounds, source adaptation, package resolution, formatter,
+policies and timing loop. Numeric edge control1/1,3.59 s (compile5.42 s);
+recursive relative-source control1/1,4.55 s (compile0.36 s); contextual-range
+control1/1,5.19 s (compile0.62 s). These are related correctness
+checks, not new timing claims or a native execution proof.
+
+Python AST admission records static import requests and the exact unused receiver
+prefix, including inert annotations, immutable defaults and the delimiter.
+The regression requires those facts rather than merely a receiver name.
+Focused1/1,0.23 s (compile3.80 s); related admission7/7,0.32 s
+(compile0.09 s). CLI contract invocations use a shared serial guard.
+
+Selected-environment identity contracts require the chosen executable to resolve
+to the interpreter reported by the metadata probe. Launchers are refused with a
+direct-executable diagnostic. A provisioned venv fixture checks optional spacing,
+last-value-wins configuration, selected-prefix retention and stale configuration
+refusal. Focused1/1,0.66 s and1/1,0.44 s; related metadata/admission9/9,
+0.73 s. Compilation1.74 s,0.09 s,0.10 s. Configuration identity hashes exact
+UTF-8 bytes, including newline spelling; the bound is64 KiB of bytes.
+
+Optional Python interpreter settings have a dedicated strict type. Cache context
+includes them only when present. The independent historical cache/hash reference
+remains unchanged:1/1,0.01 s (compile4.00 s). Related manifest contracts18/18,
+0.05 s (compile0.10 s). Source-based relative interpreter paths are rebased to the
+manifest directory without rewriting its raw identity material.
+
+Native execution preparation shares the existing scheduler and authenticated
+framing. Separate correctness workers use two fixed hash seeds, while timing
+uses one fixed seed. Native function and parent batch-wall measurements have
+independent selection evidence under the same confidence and gain predicates.
+The parent-wall seam was first tested with its guard removed: an adapter-clock
+winner with slower parent walls was incorrectly accepted. The regression now
+passes1/1,<0.01 s (compile2.65 s); cache contracts3/3 and selection24/24,<0.01 s
+(compile0.10/0.08 s). Related JS numeric CLI control1/1,3.64 s (compile6.56 s).
+Native stored body summaries never replace fresh parent-wall evidence. Reports
+leave the native heap cap null rather than promising a hard RSS quota.
+
+Python CLI contracts6/6,63.17 s (compile0.10 s); related native bridge1/1,
+6.38 s covering12 isolated fixtures; manifest18/18,0.05 s. The CLI report
+fixture stays inside its workdir. The timezone contract checks both the process
+TZ value and CPython's effective UTC offset before/after sealing, rather than
+merely accepting a successful API return. It first failed0/1,0.50 s; after the
+private timezone-import and C success-convention fix it passed1/1,0.49 s
+(compile1.83 s). Only the pinned C timezone operation can resolve its existing
+private time module; this does not admit an extra candidate import. The first
+post-call mutation CLI proof passed1/1,6.39 s (compile2.15 s).
+
+Selected-environment native prefix contract first failed0/1,0.63 s: the
+interpreter used the base prefix despite selected-environment metadata. Explicit
+prefix/base-prefix/executable fields, without overriding them with a base home,
+now pass1/1,0.62 s (compile1.58 s). The same initializer has a bounded snapshot
+search-path interface for dependency preparation. Actual native GC thresholds,
+frozen count, recursion limit, switch interval and OS thread count are reported
+and validated across variants and correctness hash seeds; normal GC must start
+enabled. The missing-settings CLI assertion failed0/1,6.45 s; after wiring it
+passed1/1,6.45 s (compile5.15 s). Related native1/1,6.66 s now covers13 isolated
+fixtures (compile4.42 s); metadata/admission9/9,0.79 s (compile0.09 s).
+Changed Python CLI file6/6,62.93 s (compile0.10 s); related JS numeric CLI
+control1/1,3.59 s (compile0.37 s). No timeout, calibration or limit changes.
+
+Additive-set qualification now preserves native parent-wall evidence and hashes
+the full Python runtime/settings context across sets. A pure body-only-winner
+counterexample failed before the fix (0/1,0.01 s). Changed workload units2/2,
+0.01 s (compile2.49 s); related selection24/24,<0.01 s (compile0.10 s), and
+fixture-free workload contracts5/5,55.49 s (compile3.53 s). The slowest related
+step is the existing serial precise multi-set winner contract. No timing of new
+submitted code in the pure regression, and no selection-floor change.
+
+Pinned native/builtin imports: the ordinary import/from-import CLI control
+failed0/1,1.34 s before admission, then exposed an overly narrow file-only
+inventory assumption1.30 s. Record builtin module names alongside shared-library
+identity; the reviewed APIs may be builtin or separately pinned extensions.
+Source-backed dependencies remain refused until snapshot admission. The sys
+from-import policy now matches attribute admission: its static unknown-name
+counterexample failed0/1,0.24 s (compile2.93 s) with the guard removed, and the
+guard was restored before the green run. Metadata/admission9/9,0.78 s
+(compile1.35 s), followed by the changed Python CLI file7/7,68.47 s
+(compile3.71 s). The slowest step is CLI check/sampling across seven serial cases.
+
+Related native bridge after builtin inventory admission:1/1 across the existing
+thirteen isolated fixtures,7.05 s (compile0.09 s). New
+`tests/python_dependencies.rs` supplies ordinary offline distribution/import-root
+mapping and source-stdlib correctness controls. Before graph admission:0/2,
+2.26 s (compile0.43 s); both refusals name the missing mapping/graph. The slowest
+step is selected-interpreter discovery and isolated CLI startup. No install,
+containment fixture, resource-limit change or performance assertion is involved.
+
+Dependency source discovery is AST-only. Its dispatcher-removal counterexample
+failed0/1 in0.19 s (compile4.94 s); restored metadata/admission passed10/10 in
+3.10 s. Changed offline dependency CLI contracts now pass2/2 in12.67 s
+(compile2.15 s), no ignored/skipped tests. Startup keeps the full, already-pinned
+bootstrap codec package instead of shadowing it with a partial snapshot. Installed
+sources/resources use bounded owned snapshots, and source imports remain guarded.
+
+Python dependency outcomes retain exception class ownership as well as qualified
+names. The module-name-removal counterexample falsely admitted the wrong candidate
+and failed0/1 in6.98 s (compile2.74 s); restored controls pass4/4 in25.66 s
+(compile2.50 s). Matching package exceptions remain comparable. Class metadata
+and bases are pinned without attribute hooks; resource-error subclasses cannot
+qualify. Use the3.12 type-dictionary API for managed static builtin types.
+Original source/runtime hashes are checked before result emission. Its no-op
+counterexample failed0/1 in<0.01 s (compile3.08 s); restored1/1 in0.01 s.
+Runtime inventory keys are canonical, while selected-environment identity retains
+its explicit configuration paths. Related checks: metadata10/10,3.09 s; native
+bridge13 fixtures in1/1,7.11 s; CLI7/7,71.96 s; restored owner proof1/1,6.87 s.
+All counts exclude filtered tests and contain no ignored/skipped cases. Startup
+and isolated CLI execution remain the dominant steps; no timing-policy changes.
+
+Python source ranges use the selected interpreter's independent AST/token parser.
+Changed source-range contracts3/3,2.81 s (compile1.33 s); the native method-range
+CLI contract1/1,6.95 s (compile4.39 s). Method/default receiver restoration is
+proved against the measured declaration AST, including literal contents. The
+line-prefixing counterexample was rejected for changing string constants and
+failed0/1 in0.45 s. The initial unsupported range path failed0/3 in0.01 s
+(compile3.23 s); the fixture's interpreter must serialize as a path, not OsString.
+Related source-range tests5/5,2.80 s; declaration tests10/10,3.07 s; Python CLI
+8/8,78.20 s. Only structural import requests are permitted during range proof;
+execution independently admits each dependency against the selected environment.
+
+Python local-tool contracts4/4,3.48 s (compile9.82 s): explicit interpreter,
+AST-only annotated-range scaffolding, and fixed-control worker readiness. Init
+infers schemas only from inert string annotations; untyped or ambiguous inputs
+need an explicitly authored schema. Doctor's metadata discovery stays in its
+bounded parent, and the isolated child reads a bounded owned plan without a
+metadata grandchild. Related tools4/4,3.44 s; patch6/6,0.59 s; init signature1/1;
+metadata10/10,3.36 s; all-target warnings-denied clippy passed. Python patch
+restoration passed1/1,0.47 s; bypassing method context failed0/1,0.31 s.
+
+UTF-8 source declarations: red0/1,0.18 s; green1/1,0.36 s. A conflicting
+encoding cookie is refused for selected source and dependencies; UTF-8 cookies
+and BOMs retain literal values. Related metadata11/11,3.52 s, source ranges5/5,
+2.76 s, dependency4/4,25.54 s, tools4/4,2.84 s and patch6/6,0.51 s passed;
+clippy was corrected to use expect_err in the new contract and passed1.30 s.
+A Unicode line separator inside a string is not a physical source line:
+method round-trip red0/1,0.31 s; green1/1,1.33 s (compile1.35 s).
+Clean-checkout offline portability checks exposed worker-only dead code when the
+native adapter is absent; capability-gating fixed it without suppressing warnings.
+All-target no-SDK clippy passed3.03 s; selected-SDK offline build passed18.57 s.
+
+Monitoring admission/alias contracts: red0/1,0.24 s; green1/1,0.72 s (compile2.63 s).
+A trusted state-only fixture reserves one monitoring tool without installing a
+callback: bypassing registry validation gives red0/1,0.50 s; the guard restores
+green1/1,0.53 s. The report fingerprints all six tool IDs/event masks. Existing
+GC contracts are unchanged. All-target clippy passed4.42 s.

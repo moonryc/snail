@@ -73,6 +73,8 @@ pub struct InputSetReport {
     pub module_graph_hash: Option<String>,
     pub detected_node: Option<String>,
     pub detected_postgres: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub python_context_hash: Option<String>,
 }
 #[derive(Serialize)]
 pub struct SetCandidate {
@@ -105,21 +107,32 @@ impl InputSetReport {
                 .iter()
                 .enumerate()
                 .map(|(index, c)| {
-                    let evaluation = Evaluation {
-                        id: c.id.to_owned(),
-                        passed: matches!(c.status, "passed" | "winner")
-                            && c.measurements.post_timing_checks_passed
-                            && report.original_measurements.post_timing_checks_passed,
-                        timings: c.measurements.timings_per_size.clone(),
-                    };
-                    let qualified = selection::select(
+                    let passed = matches!(c.status, "passed" | "winner")
+                        && c.measurements.post_timing_checks_passed
+                        && report.original_measurements.post_timing_checks_passed;
+                    let qualifies =
+                        |baseline: &[selection::Timing], timings: &[selection::Timing]| {
+                            selection::select(
+                                baseline,
+                                &[Evaluation {
+                                    id: c.id.to_owned(),
+                                    passed,
+                                    timings: timings.to_vec(),
+                                }],
+                                thresholds,
+                                mode,
+                            )
+                            .winner
+                                == c.id
+                        };
+                    let qualified = qualifies(
                         &report.original_measurements.timings_per_size,
-                        &[evaluation],
-                        thresholds,
-                        mode,
-                    )
-                    .winner
-                        == c.id;
+                        &c.measurements.timings_per_size,
+                    ) && (report.python.is_none()
+                        || qualifies(
+                            &report.original_measurements.parent_wall_timings_per_size,
+                            &c.measurements.parent_wall_timings_per_size,
+                        ));
                     SetCandidate {
                         id: c.id.to_owned(),
                         code_hash: c
@@ -138,12 +151,22 @@ impl InputSetReport {
             module_graph_hash: report.packages.module_graph_hash.clone(),
             detected_node: report.runtime_versions.detected_node.clone(),
             detected_postgres: report.runtime_versions.detected_postgres.clone(),
+            python_context_hash: report.python.as_ref().map(|info| {
+                format!(
+                    "{:x}",
+                    Sha256::digest(
+                        crate::json_input::canonical(info, true)
+                            .expect("serializable Python context")
+                    )
+                )
+            }),
         }
     }
     fn same_context(&self, other: &Self) -> bool {
         self.module_graph_hash == other.module_graph_hash
             && self.detected_node == other.detected_node
             && self.detected_postgres == other.detected_postgres
+            && self.python_context_hash == other.python_context_hash
     }
 }
 
@@ -168,8 +191,9 @@ fn activate(base: &ParsedManifest, workload: &Workload) -> Result<ParsedManifest
     parsed.hash = format!(
         "{:x}",
         Sha256::digest(
-            serde_json::to_vec(
-                &serde_json::json!({"generated_manifest":base.hash,"workload":workload})
+            crate::json_input::canonical(
+                &serde_json::json!({"generated_manifest":base.hash,"workload":workload}),
+                base.manifest.language == "python"
             )
             .unwrap()
         )
@@ -331,6 +355,52 @@ pub fn evaluate_cached<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_input_sets_preserve_parent_wall_and_runtime_qualification() {
+        use crate::selection::{ConfidenceRange, Timing};
+        let parsed=crate::manifest::parse(br#"{"version":1,"language":"js","original":{"code":"function f(){return 0}","entry":"f"},"candidates":[{"id":"alternative","code":"function f(){return 0}","source":"agent"}],"inputs":{"cases":[{"args":[]}]}}"#).unwrap();
+        let mut report = Report::step1(&parsed, Mode::Precise);
+        let timing = |value| Timing {
+            samples: 128,
+            size: 1000,
+            median_us: value,
+            confidence_us: ConfidenceRange {
+                lower: value,
+                upper: value,
+            },
+        };
+        report.python = Some(serde_json::json!({"runtime":"first"}));
+        report.original_measurements.post_timing_checks_passed = true;
+        report.original_measurements.timings_per_size = vec![timing(100.0)];
+        report.original_measurements.parent_wall_timings_per_size = vec![timing(120.0)];
+        report.candidates[0].status = "passed";
+        report.candidates[0].measurements.post_timing_checks_passed = true;
+        report.candidates[0].measurements.timings_per_size = vec![timing(50.0)];
+        report.candidates[0]
+            .measurements
+            .parent_wall_timings_per_size = vec![timing(125.0)];
+        let hashes = vec!["declaration".into()];
+        let capture = |report: &Report<'_>| {
+            InputSetReport::capture(
+                "generated",
+                "generated",
+                None,
+                report,
+                parsed.manifest.thresholds,
+                Mode::Precise,
+                &hashes,
+            )
+        };
+        assert!(!capture(&report).candidates[0].qualified);
+        report.candidates[0]
+            .measurements
+            .parent_wall_timings_per_size = vec![timing(70.0)];
+        let first = capture(&report);
+        assert!(first.candidates[0].qualified);
+        assert!(first.same_context(&capture(&report)));
+        report.python = Some(serde_json::json!({"runtime":"second"}));
+        assert!(!first.same_context(&capture(&report)));
+    }
     #[test]
     fn every_batch_is_an_equal_weight_complete_cycle() {
         let cases: Vec<_> = (0..7)

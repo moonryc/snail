@@ -1,7 +1,7 @@
 # snail
 Run snail if it is on PATH, or `./target/release/snail` after `cargo build --release --locked --offline`.
 It checks agent-supplied function rewrites and selects faster correct code from a JSON manifest on stdin.
-It supports TS/JS snippets and isolated PostgreSQL queries, not React/JSX/TSX.
+It supports TS/JS snippets, pure Python functions with an explicit shared interpreter, and isolated PostgreSQL queries, not React/JSX/TSX.
 Command: `snail --workdir <workdir> --mode quick < manifest.json` (see rule 1 for where `<workdir>` must be).
 Stdout is selected code only, or the unchanged original. Retaining the original is not a correctness certificate.
 Reports go to `<workdir>/report.json`; `--report nested/result.json` is relative to workdir and must stay inside it.
@@ -30,3 +30,28 @@ More: [exit codes](exit-codes.md), [execution and limits](execution.md), [report
 
 ## When to use
 Run snail on performance-sensitive TS/JS/SQL you write or change: loops over large data, large or frequent queries, and code a review flagged as slow. Also run it when the owner asks for speed. Skip it for other code.
+
+## Input limits
+
+Python requires a direct, 64-bit shared release GIL-enabled CPython 3.12
+interpreter on macOS. Symlinks and provisioned virtual environments retain their
+selected environment; forwarding launchers are refused with a diagnostic asking
+for the interpreter executable directly.
+
+Python timings are always freshly sampled. Stored function-body summaries are
+not reused as native selection evidence: the existing gain floors must also be
+confirmed independently by parent-measured batch walls. Both timing sets are
+reported separately. Trusted phase costs use the original's per-size upper
+interval bound, not positive-only differences between individual samples. Tiny
+body gains can remain below the residual IPC/measurement noise. Inspect
+`measurements.native_gain_floor.minimum_confirmable_body_gain_us` for the local
+estimate; target gains clearly above it without lowering the 10%/1 µs floors.
+This is descriptive, not authorization or a guarantee. Python's quick budget is
+8 seconds; mandatory checks can exhaust it before calibration. Use precise mode
+for meaningful winner contracts.
+
+The object keys `$serde_json::private::Number` and
+`$serde_json::private::RawValue` are reserved JSON representation metadata.
+Inputs containing either key are refused with exit4 and an error naming the
+key, rather than interpreting a data object as a scalar. This applies to all
+languages; the same text inside a string value is allowed.

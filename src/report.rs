@@ -28,6 +28,8 @@ pub struct Report<'a> {
     pub candidates: Vec<CandidateReport<'a>>,
     pub known_fixes: Vec<crate::known_fixes::RuleReport>,
     pub runtime_versions: RuntimeVersions<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub python: Option<serde_json::Value>,
     pub original_measurements: Measurements,
     pub execution: Option<ExecutionDetails>,
     pub packages: crate::packages::Provenance,
@@ -58,6 +60,10 @@ pub struct Measurements {
     pub cache_confirmation: Option<CacheConfirmation>,
     pub check_digest: Option<String>,
     pub timings_per_size: Vec<Timing>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parent_wall_timings_per_size: Vec<Timing>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_gain_floor: Option<NativeGainFloor>,
     pub confidence_level: Option<f64>,
     pub edge_cases_passed: Option<u64>,
     pub edge_cases_failed: Vec<String>,
@@ -65,6 +71,88 @@ pub struct Measurements {
     pub sampling_status: Option<String>,
     pub timed_calls_checked: u64,
     pub post_timing_checks_passed: bool,
+}
+
+/// A local, descriptive estimate; it does not qualify or predict a winner.
+#[derive(Clone, Debug, Serialize)]
+pub struct NativeGainFloor {
+    pub size: u64,
+    pub parent_noise_us: f64,
+    pub excess_trusted_phase_us: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excess_by_phase_us: Option<NativePhaseExcess>,
+    pub minimum_confirmable_body_gain_us: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NativePhaseExcess {
+    pub guards: f64,
+    pub encoding: f64,
+    pub finalization: f64,
+}
+
+impl NativeGainFloor {
+    pub(crate) fn with_phase_excess(mut self, phases: [f64; 3]) -> Option<Self> {
+        if phases
+            .iter()
+            .any(|value| !value.is_finite() || *value < 0.0)
+        {
+            return None;
+        }
+        self.excess_by_phase_us = Some(NativePhaseExcess {
+            guards: phases[0],
+            encoding: phases[1],
+            finalization: phases[2],
+        });
+        Some(self)
+    }
+
+    pub(crate) fn new(
+        base: &Timing,
+        candidate: &Timing,
+        thresholds: crate::manifest::Thresholds,
+        mode: Mode,
+        excess_trusted_phase_us: f64,
+    ) -> Option<Self> {
+        let valid = |timing: &Timing| {
+            timing.size > 0
+                && timing.samples >= crate::selection::minimum_samples(mode)
+                && timing.median_us.is_finite()
+                && timing.median_us > 0.0
+                && timing.confidence_us.lower.is_finite()
+                && timing.confidence_us.upper.is_finite()
+                && timing.confidence_us.lower >= 0.0
+                && timing.confidence_us.lower <= timing.median_us
+                && timing.median_us <= timing.confidence_us.upper
+        };
+        if !valid(base)
+            || !valid(candidate)
+            || base.size != candidate.size
+            || !thresholds.is_valid()
+            || !excess_trusted_phase_us.is_finite()
+            || excess_trusted_phase_us < 0.0
+        {
+            return None;
+        }
+        let noise = (base.median_us - base.confidence_us.lower)
+            + (candidate.confidence_us.upper - candidate.median_us);
+        let relative = thresholds.min_relative_gain;
+        let absolute = thresholds.min_absolute_gain_us;
+        let required_parent_gain = (base.median_us * relative)
+            .max(absolute)
+            .max(noise + (base.confidence_us.lower * relative).max(absolute));
+        let minimum_body_gain = required_parent_gain + excess_trusted_phase_us;
+        if !noise.is_finite() || !minimum_body_gain.is_finite() {
+            return None;
+        }
+        Some(Self {
+            size: base.size,
+            parent_noise_us: noise,
+            excess_trusted_phase_us,
+            excess_by_phase_us: None,
+            minimum_confirmable_body_gain_us: minimum_body_gain,
+        })
+    }
 }
 
 /// Fresh, alternating measurements, separate from the imported summaries.
@@ -154,6 +242,13 @@ pub struct RuntimeVersions<'a> {
 }
 
 impl<'a> Report<'a> {
+    pub fn validate_runtime_sources(&self) -> Result<(), Error> {
+        #[cfg(snail_python_native)]
+        if let Some(info) = &self.python {
+            crate::python::dependencies::verify_originals(info)?;
+        }
+        Ok(())
+    }
     pub(crate) fn refresh_timing_sources(&mut self, cache: &crate::cache::Session) {
         for (offset, c) in self.candidates.iter_mut().enumerate() {
             c.timings = if !cache.hit(offset + 1) {
@@ -252,6 +347,7 @@ impl<'a> Report<'a> {
             execution: None,
             packages: parsed.resolved_packages.provenance.clone(),
             postgres: None,
+            python: None,
         }
     }
 }
@@ -259,7 +355,7 @@ impl<'a> Report<'a> {
 #[derive(Serialize)]
 pub struct ExecutionDetails {
     pub sandbox: &'static str,
-    pub heap_limit_mib: u64,
+    pub heap_limit_mib: Option<u64>,
     pub request_timeout_ms: u64,
     pub budget_ms: u64,
     pub total_wall_ms: f64,
@@ -479,6 +575,9 @@ impl Workspace {
         }
         bound(&mut value);
         value["report_path"] = serde_json::json!(destination_path);
+        // Keep report-object order canonical without reordering literal enum
+        // dictionaries. Legacy inputs were normalized before evaluation.
+        crate::json_input::sort_keys(&mut value, true);
         let mut bytes = serde_json::to_vec_pretty(&value)
             .map_err(|e| Error::internal("cannot serialize report", e))?;
         bytes.push(b'\n');
@@ -548,6 +647,103 @@ impl Drop for TemporaryReport {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_gain_floor_is_an_optional_local_estimate() {
+        use crate::selection::{ConfidenceRange, Timing};
+        let timing = |size, samples, median_us, lower, upper| Timing {
+            size,
+            samples,
+            median_us,
+            confidence_us: ConfidenceRange { lower, upper },
+        };
+        let base = timing(1000, 8, 100.0, 95.0, 105.0);
+        let candidate = timing(1000, 8, 70.0, 65.0, 76.0);
+        let thresholds = crate::manifest::Thresholds::default();
+        let estimate =
+            super::NativeGainFloor::new(&base, &candidate, thresholds, crate::Mode::Precise, 3.0)
+                .unwrap();
+        for invalid in [
+            [f64::NAN, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, f64::INFINITY],
+        ] {
+            assert!(estimate.clone().with_phase_excess(invalid).is_none());
+        }
+        let estimate = estimate.with_phase_excess([0.5, 1.0, 1.5]).unwrap();
+        assert_eq!(estimate.parent_noise_us, 11.0);
+        assert_eq!(estimate.minimum_confirmable_body_gain_us, 23.5);
+        let value = serde_json::to_value(&estimate).unwrap();
+        assert_eq!(value["size"], 1000);
+        assert_eq!(value["excess_trusted_phase_us"], 3.0);
+        assert_eq!(value["excess_by_phase_us"]["finalization"], 1.5);
+        assert!(
+            serde_json::to_value(super::Measurements::default())
+                .unwrap()
+                .get("native_gain_floor")
+                .is_none()
+        );
+        for extra in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                super::NativeGainFloor::new(
+                    &base,
+                    &candidate,
+                    thresholds,
+                    crate::Mode::Precise,
+                    extra
+                )
+                .is_none()
+            );
+        }
+        for bad in [
+            timing(0, 8, 70.0, 65.0, 76.0),
+            timing(1001, 8, 70.0, 65.0, 76.0),
+            timing(1000, 7, 70.0, 65.0, 76.0),
+            timing(1000, 8, f64::NAN, 65.0, 76.0),
+            timing(1000, 8, 70.0, 71.0, 76.0),
+            timing(1000, 8, 70.0, -1.0, 76.0),
+            timing(1000, 8, 70.0, 65.0, f64::INFINITY),
+        ] {
+            assert!(
+                super::NativeGainFloor::new(&base, &bad, thresholds, crate::Mode::Precise, 3.0)
+                    .is_none()
+            );
+        }
+        let quick = timing(1000, 3, 70.0, 65.0, 76.0);
+        assert!(
+            super::NativeGainFloor::new(&base, &quick, thresholds, crate::Mode::Quick, 3.0)
+                .is_some()
+        );
+        let too_few = timing(1000, 2, 70.0, 65.0, 76.0);
+        assert!(
+            super::NativeGainFloor::new(&base, &too_few, thresholds, crate::Mode::Quick, 3.0)
+                .is_none()
+        );
+        let invalid_thresholds = crate::manifest::Thresholds {
+            min_relative_gain: f64::NAN,
+            ..thresholds
+        };
+        assert!(
+            super::NativeGainFloor::new(
+                &base,
+                &candidate,
+                invalid_thresholds,
+                crate::Mode::Precise,
+                3.0
+            )
+            .is_none()
+        );
+        let extreme = timing(1000, 8, f64::MAX, 0.0, f64::MAX);
+        assert!(
+            super::NativeGainFloor::new(
+                &extreme,
+                &extreme,
+                thresholds,
+                crate::Mode::Precise,
+                f64::MAX
+            )
+            .is_none()
+        );
+    }
     use super::*;
 
     #[test]

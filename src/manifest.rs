@@ -13,6 +13,7 @@ pub struct Manifest {
     #[serde(default)]
     pub known_fixes: crate::known_fixes::Options,
     pub postgres: Option<crate::sql::PostgresOptions>,
+    pub python: Option<crate::python::Options>,
     pub version: u32,
     pub language: String,
     pub runtime: Option<Runtime>,
@@ -332,26 +333,37 @@ pub fn parse(input: &[u8]) -> Result<ParsedManifest, Error> {
 }
 
 pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedManifest, Error> {
-    let mut value: Value =
-        serde_json::from_slice(input).map_err(|e| Error::invalid(format!("invalid JSON: {e}")))?;
+    let mut value = crate::json_input::parse(input)?;
     let code_files = crate::code_file::resolve(&mut value, base)?;
-    let manifest: Manifest = serde_json::from_value(value.clone())
+    let mut manifest: Manifest = serde_json::from_value(value.clone())
         .map_err(|e| Error::invalid(format!("invalid manifest: {e}")))?;
     manifest.validate()?;
-    // serde_json's default Map sorts keys recursively. No preserve_order feature.
-    // Hash explicit input fields, not defaults added by deserialization.
+    if let Some(python) = &mut manifest.python
+        && python.interpreter.is_relative()
+        && python.interpreter.components().count() > 1
+    {
+        let directory = if base.is_absolute() {
+            base.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| Error::internal("resolve manifest directory", e))?
+                .join(base)
+        };
+        python.interpreter = directory.join(&python.interpreter);
+    }
+    // Hash explicit fields, not defaults added by deserialization. Configuration
+    // is canonical; Python literal dictionary order is part of the input.
     let hash_value = if code_files.is_empty() {
         value.clone()
     } else {
         serde_json::json!({"manifest":value,"code_files":code_files})
     };
-    let canonical = serde_json::to_vec(&hash_value)
-        .map_err(|e| Error::internal("cannot canonicalize manifest", e))?;
+    let canonical = crate::json_input::canonical(&hash_value, manifest.language == "python")?;
     let generator_fields = serde_json::json!({"original":value["original"],"inputs":value["inputs"],"mocks":value.get("mocks").cloned().unwrap_or(serde_json::json!([]))});
-    let generator_hash = Sha256::digest(
-        serde_json::to_vec(&generator_fields)
-            .map_err(|e| Error::internal("cannot derive generator seed", e))?,
-    );
+    let generator_hash = Sha256::digest(crate::json_input::canonical(
+        &generator_fields,
+        manifest.language == "python",
+    )?);
     let generation_seed = manifest
         .inputs
         .seed
@@ -371,6 +383,14 @@ pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedMan
 impl Manifest {
     pub fn validate(&self) -> Result<(), Error> {
         crate::workload::validate(&self.workload)?;
+        if let Some(python) = &self.python {
+            if self.language != "python" {
+                return Err(Error::invalid("python options require language:python"));
+            }
+            if python.interpreter.as_os_str().is_empty() {
+                return Err(Error::invalid("python.interpreter must not be empty"));
+            }
+        }
         crate::readonly_links::validate_paths(&self.link_readonly)?;
         if self.language == "sql" && !self.link_readonly.is_empty() {
             return Err(Error::invalid(
@@ -454,11 +474,28 @@ impl Manifest {
         if self.version != 1 {
             return Err(Error::invalid("manifest version must be 1"));
         }
-        if !matches!(self.language.as_str(), "ts" | "js" | "sql") {
+        if !matches!(self.language.as_str(), "ts" | "js" | "sql" | "python") {
             return Err(Error::new(
                 ExitCode::Unsupported,
-                "language not supported in v1 (expected ts, js, or sql)",
+                "language not supported in v1 (expected ts, js, sql, or python)",
             ));
+        }
+        if self.language == "python" {
+            if self.python.is_none() {
+                return Err(Error::invalid(
+                    "language:python requires python.interpreter",
+                ));
+            }
+            if self.postgres.is_some() {
+                return Err(Error::invalid("postgres options require language:sql"));
+            }
+            if !self.mocks.is_empty() || !self.imports.is_empty() || !self.link_readonly.is_empty()
+            {
+                return Err(Error::new(
+                    ExitCode::Unsupported,
+                    "Python does not support JS mocks, virtual imports, or dependency links",
+                ));
+            }
         }
         if !self.thresholds.is_valid() {
             return Err(Error::invalid(
@@ -476,9 +513,11 @@ impl Manifest {
                 return Err(Error::invalid("SQL original must not specify entry"));
             }
         } else if !self.original.entry.as_deref().is_some_and(is_identifier) {
-            return Err(Error::invalid(
-                "ts/js original.entry must be a simple function identifier",
-            ));
+            return Err(Error::invalid(if self.language == "python" {
+                "Python original.entry must be a simple function identifier"
+            } else {
+                "ts/js original.entry must be a simple function identifier"
+            }));
         }
         if let Some(runtime) = &self.runtime {
             if runtime.node.as_ref().is_some_and(|s| s.trim().is_empty())
@@ -489,7 +528,8 @@ impl Manifest {
             {
                 return Err(Error::invalid("runtime version must not be empty"));
             }
-            if (self.language == "sql" && runtime.node.is_some())
+            if (self.language == "python" && runtime.node.is_some())
+                || (self.language == "sql" && runtime.node.is_some())
                 || (self.language != "sql" && runtime.postgres.is_some())
             {
                 return Err(Error::invalid("runtime does not match language"));
@@ -553,7 +593,7 @@ impl Manifest {
         if code.trim().is_empty() {
             return Err(Error::invalid("code must not be empty"));
         }
-        if self.language != "sql" && looks_like_ui(code) {
+        if matches!(self.language.as_str(), "ts" | "js") && looks_like_ui(code) {
             return Err(Error::new(
                 ExitCode::Unsupported,
                 "React/JSX/TSX UI code is not supported in v1",
