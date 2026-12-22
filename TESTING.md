@@ -509,3 +509,11 @@ in 0.73 s (compile 1.50 s). Runtime reads are exact files and directory entries,
 not an environment/site-packages prefix grant. SHA-256 is optimized in the
 development profile so unchanged worker deadlines include identity validation;
 no request, shared wall, test timeout, sampling or calibration limit changed.
+
+Literal-input representation contracts (`src/json_input.rs`) verify dictionary
+insertion order, exact wide integers, distinct integer/float and signed-zero
+values, legacy configuration canonicalization, and refusal of reserved JSON
+metadata fields. Changed tests: 3/3, <0.01 s (compile10.31 s). Related library
+contracts:145/145,6.14 s (compile0.31 s). Python literals are preserved while
+configuration keys remain canonical. Builds/tests remain locked and offline;
+ordering support requires the dependencies recorded in the lockfile to be cached.

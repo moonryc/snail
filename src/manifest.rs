@@ -332,26 +332,24 @@ pub fn parse(input: &[u8]) -> Result<ParsedManifest, Error> {
 }
 
 pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedManifest, Error> {
-    let mut value: Value =
-        serde_json::from_slice(input).map_err(|e| Error::invalid(format!("invalid JSON: {e}")))?;
+    let mut value = crate::json_input::parse(input)?;
     let code_files = crate::code_file::resolve(&mut value, base)?;
     let manifest: Manifest = serde_json::from_value(value.clone())
         .map_err(|e| Error::invalid(format!("invalid manifest: {e}")))?;
     manifest.validate()?;
-    // serde_json's default Map sorts keys recursively. No preserve_order feature.
-    // Hash explicit input fields, not defaults added by deserialization.
+    // Hash explicit fields, not defaults added by deserialization. Configuration
+    // is canonical; Python literal dictionary order is part of the input.
     let hash_value = if code_files.is_empty() {
         value.clone()
     } else {
         serde_json::json!({"manifest":value,"code_files":code_files})
     };
-    let canonical = serde_json::to_vec(&hash_value)
-        .map_err(|e| Error::internal("cannot canonicalize manifest", e))?;
+    let canonical = crate::json_input::canonical(&hash_value, manifest.language == "python")?;
     let generator_fields = serde_json::json!({"original":value["original"],"inputs":value["inputs"],"mocks":value.get("mocks").cloned().unwrap_or(serde_json::json!([]))});
-    let generator_hash = Sha256::digest(
-        serde_json::to_vec(&generator_fields)
-            .map_err(|e| Error::internal("cannot derive generator seed", e))?,
-    );
+    let generator_hash = Sha256::digest(crate::json_input::canonical(
+        &generator_fields,
+        manifest.language == "python",
+    )?);
     let generation_seed = manifest
         .inputs
         .seed

@@ -5,6 +5,7 @@ pub mod doctor;
 pub mod error;
 pub mod execution;
 pub mod init;
+mod json_input;
 pub mod known_fixes;
 pub mod manifest;
 pub mod packages;
