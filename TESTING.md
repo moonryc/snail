@@ -525,3 +525,14 @@ native adapter without registered codec callbacks. Literal contracts:2/2 in
 <0.01 s (compile4.67 s); related Python library contracts:9/9 in5.65 s.
 The extended native value control passed1/1 in0.59 s (compile2.75 s), including
 lone-surrogate/astral string bytes and typed ordered-dictionary materialization.
+
+Native input-policy conformance (`src/python/input_policy.rs`) compares bounded
+neutral case descriptions with the existing input generator, reusing its source
+rather than a second reference implementation. It covers edge/seeded/coverage
+and fresh batches, integer/float mapping, nullable/optional fields, Unicode field
+ordering, patterns/samples, nested scaling and finite unique-key domains.
+The reference runtime is a test dependency only. The native generator has no
+runtime dependency on it. A failing-before scaled-batch optional-field mismatch
+was fixed by selecting freshness witnesses only for unscaled inputs, as required
+by the common policy. Changed tests:2/2 in0.19 s (compile5.38 s); related Python
+library contracts:11/11 in5.79 s (compile0.09 s). No timing claims.
