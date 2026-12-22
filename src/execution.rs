@@ -1891,6 +1891,52 @@ pub fn evaluate_cached<'a>(
         .iter()
         .enumerate()
         .all(|(i, w)| w.is_none() || cache.hit(i));
+    // Keep reference hashing out of BOTH measured actors. Otherwise only the
+    // original gets an extra encoder/allocator warm-up before every sample.
+    let mut reference_worker = if native_samples.is_some() && !all_cached && !budget_capped {
+        let reference_start = Instant::now();
+        let reference_root = root.join("reference");
+        fs::create_dir(&reference_root)
+            .map_err(|error| Error::internal(format!("create reference directory: {error}")))?;
+        let mut command = backend.command(
+            0,
+            codes[0]
+                .as_deref()
+                .ok_or_else(|| Error::internal("missing reference declaration"))?,
+            &reference_root,
+            parsed,
+        )?;
+        // Same runtime environment as both timed actors; only the owned plan
+        // file differs. No function warm-up is added to either timed actor.
+        command
+            .current_dir(root)
+            .env("HOME", root)
+            .env("TMPDIR", root);
+        let mut worker = Worker::spawn(command).map_err(unavailable)?;
+        worker.request_cap = request_cap;
+        worker.unresolved_name = Arc::clone(&original_unresolved);
+        let ready = worker.receive(deadline).map_err(unavailable)?;
+        if ready["ready"] != true {
+            return Err(backend.startup_error(&ready));
+        }
+        if Some(&ready["interpreter_settings"])
+            != report
+                .python
+                .as_ref()
+                .and_then(|identity| identity.get("interpreter_settings"))
+        {
+            return Err(Error::new(
+                ExitCode::Unsupported,
+                "Python reference interpreter settings differ",
+            ));
+        }
+        if let Some(details) = &mut report.execution {
+            details.startup_ms += reference_start.elapsed().as_secs_f64() * 1000.0;
+        }
+        Some(worker)
+    } else {
+        None
+    };
     let mut sampling_location = String::new();
     // A shared count starts at the baseline target; the fastest body's work
     // floor can raise it within the slowest wall and input-memory caps.
@@ -1930,7 +1976,8 @@ pub fn evaluate_cached<'a>(
             // The soft cutoff stops new work. Finish admitted protocol exchanges
             // within the unchanged hard deadline, avoiding a late reply poisoning
             // the reserved post-timing checks.
-            let expected = match workers[0].as_mut().ok_or("baseline worker unavailable".to_owned()).and_then(|w| {
+            let oracle = reference_worker.as_mut().or(workers[0].as_mut());
+            let expected = match oracle.ok_or("baseline worker unavailable".to_owned()).and_then(|w| {
                 w.request(json!({"op":"oracle","index":size_index,"batch":round,"count":iterations[size_index]}),deadline)
             }) {
                 Ok(value) => value["hashes"].as_array().unwrap().clone(),
@@ -2341,6 +2388,9 @@ pub fn evaluate_cached<'a>(
                     .post_timing_checks_passed = true;
             }
         }
+    }
+    if let Some(reference) = reference_worker.take() {
+        reference.finish().map_err(unavailable)?;
     }
     let unresolved_name = original_unresolved.load(Ordering::Relaxed);
     // Join the bounded reader after killing the worker, so trailing unsolicited

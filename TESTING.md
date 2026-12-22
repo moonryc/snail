@@ -98,6 +98,16 @@ post-checks: imported numbers are correctly discarded, but the report must still
 say cached/unconfirmed, not measured. It failed before the metadata fix (0.01 s)
 and passes afterward. The original correctness failure reason remains intact.
 
+Native timing contracts use the production release CLI. The full runner (also
+`python3 scripts/test.py --group python`) builds it offline and selects its exact
+Cargo JSON executable artifact, never a guessed or stale path. Direct Cargo runs
+of `tests/python.rs` need `SNAIL_TEST_TIMING_BINARY` set to that freshly built
+release executable. Only the four precise timing contracts use it; all other
+contracts retain the optimized dev/test CLI and assertion/overflow guards.
+The default-size gating positive requires at least a twofold body win, complete
+body/parent samples and both post-checks. A roughly 25% body improvement is a
+non-gating diagnostic: overlapping parent intervals must still refuse it.
+
 ## 8. New test type log
 
 | Date | Type / file | Wall time | Slowest step | Lesson |

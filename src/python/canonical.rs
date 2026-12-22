@@ -12,18 +12,22 @@ fn unsupported(message: &str) -> Error {
 }
 #[derive(Default)]
 pub(crate) struct Anchors {
-    nodes: HashMap<usize, (u64, Object)>,
+    nodes: HashMap<usize, u64>,
+    // Own references in first-encounter order, never randomized table order.
+    // Equal graphs must have the same reference-release traversal.
+    retained: Vec<Object>,
 }
 impl Anchors {
     fn id(&mut self, value: &Object) -> Result<u64, Error> {
-        if let Some((id, _)) = self.nodes.get(&value.identity()) {
+        if let Some(id) = self.nodes.get(&value.identity()) {
             return Ok(*id);
         }
         if self.nodes.len() >= MAX_NODES {
             return Err(unsupported("Python identity graph exceeds its node limit"));
         }
         let id = self.nodes.len() as u64;
-        self.nodes.insert(value.identity(), (id, value.clone()));
+        self.nodes.insert(value.identity(), id);
+        self.retained.push(value.clone());
         Ok(id)
     }
     pub(crate) fn before(args: &Object) -> Result<Self, Error> {
@@ -254,6 +258,16 @@ pub(crate) struct Retained {
     args: Object,
     anchors: Anchors,
     immediate: String,
+}
+#[cfg(test)]
+impl Retained {
+    pub(crate) fn anchors_in_identity_order(&self) -> bool {
+        self.anchors
+            .retained
+            .iter()
+            .enumerate()
+            .all(|(id, value)| self.anchors.nodes.get(&value.identity()) == Some(&(id as u64)))
+    }
 }
 #[derive(Default)]
 pub(crate) struct CheckPhase {

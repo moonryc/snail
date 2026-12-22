@@ -69,6 +69,10 @@ durations by parent request walls. A winner also needs a gain visible in
 parent-measured batch walls, in addition to the normal body-timing and workload
 gain requirements. Inputs are prepared before the parent clock; one request runs
 the entire batch, with immediate per-call state guards and outcome snapshots.
+A separate, identically configured reference worker supplies expected outcomes:
+neither measured actor gets an extra oracle/encoder warm-up. Both actors use the
+same fresh-input calibration rounds. Strong identity references are released in
+first-encounter order, not randomized hash-table order.
 The parent subtracts directly measured Rust monotonic intervals for state guards,
 outcome hashing, and private GC/retained-value rehashing. Invocation results and
 tracebacks are released immediately after the snapshot, inside the hashing phase,
@@ -89,7 +93,8 @@ uncertainty. `measurements.native_gain_floor` reports the observed parent noise,
 charged trusted-phase excess, and an estimated minimum confirmable body gain at
 the deciding size. `excess_by_phase_us` separates median charged guards,
 encoding, and finalization (private GC plus retained-value rehash) costs; its
-separately calculated medians need not sum to the aggregate median. This local diagnostic is not a guarantee or a relaxed floor;
+separately calculated medians need not sum to the aggregate median. This local
+diagnostic is not a guarantee or a relaxed floor;
 both timing sets must still qualify. Prefer meaningful improvements clearly
 above that estimate, and keep the original when independent evidence is absent.
 

@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Confirm Python gains with one prepared-batch parent clock, distribution-capped trusted-phase subtraction, immediate result/traceback release, and untimed result transfer. Charge excess guard/hash/GC work and report the measured confirmable-gain estimate.
+- Confirm Python gains with one prepared-batch parent clock, distribution-capped trusted-phase subtraction, immediate result/traceback release, and untimed result transfer. Use a separate reference worker and deterministic identity-reference release order for symmetric verification. Charge excess guard/hash/GC work and report the measured confirmable-gain estimate with per-phase excess.
+- Keep development/test verification optimized with assertions and overflow checks enabled; run native timing contracts against the freshly built release CLI.
 - Build the CI shared Python SDK without unused OpenSSL modules; retain evidence gracefully when SDK setup fails before tests.
 - Reserve Python post-check time from active primary-seed checks without double-counting the secondary seed; explain quick-budget correctness exhaustion and surrounding import/helper placement.
 

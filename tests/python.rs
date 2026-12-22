@@ -37,7 +37,14 @@ fn run_inputs(original: Value, candidate: &str, mode: &str, inputs: Value) -> (O
     let file = root.path().join("manifest.json");
     let report = root.path().join("run/report.json");
     std::fs::write(&file, serde_json::to_vec(&manifest).unwrap()).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_snail"))
+    let binary = if mode == "precise" {
+        std::env::var_os("SNAIL_TEST_TIMING_BINARY").expect(
+            "native timing contracts need a fresh release CLI; run python3 scripts/test.py --group python",
+        )
+    } else {
+        env!("CARGO_BIN_EXE_snail").into()
+    };
+    let output = Command::new(binary)
         .args(["--mode", mode, "--manifest"])
         .arg(file)
         .arg("--workdir")
@@ -132,9 +139,9 @@ fn clear_python_body_wins_are_selected_at_normal_sizes() {
     );
 }
 #[test]
-fn python_control_is_selected_at_default_sizes() {
+fn clear_python_control_is_selected_at_default_sizes() {
     let (output, report) = run_inputs(
-        json!({"code":"def f(xs):\n    total = 0\n    for index in range(20000):\n        total += index % 3\n    return [value * 2 for value in xs]\n", "entry":"f"}),
+        json!({"code":"def f(xs):\n    total = 0\n    for index in range(200000):\n        total += index % 3\n    return [value * 2 for value in xs]\n", "entry":"f"}),
         "def f(xs):\n    return [value * 2 for value in xs]\n",
         "precise",
         json!({"cases":[{"args":[[1,3,2]]}],"types":[{"type":"array","items":{"type":"number","domain":"integer"}}],"seed":7}),
@@ -151,6 +158,16 @@ fn python_control_is_selected_at_default_sizes() {
         String::from_utf8_lossy(&output.stderr)
     );
     complete_precise_samples(&report, &[10, 1000, 100000]);
+    let baseline = report["original_measurements"]["timings_per_size"][2]["median_us"]
+        .as_f64()
+        .unwrap();
+    let candidate = report["candidates"][0]["measurements"]["timings_per_size"][2]["median_us"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        baseline >= candidate * 2.0,
+        "gating positive must be a clear body win: {report}"
+    );
 }
 #[test]
 fn small_python_body_wins_are_selected_at_normal_sizes() {

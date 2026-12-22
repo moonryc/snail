@@ -984,6 +984,7 @@ mod tests {
                 );
             }
             let (hashes, retained) = prepared.complete(&result).unwrap();
+            assert!(retained.anchors_in_identity_order());
             let kind = result.value.kind().unwrap();
             native.release_invocation().unwrap();
             assert!(unsafe { (native.api.result)(native.state.as_ptr()) }.is_null());
