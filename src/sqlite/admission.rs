@@ -282,7 +282,7 @@ mod tests {
         assert!(analyze("SELECT id, title FROM pages WHERE id > 1", &schema).is_ok());
         assert!(analyze("SELECT title FROM pages ORDER BY id LIMIT 1", &schema).is_err());
         assert!(analyze("SELECT id, title FROM pages ORDER BY title LIMIT 1", &schema).is_err());
-        assert!(analyze("SELECT id, title FROM pages LIMIT 1", &schema).is_err());
+        assert_eq!(analyze("SELECT id, title FROM pages LIMIT 1", &schema).unwrap_err(), "LIMIT/OFFSET requires a proved total outer order");
         assert!(analyze("SELECT id, title FROM pages ORDER BY title", &schema).is_err());
         let mut nullable = schema.clone(); nullable.tables[0].columns[0].non_null = false;
         assert!(analyze(sql, &nullable).is_err());
@@ -299,6 +299,18 @@ mod tests {
     }
 
     #[test]
+    fn composite_key_requires_every_projected_order_term() {
+        let mut facts = schema();
+        facts.tables[0].columns[1].non_null = true;
+        facts.tables[0].unique_keys[0].columns = vec!["id".into(), "title".into()];
+        assert!(analyze("SELECT id, title FROM pages ORDER BY id, title LIMIT 3", &facts).is_ok());
+        assert!(analyze("SELECT id, title FROM pages ORDER BY id LIMIT 3", &facts).is_err());
+        assert!(analyze("SELECT id FROM pages ORDER BY id, title LIMIT 3", &facts).is_err());
+        facts.tables[0].columns[1].non_null = false;
+        assert!(analyze("SELECT id, title FROM pages ORDER BY id, title LIMIT 3", &facts).is_err());
+    }
+
+    #[test]
     fn refuses_unverified_features_and_nondeterminism() {
         let schema = schema();
         for sql in [
@@ -309,6 +321,7 @@ mod tests {
             "WITH q AS (SELECT id FROM pages) SELECT id FROM q", "SELECT id FROM pages; DELETE FROM pages",
             "PRAGMA user_version", "SELECT id FROM pages ORDER BY id LIMIT random()",
         ] { assert!(analyze(sql, &schema).is_err(), "{sql}"); }
+        assert_eq!(analyze("WITH q AS (SELECT id FROM pages) SELECT id FROM q", &schema).unwrap_err(), "CTEs require separately verified scope admission");
         for kind in [TableKind::View, TableKind::Virtual] {
             let mut unsafe_schema = schema.clone(); unsafe_schema.tables[0].kind = kind;
             assert!(analyze("SELECT id FROM pages", &unsafe_schema).is_err());
