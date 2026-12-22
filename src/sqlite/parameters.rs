@@ -25,12 +25,20 @@ pub enum Parameter {
 }
 
 impl ParameterType {
+    /// Validate a parameter grammar even when no case happens to exercise it.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if let Self::Nullable { items } = self
+            && matches!(**items, Self::Nullable { .. })
+        {
+            return Err("nested nullable parameter type");
+        }
+        Ok(())
+    }
+
     pub fn decode(&self, value: &Value) -> Result<Parameter, &'static str> {
+        self.validate()?;
         match self {
             Self::Nullable { items } => {
-                if matches!(**items, Self::Nullable { .. }) {
-                    return Err("nested nullable parameter type");
-                }
                 if value.is_null() {
                     Ok(Parameter::Null)
                 } else {
