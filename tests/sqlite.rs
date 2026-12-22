@@ -282,6 +282,76 @@ fn the_original_order_decides_the_comparison() {
 }
 
 #[test]
+fn a_candidate_cannot_change_the_original_row_bound() {
+    // Every code has exactly 20 rows in this template, so an added LIMIT 20
+    // returns the same rows here and fewer rows on larger data.
+    let ordered = "SELECT id, label FROM items WHERE code + 0 = ? ORDER BY id";
+    let run = run_with(
+        "quick",
+        manifest(
+            ordered,
+            &[
+                (
+                    "added_limit",
+                    "SELECT id, label FROM items WHERE code = ? ORDER BY id LIMIT 20",
+                ),
+                (
+                    "added_offset",
+                    "SELECT id, label FROM items WHERE code = ? ORDER BY id LIMIT 20 OFFSET 0",
+                ),
+                (
+                    "same_bound",
+                    "SELECT id, label FROM items WHERE code = ? ORDER BY id",
+                ),
+            ],
+        ),
+        |_| (),
+    );
+    assert_eq!(run.output.status.code(), Some(0), "{}", stderr(&run.output));
+    for id in ["added_limit", "added_offset"] {
+        let refused = candidate(&run.report, id);
+        assert_eq!(refused["status"], "failed", "{refused:#}");
+        assert!(
+            refused["reason"]
+                .as_str()
+                .unwrap()
+                .contains("LIMIT/OFFSET must match the original's exactly"),
+            "{refused:#}"
+        );
+    }
+    assert_ne!(candidate(&run.report, "same_bound")["status"], "failed");
+
+    // The original's own bound is kept, not removed or changed.
+    let bounded = "SELECT id, label FROM items WHERE code + 0 = ? ORDER BY id LIMIT 5";
+    let run = run_with(
+        "quick",
+        manifest(
+            bounded,
+            &[
+                (
+                    "kept",
+                    "SELECT id, label FROM items WHERE code = ? ORDER BY id LIMIT 5",
+                ),
+                (
+                    "removed",
+                    "SELECT id, label FROM items WHERE code = ? ORDER BY id",
+                ),
+                (
+                    "changed",
+                    "SELECT id, label FROM items WHERE code = ? ORDER BY id LIMIT 6",
+                ),
+            ],
+        ),
+        |_| (),
+    );
+    assert_eq!(run.output.status.code(), Some(0), "{}", stderr(&run.output));
+    assert_ne!(candidate(&run.report, "kept")["status"], "failed");
+    for id in ["removed", "changed"] {
+        assert_eq!(candidate(&run.report, id)["status"], "failed", "{id}");
+    }
+}
+
+#[test]
 fn refused_originals_and_templates_exit_without_measuring() {
     let run = run_with(
         "quick",
@@ -298,6 +368,18 @@ fn refused_originals_and_templates_exit_without_measuring() {
     assert_eq!(run.output.status.code(), Some(3), "{}", stderr(&run.output));
     assert!(stderr(&run.output).contains("SQLite template"));
     assert!(run.root.path().join("template.db-wal").exists());
+
+    // A valid header over zeroed pages is an invalid template, not missing
+    // runtime support.
+    let run = run_with("quick", manifest(INDEXED, &[("same", INDEXED)]), |root| {
+        let path = root.join("template.db");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.truncate(4096);
+        bytes.extend(std::iter::repeat_n(0u8, 8192));
+        std::fs::write(&path, bytes).unwrap();
+    });
+    assert_eq!(run.output.status.code(), Some(3), "{}", stderr(&run.output));
+    assert!(stderr(&run.output).contains("SQLite template is not a valid database"));
 
     let mut missing = manifest(INDEXED, &[("same", INDEXED)]);
     missing["sqlite"]["template"] = json!("absent.db");

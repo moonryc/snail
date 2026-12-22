@@ -47,9 +47,12 @@ or copied; there is no unsandboxed fallback.
 
 The template must be a **trusted, offline, standalone** database file, not a
 live application database: snail does not detect other users of a file. It is
-limited to 64 MiB. A `-journal`, `-wal` or `-shm` sidecar next to it is refused
-(exit 3) rather than copied or checkpointed. snail never opens the template for
-writing.
+limited to 64 MiB and must be a regular file with a single link: a symbolic
+link, a hard-linked file, a FIFO or another special file is refused (exit 3). A
+`-journal`, `-wal` or `-shm` sidecar next to it is refused (exit 3) rather than
+copied or checkpointed. A file that SQLite cannot open, configure or
+integrity-check is an invalid template (exit 3). snail never opens the template
+for writing.
 
 The template is hashed twice while it is copied into a new private directory
 beneath the workdir; any change during the copy is refused. All workers read
@@ -71,7 +74,12 @@ exactly **one `SELECT` over one ordinary table** with:
 - `ORDER BY` only when the order is proven total: the `ORDER BY` columns and
   the projection both include every column of a complete, non-partial unique
   key (such as the primary key) whose columns are `NOT NULL` and `BINARY`;
-- constant `LIMIT`/`OFFSET` only after such a total `ORDER BY`.
+- constant `LIMIT`/`OFFSET` only after such a total `ORDER BY`. A candidate must
+  keep the original's `LIMIT`/`OFFSET` exactly: adding, removing or changing a
+  bound is refused, because it can agree on one template and differ on larger
+  data. A bound written with an anonymous (`?`) or named (`:name`) parameter
+  counts as unchanged only when the whole statement is unchanged; use a numbered
+  parameter (`?2`) or a literal.
 
 Joins, subqueries, CTEs, compound queries, functions, aggregates, `DISTINCT`,
 wildcards, output aliases, views and virtual tables are refused for now, as are

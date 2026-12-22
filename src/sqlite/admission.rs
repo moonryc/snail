@@ -89,9 +89,30 @@ pub(crate) struct AdmissionFacts {
     ordered: bool,
     total_order: bool,
     table_name: String,
+    /// Canonical LIMIT/OFFSET text, or None. `stable` is false when a value
+    /// uses an anonymous or named placeholder, whose bound index depends on
+    /// the rest of the statement.
+    limit: Option<LimitKey>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LimitKey {
+    text: String,
+    stable: bool,
 }
 
 impl AdmissionFacts {
+    /// A variant must keep the original's row bound exactly: an added, removed
+    /// or changed LIMIT/OFFSET can agree on one template and differ on others.
+    pub(crate) fn same_limit_as(&self, original: &AdmissionFacts) -> bool {
+        match (&self.limit, &original.limit) {
+            (None, None) => true,
+            (Some(mine), Some(theirs)) => {
+                mine == theirs && (mine.stable || self.sql.as_bytes() == original.sql.as_bytes())
+            }
+            _ => false,
+        }
+    }
     /// Compare stored records only; the caller must independently revalidate the
     /// actual owned snapshot against this schema immediately before preparation.
     pub(crate) fn matches(&self, sql: &str, schema: &VerifiedSchema) -> bool {
@@ -413,7 +434,36 @@ pub(crate) fn analyze(sql: &str, schema: &VerifiedSchema) -> Result<AdmissionFac
         ordered,
         total_order,
         table_name: table.name.clone(),
+        limit: query.limit_clause.as_ref().map(limit_key),
     })
+}
+
+/// Numeric literals and `?NNN` placeholders bind identically wherever they
+/// appear; `?` and named placeholders take an index from their position.
+fn limit_key(clause: &LimitClause) -> LimitKey {
+    let values: Vec<&Expr> = match clause {
+        LimitClause::LimitOffset { limit, offset, .. } => limit
+            .iter()
+            .chain(offset.as_ref().map(|offset| &offset.value))
+            .collect(),
+        LimitClause::OffsetCommaLimit { offset, limit } => vec![offset, limit],
+    };
+    let stable = values.iter().all(|value| match value {
+        Expr::Value(value) => match &value.value {
+            sqlparser::ast::Value::Number(..) => true,
+            sqlparser::ast::Value::Placeholder(name) => {
+                name.len() > 1
+                    && name.starts_with('?')
+                    && name[1..].bytes().all(|byte| byte.is_ascii_digit())
+            }
+            _ => false,
+        },
+        _ => false,
+    });
+    LimitKey {
+        text: clause.to_string(),
+        stable,
+    }
 }
 
 #[cfg(test)]
@@ -452,6 +502,35 @@ mod tests {
                 }],
             }],
         }
+    }
+
+    #[test]
+    fn a_variant_keeps_the_original_row_bound_exactly() {
+        let schema = schema();
+        let facts = |sql| analyze(sql, &schema).unwrap();
+        let unbounded = facts("SELECT id FROM pages WHERE id > ? ORDER BY id");
+        let bounded = facts("SELECT id FROM pages WHERE id > ? ORDER BY id LIMIT 1000");
+        let rewritten = facts("SELECT id FROM pages WHERE id + 0 > ? ORDER BY id LIMIT 1000");
+        let offset = facts("SELECT id FROM pages WHERE id > ? ORDER BY id LIMIT 1000 OFFSET 1");
+        // Adding, removing or changing a bound can agree on one template only.
+        assert!(!bounded.same_limit_as(&unbounded));
+        assert!(!unbounded.same_limit_as(&bounded));
+        assert!(!offset.same_limit_as(&bounded));
+        assert!(rewritten.same_limit_as(&bounded));
+        assert!(unbounded.same_limit_as(&unbounded));
+        // Numbered placeholders bind the same argument wherever they appear;
+        // positional and named ones depend on the rest of the statement.
+        let numbered = facts("SELECT id FROM pages WHERE id > ?1 ORDER BY id LIMIT ?2");
+        let numbered_rewrite = facts("SELECT id FROM pages WHERE id + 0 > ?1 ORDER BY id LIMIT ?2");
+        assert!(numbered_rewrite.same_limit_as(&numbered));
+        let positional = facts("SELECT id FROM pages WHERE id > ? ORDER BY id LIMIT ?");
+        let positional_rewrite = facts("SELECT id FROM pages WHERE id + 0 > ? ORDER BY id LIMIT ?");
+        assert!(!positional_rewrite.same_limit_as(&positional));
+        assert!(positional.same_limit_as(&positional));
+        let named = facts("SELECT id FROM pages WHERE id > :low ORDER BY id LIMIT :count");
+        let named_rewrite =
+            facts("SELECT id FROM pages WHERE id + 0 > :low ORDER BY id LIMIT :count");
+        assert!(!named_rewrite.same_limit_as(&named));
     }
 
     #[test]

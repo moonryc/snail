@@ -753,8 +753,9 @@ correctness, admission and identity contracts; none probes containment.
   generated negatives fails with a `$.rows.length` diagnostic; writing,
   unproved-`LIMIT` and renamed-column candidates fail alone; the original's
   total `ORDER BY` requires the same proven order while an unordered original
-  compares multisets; a refused original exits 4; sidecars and a missing
-  template exit 3; the template is never written and the private snapshot never
+  compares multisets; a candidate that adds, removes or changes the original's
+  `LIMIT`/`OFFSET` fails even when this template's data hides the difference; a
+  refused original exits 4; sidecars, a missing and a corrupt template exit 3; the template is never written and the private snapshot never
   outlives the run.
 - `src/patch.rs`: a SQLite patch requires the measured template contents.
 - `tests/sqlite_routing.rs` and `tests/sqlite_worker.rs`: SQLite never takes a

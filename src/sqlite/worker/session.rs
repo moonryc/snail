@@ -560,11 +560,16 @@ pub(super) fn serve<'a>(
             plan.generation_seed,
         )?)
     };
-    let connection = Connection::open(ready).map_err(unavailable)?;
+    // The pinned library was verified by the parent before launch. Failing to
+    // open, configure or integrity-check this copy means an invalid template.
+    let invalid = |reason: &'static str| {
+        Error::invalid(format!("SQLite template is not a valid database: {reason}"))
+    };
+    let connection = Connection::open(ready).map_err(invalid)?;
     let result = (|| {
         role.recheck()?;
-        let catalog = connection.catalog().map_err(unavailable)?;
-        let layout = catalog.page_layout().map_err(unavailable)?;
+        let catalog = connection.catalog().map_err(invalid)?;
+        let layout = catalog.page_layout().map_err(invalid)?;
         let schema = crate::sqlite::admission::verified_schema(catalog).map_err(unsupported)?;
         let stamp = ready.snapshot().revalidated_stamp().map_err(unsupported)?;
         if !schema.matches_image(&stamp) {
@@ -580,6 +585,11 @@ pub(super) fn serve<'a>(
         }
         let facts = crate::sqlite::admission::analyze(&plan.sql, &schema)
             .map_err(|reason| unsupported_owned(format!("SQLite admission: {reason}")))?;
+        if !facts.same_limit_as(&original) {
+            return Err(unsupported(
+                "SQLite admission: LIMIT/OFFSET must match the original's exactly (same presence, values and parameters)",
+            ));
+        }
         if ordered && !(facts.ordered() && facts.total_order()) {
             return Err(unsupported(
                 "the original has a total ORDER BY; the variant must prove the same row order",
