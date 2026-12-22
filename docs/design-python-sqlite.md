@@ -108,12 +108,19 @@ Before the first untrusted call, capture an immutable interpreter-state baseline
 after all admitted imports have initialized. Before and after every checked,
 warmup and timed call, compare GC enabled state, GC thresholds and frozen-object
 count; recursion limit; thread switch interval; builtins and `sys.modules`
-objects, keys and pinned value identities; and live OS thread count. Any change
-fails the variant, rather than resetting the state and retaining its timings.
+objects, keys and pinned value identities; `sys.gettrace()`/`sys.getprofile()`;
+and live OS thread count. Use private trusted introspection, not replaceable
+candidate bindings. Any change fails the variant, rather than resetting the state
+and retaining its timings.
 An extra thread fails even if Python's `threading` registry does not list it.
 Candidates may not import `gc`, including indirect/dynamic imports; trusted GC
 controls must remain private to the adapter. This is a finite state check, not a
 claim that arbitrary process-global behavior has been proved equivalent.
+
+Candidates may not use `__del__`, weakref finalizers (`weakref.finalize` or weakref
+callbacks), `atexit`, `signal.signal`, `sys.settrace`, `sys.setprofile` or
+`sys.addaudithook`. Refuse these capabilities at admission, including aliases or
+indirect registration; do not rely on eventual callbacks to expose their use.
 
 ## Python inputs, equality and source ranges
 
@@ -164,6 +171,14 @@ aliasing, not raw addresses: a returned input differs from a copy, and shared
 inner containers differ from equal independent containers. Preserve that graph
 through bounded canonical encoding without invoking user hooks. Check and encode
 outside the invocation timer; equivalent mutation remains allowed.
+
+Retain every checked argument graph through the end of its check phase, including
+its identity anchors and immediate post-call hash. At the end of the phase the
+adapter runs a private full GC using trusted controls, then re-hashes all retained
+checked arguments. Any change fails the variant; matching immediate outcomes
+cannot conceal deferred mutation. Revalidate interpreter state after this drain
+as well. These checks remain outside invocation timers and within existing
+request/shared deadlines.
 
 For `code_file`, use Python's AST/token positions to select exactly one complete
 `def`, `async def` or class method, including its attached admitted decorators.
@@ -315,6 +330,18 @@ the first Python implementation. No SQLite writes, shared/live databases,
 extensions, custom virtual tables or query-count mode in the first SQLite
 implementation. Async execution and wider package support need separate contracts,
 not silent fallback behavior.
+
+### Required Python execution contracts
+
+- Refuse a candidate with a `__del__` cycle or a `weakref.finalize`/weakref callback
+  whose GC-time cleanup would mutate `xs`; neither may become a winner. Cover
+  admission independently of whether GC happens to run during a particular call.
+- Refuse `settrace` and `setprofile` hooks that would mutate an earlier retained
+  input during a later call. Verify trace/profile state fingerprint changes fail.
+- Exercise the private end-of-phase full-GC/argument-rehash guard: late argument
+  changes must fail, not merely match the original's immediate return value.
+- Ordinary non-mutating controls without prohibited hooks must pass. A prohibited
+  hook is still refused when its callback is a no-op.
 
 Before enabling either backend, review the native Python trust/protocol boundary,
 exact runtime read inventory, value mapping and SQLite authorizer contract.
