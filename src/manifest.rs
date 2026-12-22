@@ -1326,20 +1326,28 @@ mod sqlite_raw_contracts {
     }
     fn parse_value(value: &Value) -> Error {
         match parse(&serde_json::to_vec(value).unwrap()) {
-            Ok(_) => panic!("unwired SQLite parsed as executable"),
+            Ok(_) => panic!("invalid SQLite manifest parsed"),
             Err(e) => e,
         }
     }
 
     #[test]
-    fn valid_sqlite_is_unsupported_before_source_resolution() {
+    fn valid_sqlite_parses_with_its_own_options_and_source_ranges() {
         let mut value = valid();
-        assert_eq!(parse_value(&value).code, ExitCode::Unsupported);
+        let parsed = parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let sqlite = parsed.manifest.sqlite.as_ref().unwrap();
+        assert!(sqlite.template.is_absolute() && sqlite.template.ends_with("fixture.db"));
+        assert_eq!(parsed.manifest.language, "sqlite");
+        assert!(parsed.manifest.postgres.is_none() && parsed.manifest.python.is_none());
         value["original"] =
             json!({"code_file":{"path":"does-not-exist.sql","start_line":1,"end_line":1}});
-        assert_eq!(parse_value(&value).code, ExitCode::Unsupported);
+        assert_eq!(parse_value(&value).code, ExitCode::InvalidManifest);
         value["original"]["code_file"]["start_line"] = json!(0);
         assert_eq!(parse_value(&value).code, ExitCode::InvalidManifest);
+        let mut stray = valid();
+        stray["language"] = json!("js");
+        stray["original"]["entry"] = json!("f");
+        assert_eq!(parse_value(&stray).code, ExitCode::InvalidManifest);
     }
     #[test]
     fn sqlite_seed_identity_includes_parameter_options_without_hiding_explicit_seed() {

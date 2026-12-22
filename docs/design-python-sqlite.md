@@ -1,6 +1,8 @@
 # Python functions and SQLite queries
 
-**Proposal, not shipped functionality.** This document adds no runtime support.
+**Design proposal.** Python and SQLite (macOS only) are now implemented; the
+[Python guide](python.md) and [SQLite guide](sqlite.md) describe actual behavior
+and take precedence over this document.
 The implementation order is Python execution, then SQLite execution. Neither
 changes the existing TS/JS or PostgreSQL contract by default.
 

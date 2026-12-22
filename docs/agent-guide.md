@@ -1,7 +1,7 @@
 # snail
 Run snail if it is on PATH, or `./target/release/snail` after `cargo build --release --locked --offline`.
 It checks agent-supplied function rewrites and selects faster correct code from a JSON manifest on stdin.
-It supports TS/JS snippets, pure Python functions with an explicit shared interpreter, and isolated PostgreSQL queries, not React/JSX/TSX.
+It supports TS/JS snippets, pure Python functions with an explicit shared interpreter, isolated PostgreSQL queries, and read-only single-table SQLite queries over a trusted template file (macOS only; see [SQLite](sqlite.md)), not React/JSX/TSX.
 Command: `snail --workdir <workdir> --mode quick < manifest.json` (see rule 1 for where `<workdir>` must be).
 Stdout is selected code only, or the unchanged original. Retaining the original is not a correctness certificate.
 Reports go to `<workdir>/report.json`; `--report nested/result.json` is relative to workdir and must stay inside it.

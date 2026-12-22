@@ -225,6 +225,32 @@ mod tests {
         crate::manifest::parse_with_base(json!({"version":1,"language":"ts","repo":root,"original":{"code_file":{"path":"src/value.ts","start_line":start,"end_line":end},"entry":"f"},"candidates":[],"inputs":{"cases":[{"args":[2]}],"types":[{"type":"number"}]}}).to_string().as_bytes(), root).unwrap()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn sqlite_patch_requires_the_measured_template_contents() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("query.sql"), "SELECT id\nFROM items\n").unwrap();
+        fs::write(root.path().join("template.db"), b"template bytes").unwrap();
+        let mut parsed = crate::manifest::parse_with_base(json!({"version":1,"language":"sqlite","sqlite":{"template":"template.db"},"original":{"code_file":{"path":"query.sql","start_line":1,"end_line":2}},"candidates":[],"inputs":{"cases":[]}}).to_string().as_bytes(), root.path()).unwrap();
+        let refused = |parsed: &ParsedManifest| {
+            let error = render(parsed, "rewrite", "SELECT id FROM items").unwrap_err();
+            assert_eq!(error.code, crate::error::ExitCode::InvalidManifest);
+            assert!(error.message.contains("changed since the run"), "{error}");
+        };
+        // No measured template identity: never emit.
+        refused(&parsed);
+        let measured =
+            crate::sqlite::source::SourceIdentity::capture(&root.path().join("template.db"))
+                .unwrap()
+                .digest();
+        parsed.sqlite_template_digest = Some(measured);
+        let patch =
+            String::from_utf8(render(&parsed, "rewrite", "SELECT id FROM items").unwrap()).unwrap();
+        assert!(patch.contains("+SELECT id FROM items"), "{patch}");
+        fs::write(root.path().join("template.db"), b"changed bytes").unwrap();
+        refused(&parsed);
+    }
+
     #[test]
     fn unified_patch_preserves_export_class_and_unmeasured_lines() {
         for source in [

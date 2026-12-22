@@ -101,20 +101,25 @@ fn charge(arguments: &[Parameter], budget: &mut Budget) -> Result<(), Error> {
 
 struct Outcome {
     hash: Value,
-    leaves: Vec<Value>,
+    /// Built only for a diagnostic request, never for checked or timed batches.
+    leaves: Option<Vec<Value>>,
 }
 
 fn leaves(result: &ResultSet, hash: &Value) -> Vec<Value> {
-    let columns: Vec<String> = result
-        .columns
-        .iter()
-        .take(64)
-        .map(|name| name.chars().take(64).collect())
-        .collect();
+    // Diagnostic leaves are bounded strings: identities and shapes, never rows.
+    let columns = serde_json::to_string(
+        &result
+            .columns
+            .iter()
+            .take(64)
+            .map(|name| name.chars().take(64).collect::<String>())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_default();
     vec![
         json!({"path":"$.arguments","value":hash["arguments"]}),
         json!({"path":"$.columns","value":columns}),
-        json!({"path":"$.rows.length","value":result.rows.len()}),
+        json!({"path":"$.rows.length","value":result.rows.len().to_string()}),
         json!({"path":"$.outcome","value":hash["outcome"]}),
     ]
 }
@@ -136,6 +141,13 @@ impl Driver<'_, '_, '_> {
     /// One complete read transaction: typed binds, full materialization,
     /// reset/clear, rollback and image revalidation. Returns body nanoseconds.
     fn run(&mut self, inputs: &[Vec<Parameter>]) -> Result<(Vec<Outcome>, u64), Error> {
+        self.run_with(inputs, false)
+    }
+    fn run_with(
+        &mut self,
+        inputs: &[Vec<Parameter>],
+        diagnose: bool,
+    ) -> Result<(Vec<Outcome>, u64), Error> {
         self.role.recheck()?;
         let ordered = self.prepared.ordered();
         let mut batch = self.prepared.batch().map_err(unavailable)?;
@@ -156,7 +168,7 @@ impl Driver<'_, '_, '_> {
                 .map_err(unavailable)?;
             let hash =
                 json!({"outcome":hex(&fingerprint.digest),"arguments":arguments_hash(arguments)});
-            let leaves = leaves(&invocation.result, &hash);
+            let leaves = diagnose.then(|| leaves(&invocation.result, &hash));
             outcomes.push(Outcome { hash, leaves });
         }
         batch.finish().map_err(unavailable)?;
@@ -165,7 +177,7 @@ impl Driver<'_, '_, '_> {
     }
 
     fn one(&mut self, arguments: Vec<Parameter>) -> Result<Outcome, Error> {
-        let (mut outcomes, _) = self.run(&[arguments])?;
+        let (mut outcomes, _) = self.run_with(&[arguments], true)?;
         outcomes
             .pop()
             .ok_or_else(|| unavailable("missing SQLite outcome"))
@@ -414,7 +426,7 @@ impl Driver<'_, '_, '_> {
                     .filter(|name| name.len() <= 100)
                     .ok_or_else(|| unsupported("invalid SQLite diagnostic name"))?;
                 let arguments = self.generated(name, &mut Budget::default())?;
-                self.leaves = self.one(arguments)?.leaves;
+                self.leaves = self.one(arguments)?.leaves.unwrap_or_default();
                 Ok(json!({"length":self.leaves.len()}))
             }
             "inspect" => {

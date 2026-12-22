@@ -1539,7 +1539,7 @@ pub fn evaluate_cached<'a>(
 /// The SQLite owned workers enforce their boundary with Seatbelt. Other
 /// platforms fail closed before the template is read or copied.
 #[cfg(not(target_os = "macos"))]
-enum SqliteRun {}
+struct SqliteRun<'s>(std::convert::Infallible, std::marker::PhantomData<&'s ()>);
 #[cfg(not(target_os = "macos"))]
 fn evaluate_sqlite<'a>(
     _parsed: &'a mut ParsedManifest,
@@ -1572,7 +1572,7 @@ fn evaluate_sqlite<'a>(
         .manifest
         .sqlite
         .as_ref()
-        .ok_or_else(|| Error::invalid("language:sqlite requires sqlite.template"))?
+        .ok_or_else(|| Error::invalid("SQLite requires sqlite.template"))?
         .template
         .clone();
     let source = SourceIdentity::capture(&template)
@@ -1619,7 +1619,7 @@ fn prepare_sqlite(
     let options = manifest
         .sqlite
         .as_ref()
-        .ok_or_else(|| Error::invalid("language:sqlite requires sqlite.template"))?;
+        .ok_or_else(|| Error::invalid("SQLite requires sqlite.template"))?;
     if manifest.candidates.len() > 16 {
         return Err(Error::new(
             ExitCode::Unsupported,
@@ -1739,7 +1739,7 @@ fn evaluate_with<'a>(
             prepare_sqlite(parsed, mode, workspace, run)?
         }
         #[cfg(not(target_os = "macos"))]
-        match run {}
+        match run.0 {}
     } else if parsed.manifest.language == "python" {
         prepare_python(parsed, mode, workspace, deadline)?
     } else {

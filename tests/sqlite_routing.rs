@@ -13,7 +13,7 @@ fn refuses_sqlite<T>(result: Result<T, Error>) {
     };
     assert!(matches!(
         error.code,
-        ExitCode::Unsupported | ExitCode::InvalidManifest
+        ExitCode::Unsupported | ExitCode::InvalidManifest | ExitCode::RuntimeUnavailable
     ));
     assert!(error.message.contains("SQLite"), "{error}");
 }

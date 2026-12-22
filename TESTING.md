@@ -727,164 +727,35 @@ callback: bypassing registry validation gives red0/1,0.50 s; the guard restores
 green1/1,0.53 s. The report fingerprints all six tool IDs/event masks. Existing
 GC contracts are unchanged. All-target clippy passed4.42 s.
 
-## SQLite semantic admission contracts
+## SQLite execution contracts
 
-`src/sqlite/admission.rs`: four pure contracts cover exact query/snapshot identity,
-BINARY non-null unique-key order, composite keys and conservative refusal.
-Production schema construction is deliberately unavailable until trusted snapshot
-introspection is implemented. Fabricated test facts prove admission logic only,
-not database provenance. Missing-API red: 29.30 s, no tests executed; changed 4/4: 30.12 s cold and
-4.19 s warm; related SQLite 19/19: 0.46 s. Independent 19/19: 22.61 s including
-selected-runtime compilation. Slowest step: cold compilation, 29.53 s.
-No database, timing or containment probes were added by this family.
+SQLite execution runs on macOS only; `tests/sqlite_platform.rs` (Linux job)
+requires exit 6 before any template is read or copied. All SQLite tests are
+correctness, admission and identity contracts; none probes containment.
 
-## Non-owning SQLite worker snapshot contracts
-
-`src/sqlite/snapshot.rs`: three contracts cover descriptor round-trip, reopening
-without cleanup ownership, fresh identity/content rejection, and equal-byte inode
-replacement refusal with evidence retained. Small ordinary byte fixtures establish
-no database or OS-enforcement claim. Intentional fixture mutations occur outside
-any installed worker boundary. Missing-API red: 2.43 s; final 3/3: 32.45 s
-(0.01 s body), related SQLite 22/22: 0.71 s (0.02 s body). Compilation dominates:
-31.83 s in the final run, 37.63 s maximum observed during development. These
-contention-sensitive build times are not comparative performance evidence.
-
-## SQLite scalar generation and routing contracts
-
-`src/sqlite/input_policy.rs`, `src/manifest.rs`, `src/json_input.rs` and
-`src/python/input_policy.rs` cover byte/Unicode-scalar domains, finite-real bits,
-i64 boundaries, additive witnesses, independent workload validation and unchanged
-Python string edges. Numeric kinds and signed zero are retained before validation.
-The scalar adapter's missing-API red took 5.37 s; changed 2/2: 52.92 s;
-manifest 3/3: 0.48 s; numeric 1/1: 0.15 s; shared Python policy 3/3: 0.34 s.
-Independent broader SQLite controls passed 28/28 in 0.72 s (0.04 s body), JSON
-controls 5/5 in 0.15 s, and Python input policy 3/3 in 0.39 s.
-
-`tests/sqlite_routing.rs` requires a SQLite-specific context, and refuses JS
-source declarations rather than selecting another backend. Pre-feature source-only
-controls failed 0/2 as expected in 109.41 s; no worker executed. Current 3/3:
-83.47 s; independently 3/3: 0.19 s. Compilation was the slowest step (107 s
-for the pre-feature archive, 82 s for current integration compilation). These
-contracts do not claim that a previously supported SQLite execution path existed.
-No database or performance tests belong to this family.
-
-## SQLite worker launch/input contracts
-
-`src/sqlite/worker.rs` checks bounded bootstrap records, exact child/parent
-identity, isolated invocation and single-thread context. Its pure identity and
-harness-refusal controls never install a process policy. `tests/sqlite_worker.rs`
-requires an explicit input refusal for malformed bootstrap data, before any
-SQLite connection or worker policy installation. Genuine pre-feature CLI red:
-0/1, 3.18 s. Related unit controls: 31/31, 40.44 s; routing and worker integration:
-4/4, 50.88 s. Slowest step: integration compilation, 49.46 s. These tests do
-not establish database execution or worker OS-enforcement support.
-
-## SQLite worker policy representation
-
-`src/sqlite/worker_policy.rs` contains pure controls for policy path quoting,
-scoped read-grant representation and inherited resource-bound arithmetic. The
-CPU allowance has the shared precise ceiling. These controls never install an
-OS policy or change test-harness limits. Missing-API red: 5.88 s, no tests ran;
-related SQLite units: 34/34, 53.14 s; routing and malformed-bootstrap integration:
-4/4, 40.53 s. Slowest step: unit compilation, 52.50 s. This does not establish
-owned-child database functionality or runtime containment. Linux worker policy
-installation still refuses; normal SQLite execution remains unavailable.
-
-## SQLite scoped authorizer contracts
-
-`src/sqlite/{authorization,connection}.rs` adds four pure contracts: catalog versus
-candidate reads, named read-only catalog controls, exact driver transaction
-opcodes, and scope restoration after error. They do not open SQLite or alter
-harness OS policy. Missing-API red: 9.76 s, no tests ran. Related units: 38/38,
-59.73 s; routing/bootstrap integration: 4/4, 51.46 s. Slowest step: unit compilation,
-59.05 s. Callback ownership and the existing 500 ms bootstrap deadline compile;
-these tests do not establish functional connection or database execution.
-
-## SQLite catalog representation contracts
-
-Five pure tests in `src/sqlite/{connection,admission}/catalog.rs` cover exact typed
-FULL-integrity success, name quoting, allocation accounting, strict metadata
-scalars and unambiguous column lookup. Missing-API red: 6.83 s, no tests ran;
-related units: 43/43, 59.04 s; routing/bootstrap integration: 4/4, 39.83 s. Slowest
-step: unit compilation, 58.42 s. The opaque catalog token and sole schema factory
-compile, but these controls do not open a database or establish actual catalog,
-worker OS policy or query functionality. Normal SQLite execution is still refused.
-
-## Owned SQLite metadata inspection
-
-The two macOS contracts in `src/sqlite/worker.rs` launch the actual CLI with a
-bounded self-written fixture. They exercise installed worker policy, connection
-configuration, FULL integrity-check catalog provenance, ordinary BINARY unique
-keys and refusal to infer total order from nullable or partial keys. Only the
-child installs OS policy/resource limits. These are read-only functional and
-semantic checks, not containment or write probes, and do not execute user queries.
-
-Behavior red: 0/2, 67.25 s; clean-build green: 2/2, 62.93 s; related units: 45/45,
-0.22 s; routing/bootstrap: 4/4, 2.34 s. Fresh CLI build was the slowest step,
-75.61 s. Python artifact-selection controls: 3/3, 0.06 s; full runner controls:
-27/27, 0.34 s. Normal SQLite execution remains unavailable; Linux policy support
-is not established by these macOS controls.
-
-The documented runner selects `SNAIL_TEST_SQLITE_WORKER_BINARY` from the fresh
-Cargo JSON build output. For direct library testing, first build the CLI with
-`cargo build --locked --offline --bin snail --message-format=json`, select its
-single normal binary using `scripts/test.py`'s `worker_binary_artifact`, and set
-that environment variable. Never guess an existing executable path. After a
-successful archived-baseline build sharing a target directory, clean the package
-before building the current source; timestamp freshness alone is insufficient.
-
-## Typed SQLite outcome fingerprints
-
-The pure result controls include canonical typed fingerprints for private worker
-outcomes: storage tags, real-value bits, names, duplicate multiplicity and ordered
-versus multiset policy. Non-finite results are refused. The encoding uses the
-existing standard SHA-256 library; result real values do not round-trip through
-JSON numbers. Missing-API red: 5.95 s; exact changed control: 1/1, 60.33 s;
-related result controls: 3/3, 0.16 s. Slowest step: compilation, 59.73 s.
-
-## Aggregate SQLite schema-fact budget
-
-Catalog-derived facts have a separate aggregate 32 MiB allocation budget across
-all tables, columns and unique-key descriptions, conservatively including their
-temporary name/key containers. Checked reserves and string copies charge before
-allocation; Rust catalog loops also check the existing 500 ms deadline. This is
-not a hard process-RSS claim. Pure arithmetic/reserve-before-copy red: missing
-API, 14.81 s; exact changed control: 1/1, 56.06 s; related units including owned
-macOS catalog children: 47/47, 0.97 s; routing/bootstrap: 4/4, 2.59 s. Slowest step:
-fresh CLI compilation, 68.41 s. These controls also passed after rebasing onto
-version 1.6.0. Normal query execution remains unavailable.
-
-The catalog and future query path share checked native statement ownership and
-typed materialization. Refactor controls: 47/47, 42.72 s; routing/bootstrap: 4/4,
-2.04 s; fresh CLI: 40.40 s. Slowest step: unit compilation, 41.39 s. These are
-unchanged catalog controls, not evidence that user statements are enabled.
-
-## Admitted prepared-batch contracts
-
-Pure candidate-table scope controls pin one admitted table through VM lifetime,
-exclude overlapping catalog/candidate scopes, restore private driver overrides,
-and poison cleanup conflicts. Missing-API red: 5.66 s; changed controls: 2/2,
-54.23 s; related SQLite units: 49/49, 0.95 s; routing/bootstrap: 4/4, 1.83 s.
-Slowest step: unit compilation, 53.69 s. The prepared/typed-binding/read-transaction
-APIs compile with these controls, but actual user-query execution is not yet
-exercised or enabled. No harness constructs a readiness token or installs policy.
-
-## Owned SQLite typed query execution
-
-Private macOS CLI children now exercise admitted readonly SELECTs with native
-NULL/int64/finite-real/UTF-8-text/BLOB binding, full typed row materialization,
-reset/clear, checked transaction rollback/finalization/close and image checks.
-Expected outcomes are manually constructed typed rows, including integer
-extrema, embedded NUL, raw non-UTF-8 TEXT, empty TEXT/BLOB, NULLs and duplicate
-multiplicity. Rebinding six cases in one transaction verifies fresh bindings;
-a wrong query dropping one duplicate must have a different fingerprint.
-Native invocation clocks are positive, bounded and within the worker total.
-Only the owned child installs resource limits and OS policy, never the harness.
-
-Behavior red against the previous CLI: 0/2 (new operation refused), 60.94 s.
-Changed controls: 2/2, 57.43 s; related SQLite: 51/51, 0.33 s;
-routing/bootstrap: 4/4, 2.39 s. Slowest step: fresh CLI compilation, 65.58 s.
-An initial test-only type-inference compile failure is excluded from red
-behavior evidence. A scoped package clean separated archived and live artifacts.
-These are functional controls, not a production sampling/winner or Linux
-capability-enforcement claim. Normal query execution remains unavailable.
+- Pure units (`cargo test --lib sqlite`): typed parameters and generated
+  scalar/byte domains with additive boundary witnesses; statement admission
+  over integrity-checked schema facts (BINARY non-null unique-key order proofs,
+  refused joins/functions/aliases/unproved `LIMIT`); snapshot identity and
+  cleanup ownership; authorizer scopes; catalog decoding and allocation
+  budgets; typed outcome fingerprints (storage tags, float bits, names,
+  duplicate multiplicity, order policy); typed argument identity; bootstrap,
+  launch identity and session-plan bounds.
+- Owned-worker functional units run the exact CLI selected from Cargo's JSON
+  (`SNAIL_TEST_SQLITE_WORKER_BINARY`, set by `scripts/test.py`): read-only
+  catalog inspection after FULL `integrity_check`, page layout and cache
+  budget, nullable/partial keys never proving total order, and manually
+  expected typed rows (integer extrema, raw TEXT/BLOB, NUL, NULL, duplicates,
+  fresh rebinding). Only the child installs its policy and limits.
+- `tests/sqlite.rs` (CLI, 20,000-row self-written template): an index seek
+  beats a `code + 0` scan on both clocks for the generated and a workload set
+  in precise mode; a candidate equal on the explicit cases but wrong for
+  generated negatives fails with a `$.rows.length` diagnostic; writing,
+  unproved-`LIMIT` and renamed-column candidates fail alone; the original's
+  total `ORDER BY` requires the same proven order while an unordered original
+  compares multisets; a refused original exits 4; sidecars and a missing
+  template exit 3; the template is never written and the private snapshot never
+  outlives the run.
+- `src/patch.rs`: a SQLite patch requires the measured template contents.
+- `tests/sqlite_routing.rs` and `tests/sqlite_worker.rs`: SQLite never takes a
+  JS or PostgreSQL path, and malformed worker bootstrap input exits 3.

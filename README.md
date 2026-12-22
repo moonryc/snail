@@ -3,7 +3,7 @@
 ## What snail is
 
 snail is a local CLI that selects a correct, faster TS/JS or Python function, or PostgreSQL
-query from supplied candidates using a JSON manifest, generated correctness
+or SQLite query from supplied candidates using a JSON manifest, generated correctness
 checks and measured timings. It is one Rust binary with no runtime installs,
 downloads, telemetry or updates. macOS only today for the complete TS/JS workflow,
 with the official nodejs.org Node 24+ build for TS/JS; Python has a separate native CPython requirement; PostgreSQL is optional (the SQL-only
@@ -23,6 +23,13 @@ selected macOS shared 64-bit release GIL CPython 3.12. Runtime, source-range,
 package, resource, measurement and build restrictions are described in the
 [Python guide](docs/python.md). Python CLI integration is in progress; no release
 or final gate is implied.
+
+## SQLite queries
+
+On macOS, snail checks and times read-only SQLite queries against one trusted,
+offline template database, each variant in its own owned read-only worker. The
+verdict holds for that template's data size only. Linux and other platforms
+refuse SQLite execution with exit 6. See the [SQLite guide](docs/sqlite.md).
 
 ## Query counts for ORM tests
 
@@ -129,6 +136,7 @@ see the [type grammar](docs/manifest.md#type-description-grammar).
 - [Manifest/schema, examples, selection rule](docs/manifest.md)
 - [Execution, sandbox, tests, equality, timing, repository checks, limitations](docs/execution.md)
 - [PostgreSQL setup, manifest, safety, equality and timing](docs/sql.md)
+- [SQLite manifest, admission, equality and timing](docs/sqlite.md)
 - [Fixed exit-code table](docs/exit-codes.md)
 - [Report fields and workdir containment](docs/report.md)
 - [JSON Schema](docs/manifest.schema.json)
