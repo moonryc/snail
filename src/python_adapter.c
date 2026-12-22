@@ -1,0 +1,493 @@
+/* Native interpreter bridge. No framing, nonce, driver frame or validation
+ * object is installed in the submitted function's Python namespace. */
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+#include <mach/mach.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define SP_EXPORT __attribute__((visibility("default")))
+typedef struct {
+    PyObject *sys, *builtins, *modules, *original_import;
+    PyObject *public_builtins, *sys_facade, *sys_calls, *allowed, *loaded;
+    PyObject *gc_enabled, *gc_threshold, *gc_frozen, *perf;
+    PyObject *get_switch, *get_trace, *get_profile;
+    PyObject *scope, *function, *result, *exception_type, *exception_value, *exception_args;
+    PyObject *builtins_base, *public_base, *modules_base, *scope_base, *facade_base;
+    PyObject *defaults, *kwdefaults, *kwdefaults_base, *attributes, *attributes_base;
+    PyObject *annotations, *annotations_base, *code;
+    PyObject *trace_base, *profile_base, *exception_types;
+    Py_tracefunc trace_function_base, profile_function_base;
+    PyObject *trace_object_base, *profile_object_base;
+    long threshold_base[3];
+    Py_ssize_t frozen_base;
+    int enabled_base, recursion_base, sealed, closed, violation;
+    double switch_base;
+    mach_msg_type_number_t threads_base;
+    uint64_t elapsed_ns;
+    char error[256];
+} Sp;
+static Sp *current;
+static char initial_error[256];
+static int fail(Sp *s, const char *message) {
+    if (s && !s->error[0]) snprintf(s->error, sizeof(s->error), "%s", message);
+    return 0;
+}
+SP_EXPORT const char *sp_error(Sp *s) { return s ? s->error : initial_error; }
+SP_EXPORT void sp_inc(PyObject *value) { Py_XINCREF(value); }
+SP_EXPORT void sp_dec(PyObject *value) { Py_XDECREF(value); }
+static PyObject *deny(const char *name) {
+    if (current) {
+        current->violation = 1;
+        fail(current, name);
+    }
+    PyErr_SetString(PyExc_RuntimeError, name);
+    return NULL;
+}
+#define DENY_HOOK(name) \
+static PyObject *deny_##name(PyObject *self, PyObject *args) { \
+    (void)self; (void)args; return deny("not supported: sys." #name); \
+}
+DENY_HOOK(settrace)
+DENY_HOOK(setprofile)
+DENY_HOOK(addaudithook)
+#define SYS_CALL(name) \
+static PyObject *public_##name(PyObject *self, PyObject *args) { \
+    (void)self; \
+    PyObject *fn = current ? PyDict_GetItemString(current->sys_calls, #name) : NULL; \
+    if (!fn) return deny("interpreter adapter unavailable"); \
+    return PyObject_CallObject(fn, args); \
+}
+SYS_CALL(getrecursionlimit)
+SYS_CALL(setrecursionlimit)
+SYS_CALL(getswitchinterval)
+SYS_CALL(setswitchinterval)
+SYS_CALL(gettrace)
+SYS_CALL(getprofile)
+static PyMethodDef sys_methods[] = {
+#define SYS_METHOD(name) {#name, public_##name, METH_VARARGS, NULL}
+    SYS_METHOD(getrecursionlimit), SYS_METHOD(setrecursionlimit),
+    SYS_METHOD(getswitchinterval), SYS_METHOD(setswitchinterval),
+    SYS_METHOD(gettrace), SYS_METHOD(getprofile),
+#undef SYS_METHOD
+    {"settrace", deny_settrace, METH_VARARGS, NULL},
+    {"setprofile", deny_setprofile, METH_VARARGS, NULL},
+    {"addaudithook", deny_addaudithook, METH_VARARGS, NULL},
+    {NULL, NULL, 0, NULL}
+};
+static int banned_module(const char *name) {
+    static const char *names[] = {"gc", "weakref", "_weakref", "atexit", "signal", "_signal",
+        "os", "posix", "_thread", "threading", "multiprocessing", "subprocess", "ctypes",
+        "_ctypes", "mmap", "fcntl", "resource", "socket", "_socket", "_posixsubprocess",
+        "_multiprocessing", "importlib", "_imp", "marshal", "pickle", "builtins", NULL};
+    size_t length = strcspn(name, ".");
+    for (size_t i = 0; names[i]; ++i)
+        if (strlen(names[i]) == length && !strncmp(name, names[i], length)) return 1;
+    return 0;
+}
+static PyObject *guard_import(PyObject *self, PyObject *args) {
+    (void)self;
+    PyObject *name, *globals = Py_None, *locals = Py_None, *fromlist = Py_None;
+    int level = 0;
+    if (!PyArg_ParseTuple(args, "O|OOOi:__import__", &name, &globals, &locals, &fromlist, &level))
+        return NULL;
+    (void)locals;
+    if (!current || !PyUnicode_CheckExact(name)) return deny("not supported: dynamic import");
+    const char *text = PyUnicode_AsUTF8(name);
+    if (!text) return NULL;
+    char resolved[1024];
+    if (level) {
+        if (!PyDict_CheckExact(globals)) return deny("not supported: relative import context");
+        PyObject *package = PyDict_GetItemString(globals, "__package__");
+        if (!package || !PyUnicode_CheckExact(package)) return deny("not supported: relative import context");
+        const char *base = PyUnicode_AsUTF8(package);
+        if (!base || strlen(base) + strlen(text) + 2 >= sizeof(resolved))
+            return deny("not supported: import name limit");
+        snprintf(resolved, sizeof(resolved), "%s", base);
+        for (int i = 1; i < level; ++i) {
+            char *dot = strrchr(resolved, '.');
+            if (!dot) return deny("not supported: relative import outside package");
+            *dot = 0;
+        }
+        if (*text) { strcat(resolved, "."); strcat(resolved, text); }
+        text = resolved;
+    }
+    if (banned_module(text)) return deny("not supported: prohibited dependency");
+    if (!strcmp(text, "sys")) return Py_NewRef(current->sys_facade);
+    PyObject *key = PyUnicode_FromString(text);
+    if (!key) return NULL;
+    int allowed = PySet_Contains(current->allowed, key);
+    if (allowed != 1) { Py_DECREF(key); return deny("not supported: dependency not admitted"); }
+    if (!current->closed) {
+        Py_DECREF(key);
+        return PyObject_CallObject(current->original_import, args);
+    }
+    PyObject *module = PyDict_GetItemWithError(current->loaded, key);
+    Py_DECREF(key);
+    if (!module) return deny("not supported: dependency not preloaded");
+    if (fromlist == Py_None || (PyTuple_CheckExact(fromlist) && PyTuple_GET_SIZE(fromlist) == 0)) {
+        size_t length = strcspn(text, ".");
+        if (length != strlen(text)) {
+            key = PyUnicode_FromStringAndSize(text, (Py_ssize_t)length);
+            if (!key) return NULL;
+            module = PyDict_GetItemWithError(current->loaded, key);
+            Py_DECREF(key);
+            if (!module) return deny("not supported: package root not preloaded");
+        }
+    }
+    return Py_NewRef(module);
+}
+static PyMethodDef import_method = {"__import__", guard_import, METH_VARARGS, NULL};
+static PyObject *attribute(PyObject *value, const char *name) {
+    return value ? PyObject_GetAttrString(value, name) : NULL;
+}
+static int store(PyObject *dict, const char *key, PyObject *value) {
+    if (!value) return 0;
+    int result = PyDict_SetItemString(dict, key, value) == 0;
+    Py_DECREF(value);
+    return result;
+}
+static int string_keys(PyObject *dict) {
+    if (!PyDict_CheckExact(dict)) return 0;
+    Py_ssize_t position = 0;
+    PyObject *key, *value;
+    while (PyDict_Next(dict, &position, &key, &value))
+        if (!PyUnicode_CheckExact(key)) return 0;
+    return 1;
+}
+static int same_map(PyObject *dict, PyObject *base) {
+    if (!dict || !base || !string_keys(dict) || PyDict_Size(dict) != PyDict_Size(base)) return 0;
+    Py_ssize_t position = 0;
+    PyObject *key, *value;
+    while (PyDict_Next(dict, &position, &key, &value))
+        if (PyDict_GetItemWithError(base, key) != value) return 0;
+    return !PyErr_Occurred();
+}
+static int threads(mach_msg_type_number_t *count) {
+    thread_act_array_t list;
+    kern_return_t result = task_threads(mach_task_self(), &list, count);
+    if (result != KERN_SUCCESS) return 0;
+    for (mach_msg_type_number_t i = 0; i < *count; ++i) mach_port_deallocate(mach_task_self(), list[i]);
+    return vm_deallocate(mach_task_self(), (vm_address_t)list,
+                         (vm_size_t)(*count * sizeof(thread_t))) == KERN_SUCCESS;
+}
+static int scalar_state(Sp *s, int *enabled, long threshold[3], Py_ssize_t *frozen, double *interval) {
+    PyObject *a = PyObject_CallNoArgs(s->gc_enabled);
+    PyObject *b = PyObject_CallNoArgs(s->gc_threshold);
+    PyObject *c = PyObject_CallNoArgs(s->gc_frozen);
+    PyObject *d = PyObject_CallNoArgs(s->get_switch);
+    int ok = a && b && c && d && PyBool_Check(a) && PyTuple_CheckExact(b)
+        && PyTuple_GET_SIZE(b) == 3 && PyLong_CheckExact(c) && PyFloat_CheckExact(d);
+    if (ok) {
+        *enabled = a == Py_True;
+        for (int i = 0; i < 3; ++i) {
+            PyObject *value = PyTuple_GET_ITEM(b, i);
+            if (!PyLong_CheckExact(value)) { ok = 0; break; }
+            threshold[i] = PyLong_AsLong(value);
+        }
+        *frozen = PyLong_AsSsize_t(c);
+        *interval = PyFloat_AS_DOUBLE(d);
+        if (PyErr_Occurred()) ok = 0;
+    }
+    Py_XDECREF(a); Py_XDECREF(b); Py_XDECREF(c); Py_XDECREF(d);
+    return ok;
+}
+SP_EXPORT Sp *sp_create(const char *program, const char *home, const char *stdlib, uint64_t seed) {
+    if (current || Py_IsInitialized()) {
+        snprintf(initial_error, sizeof(initial_error), "one interpreter per owned worker is required");
+        return NULL;
+    }
+    PyConfig config;
+    PyConfig_InitIsolatedConfig(&config);
+    config.site_import = 0; config.user_site_directory = 0; config.write_bytecode = 0;
+    config.parse_argv = 0; config.install_signal_handlers = 0;
+    config.use_hash_seed = 1; config.hash_seed = (unsigned long)seed;
+    PyStatus status = PyConfig_SetBytesString(&config, &config.program_name, program);
+    if (!PyStatus_Exception(status)) status = PyConfig_SetBytesString(&config, &config.executable, program);
+    if (!PyStatus_Exception(status)) status = PyConfig_SetBytesString(&config, &config.home, home);
+    wchar_t *path = Py_DecodeLocale(stdlib, NULL);
+    char dynamic[4096];
+    int fit = snprintf(dynamic, sizeof(dynamic), "%s/lib-dynload", stdlib);
+    wchar_t *extensions = fit > 0 && (size_t)fit < sizeof(dynamic) ? Py_DecodeLocale(dynamic, NULL) : NULL;
+    if (path && extensions && !PyStatus_Exception(status)) {
+        config.module_search_paths_set = 1;
+        status = PyWideStringList_Append(&config.module_search_paths, path);
+        if (!PyStatus_Exception(status)) status = PyWideStringList_Append(&config.module_search_paths, extensions);
+    } else {
+        status = PyStatus_Error("invalid runtime search path");
+    }
+    PyMem_RawFree(path); PyMem_RawFree(extensions);
+    if (!PyStatus_Exception(status)) status = Py_InitializeFromConfig(&config);
+    if (PyStatus_Exception(status)) snprintf(initial_error, sizeof(initial_error), "%s", status.err_msg ? status.err_msg : "interpreter initialization failed");
+    PyConfig_Clear(&config);
+    if (PyStatus_Exception(status)) return NULL;
+    Sp *s = calloc(1, sizeof(*s));
+    if (!s) { snprintf(initial_error, sizeof(initial_error), "adapter allocation failed"); return NULL; }
+    current = s;
+    s->sys = PyImport_ImportModule("sys");
+    s->builtins = PyImport_ImportModule("builtins");
+    PyObject *gc = PyImport_ImportModule("gc"), *time = PyImport_ImportModule("time");
+    s->gc_enabled = attribute(gc, "isenabled"); s->gc_threshold = attribute(gc, "get_threshold");
+    s->gc_frozen = attribute(gc, "get_freeze_count"); s->perf = attribute(time, "perf_counter_ns");
+    s->get_switch = attribute(s->sys, "getswitchinterval");
+    s->get_trace = attribute(s->sys, "gettrace"); s->get_profile = attribute(s->sys, "getprofile");
+    s->modules = Py_NewRef(PyImport_GetModuleDict());
+    s->public_builtins = PyDict_New(); s->sys_facade = PyModule_New("sys");
+    s->sys_calls = PyDict_New(); s->allowed = PySet_New(NULL); s->loaded = PyDict_New();
+    s->exception_types = PyList_New(0);
+    if (!s->sys || !s->builtins || !s->gc_enabled || !s->gc_threshold || !s->gc_frozen || !s->perf
+        || !s->get_switch || !s->get_trace || !s->get_profile || !s->public_builtins || !s->sys_facade
+        || !s->sys_calls || !s->allowed || !s->loaded || !s->exception_types)
+        { fail(s, "cannot initialize private runtime controls"); return s; }
+    PyObject *builtins = PyModule_GetDict(s->builtins);
+    s->original_import = Py_NewRef(PyDict_GetItemString(builtins, "__import__"));
+    const char *safe[] = {"abs", "all", "any", "ascii", "bin", "bool", "chr", "dict", "divmod", "enumerate",
+        "filter", "float", "format", "frozenset", "hash", "hex", "int", "isinstance", "issubclass", "iter",
+        "len", "list", "map", "max", "min", "next", "oct", "ord", "pow", "range", "repr", "reversed",
+        "round", "set", "slice", "sorted", "str", "sum", "tuple", "zip", "__build_class__", NULL};
+    for (int i = 0; safe[i]; ++i) {
+        PyObject *value = PyDict_GetItemString(builtins, safe[i]);
+        if (!value || PyDict_SetItemString(s->public_builtins, safe[i], value))
+            { fail(s, "cannot prepare builtin surface"); return s; }
+    }
+    Py_ssize_t position = 0;
+    PyObject *key, *value;
+    while (PyDict_Next(builtins, &position, &key, &value)) {
+        if (PyType_Check(value) && PyType_IsSubtype((PyTypeObject *)value, (PyTypeObject *)PyExc_BaseException)) {
+            if (PyList_Append(s->exception_types, value) || PyDict_SetItem(s->public_builtins, key, value))
+                { fail(s, "cannot pin builtin exception identities"); return s; }
+        }
+    }
+    for (PyMethodDef *method = sys_methods; method->ml_name; ++method) {
+        if (!strncmp(method->ml_name, "settrace", 8) || !strcmp(method->ml_name, "setprofile") || !strcmp(method->ml_name, "addaudithook")) {
+            if (!store(PyModule_GetDict(s->sys), method->ml_name, PyCFunction_NewEx(method, NULL, NULL)))
+                { fail(s, "cannot restrict interpreter callback registration"); return s; }
+        } else if (!store(s->sys_calls, method->ml_name, attribute(s->sys, method->ml_name)))
+            { fail(s, "cannot capture private interpreter controls"); return s; }
+        if (!store(PyModule_GetDict(s->sys_facade), method->ml_name, PyCFunction_NewEx(method, NULL, NULL)))
+            { fail(s, "cannot construct interpreter facade"); return s; }
+    }
+    const char *constants[] = {"version_info", "maxsize", "float_info", "int_info", NULL};
+    for (int i = 0; constants[i]; ++i)
+        if (!store(PyModule_GetDict(s->sys_facade), constants[i], attribute(s->sys, constants[i])))
+            { fail(s, "cannot capture interpreter constants"); return s; }
+    PyObject *guard = PyCFunction_NewEx(&import_method, NULL, NULL);
+    if (!guard || PyDict_SetItemString(builtins, "__import__", guard)
+        || PyDict_SetItemString(s->public_builtins, "__import__", guard))
+        { Py_XDECREF(guard); fail(s, "cannot install admitted import surface"); return s; }
+    Py_DECREF(guard);
+    if (PyDict_DelItemString(s->modules, "gc")) { fail(s, "cannot privatize GC controls"); return s; }
+    Py_XDECREF(gc); Py_XDECREF(time);
+    return s;
+}
+SP_EXPORT int sp_allow(Sp *s, const char *name) {
+    if (s->closed || banned_module(name)) return fail(s, "not supported: dependency admission");
+    PyObject *key = PyUnicode_FromString(name);
+    if (!key) return fail(s, "dependency name allocation failed");
+    int ok = PySet_Add(s->allowed, key) == 0;
+    Py_DECREF(key);
+    return ok;
+}
+SP_EXPORT int sp_preload(Sp *s, const char *name) {
+    if (!sp_allow(s, name)) return 0;
+    PyObject *module = !strcmp(name, "sys") ? Py_NewRef(s->sys_facade) : PyImport_ImportModule(name);
+    if (!module) { PyErr_Clear(); return fail(s, "not supported: dependency initialization failed"); }
+    Py_DECREF(module);
+    return !s->violation;
+}
+SP_EXPORT int sp_compile(Sp *s, const char *source, const char *entry) {
+    if (s->sealed || s->error[0]) return fail(s, "adapter already sealed or failed");
+    s->scope = PyDict_New();
+    if (!s->scope || PyDict_SetItemString(s->scope, "__builtins__", s->public_builtins)
+        || !store(s->scope, "__name__", PyUnicode_FromString("measured")))
+        return fail(s, "cannot allocate measured namespace");
+    PyObject *result = PyRun_StringFlags(source, Py_file_input, s->scope, s->scope, NULL);
+    if (!result) { PyErr_Clear(); return fail(s, "not supported: declaration initialization failed"); }
+    Py_DECREF(result);
+    s->function = PyDict_GetItemString(s->scope, entry);
+    if (!s->function || !PyFunction_Check(s->function)) return fail(s, "entry must be an exact Python function");
+    Py_INCREF(s->function);
+    return 1;
+}
+SP_EXPORT int sp_seal(Sp *s) {
+    if (s->error[0] || s->violation || !s->function || s->sealed) return fail(s, "cannot seal interpreter baseline");
+    if (!scalar_state(s, &s->enabled_base, s->threshold_base, &s->frozen_base, &s->switch_base)
+        || !threads(&s->threads_base)) return fail(s, "cannot capture interpreter state");
+    s->recursion_base = Py_GetRecursionLimit();
+    s->trace_base = PyObject_CallNoArgs(s->get_trace); s->profile_base = PyObject_CallNoArgs(s->get_profile);
+    PyThreadState *thread = PyThreadState_Get();
+    s->trace_function_base = thread->c_tracefunc; s->profile_function_base = thread->c_profilefunc;
+    s->trace_object_base = Py_XNewRef(thread->c_traceobj); s->profile_object_base = Py_XNewRef(thread->c_profileobj);
+    s->builtins_base = PyDict_Copy(PyModule_GetDict(s->builtins));
+    s->public_base = PyDict_Copy(s->public_builtins); s->modules_base = PyDict_Copy(s->modules);
+    s->scope_base = PyDict_Copy(s->scope);
+    s->facade_base = PyDict_Copy(PyModule_GetDict(s->sys_facade));
+    s->defaults = Py_XNewRef(PyFunction_GetDefaults(s->function));
+    s->kwdefaults = Py_XNewRef(PyFunction_GetKwDefaults(s->function));
+    s->kwdefaults_base = s->kwdefaults ? PyDict_Copy(s->kwdefaults) : NULL;
+    s->attributes = attribute(s->function, "__dict__");
+    s->attributes_base = s->attributes ? PyDict_Copy(s->attributes) : NULL;
+    s->annotations = PyFunction_GetAnnotations(s->function);
+    Py_XINCREF(s->annotations);
+    s->annotations_base = s->annotations ? PyDict_Copy(s->annotations) : NULL;
+    s->code = Py_NewRef(PyFunction_GetCode(s->function));
+    if (!s->builtins_base || !s->public_base || !s->modules_base || !s->scope_base || !s->facade_base
+        || !s->attributes_base || !s->trace_base || !s->profile_base || !s->code || PyErr_Occurred())
+        return fail(s, "cannot capture immutable interpreter baseline");
+    Py_ssize_t position = 0;
+    PyObject *key;
+    Py_hash_t hash;
+    while (_PySet_NextEntry(s->allowed, &position, &key, &hash)) {
+        PyObject *module = PyDict_GetItemWithError(s->modules, key);
+        const char *name = PyUnicode_AsUTF8(key);
+        if (name && !strcmp(name, "sys")) module = s->sys_facade;
+        if (!module || PyDict_SetItem(s->loaded, key, module))
+            return fail(s, "not supported: incomplete preloaded module graph");
+    }
+    s->closed = 1;
+    s->sealed = 1;
+    return 1;
+}
+SP_EXPORT int sp_validate(Sp *s) {
+    if (!s->sealed || s->error[0] || s->violation) return fail(s, "interpreter policy violation");
+    int enabled; long threshold[3]; Py_ssize_t frozen; double interval;
+    mach_msg_type_number_t count;
+    if (!scalar_state(s, &enabled, threshold, &frozen, &interval) || !threads(&count))
+        return fail(s, "cannot validate interpreter state");
+    PyObject *trace = PyObject_CallNoArgs(s->get_trace), *profile = PyObject_CallNoArgs(s->get_profile);
+    int hooks = trace && profile && trace == s->trace_base && profile == s->profile_base;
+    Py_XDECREF(trace); Py_XDECREF(profile);
+    PyThreadState *thread = PyThreadState_Get();
+    if (!hooks || thread->c_tracefunc != s->trace_function_base || thread->c_profilefunc != s->profile_function_base
+        || thread->c_traceobj != s->trace_object_base || thread->c_profileobj != s->profile_object_base
+        || enabled != s->enabled_base || frozen != s->frozen_base || interval != s->switch_base
+        || memcmp(threshold, s->threshold_base, sizeof(threshold)) || count != s->threads_base
+        || Py_GetRecursionLimit() != s->recursion_base)
+        return fail(s, "not supported: interpreter state changed");
+    if (PyImport_GetModuleDict() != s->modules || PyDict_GetItemString(PyModule_GetDict(s->sys), "modules") != s->modules
+        || !same_map(s->modules, s->modules_base) || !same_map(PyModule_GetDict(s->builtins), s->builtins_base)
+        || !same_map(s->public_builtins, s->public_base) || !same_map(s->scope, s->scope_base)
+        || !same_map(PyModule_GetDict(s->sys_facade), s->facade_base))
+        return fail(s, "not supported: builtins or module state changed");
+    if (PyFunction_GetDefaults(s->function) != s->defaults || PyFunction_GetKwDefaults(s->function) != s->kwdefaults
+        || (s->kwdefaults && !same_map(s->kwdefaults, s->kwdefaults_base))
+        || PyFunction_GetAnnotations(s->function) != s->annotations
+        || (s->annotations && !same_map(s->annotations, s->annotations_base))
+        || PyFunction_GetCode(s->function) != s->code)
+        return fail(s, "not supported: function default or annotation state changed");
+    PyObject *attrs = attribute(s->function, "__dict__");
+    int unchanged = attrs == s->attributes && same_map(attrs, s->attributes_base);
+    Py_XDECREF(attrs);
+    if (!unchanged) return fail(s, "not supported: function attribute state changed");
+    return 1;
+}
+SP_EXPORT int sp_invoke(Sp *s, PyObject *args) {
+    if (!sp_validate(s)) return 0;
+    Py_CLEAR(s->result); Py_CLEAR(s->exception_type); Py_CLEAR(s->exception_value); Py_CLEAR(s->exception_args);
+    PyObject *before = PyObject_CallNoArgs(s->perf);
+    if (!before) return fail(s, "private invocation clock failed");
+    uint64_t start = PyLong_AsUnsignedLongLong(before);
+    Py_DECREF(before);
+    if (PyErr_Occurred()) return fail(s, "invalid invocation clock");
+    s->result = PyObject_CallObject(s->function, args);
+    if (!s->result) {
+        s->exception_value = PyErr_GetRaisedException();
+        if (s->exception_value) s->exception_type = Py_NewRef((PyObject *)Py_TYPE(s->exception_value));
+    }
+    PyObject *after = PyObject_CallNoArgs(s->perf);
+    if (!after) return fail(s, "private invocation clock failed");
+    uint64_t stop = PyLong_AsUnsignedLongLong(after);
+    Py_DECREF(after);
+    if (PyErr_Occurred() || stop <= start) return fail(s, "invalid invocation clock interval");
+    s->elapsed_ns = stop - start;
+    if (!sp_validate(s)) return 0;
+    if (!s->result) {
+        int pinned = 0;
+        for (Py_ssize_t i = 0; i < PyList_GET_SIZE(s->exception_types); ++i)
+            if (PyList_GET_ITEM(s->exception_types, i) == s->exception_type) { pinned = 1; break; }
+        if (!pinned) return fail(s, "not supported: exception class identity");
+        if (s->exception_type == PyExc_RecursionError || s->exception_type == PyExc_MemoryError)
+            return fail(s, "Python invocation exceeded an interpreter resource limit");
+        if (!s->exception_value || Py_TYPE(s->exception_value) != (PyTypeObject *)s->exception_type)
+            return fail(s, "not supported: exception value");
+        s->exception_args = PyException_GetArgs(s->exception_value);
+        if (!s->exception_args || !PyTuple_CheckExact(s->exception_args))
+            return fail(s, "not supported: exception arguments");
+    }
+    return 1;
+}
+SP_EXPORT uint64_t sp_elapsed_ns(Sp *s) { return s->elapsed_ns; }
+SP_EXPORT int sp_raised(Sp *s) { return s->result == NULL; }
+SP_EXPORT PyObject *sp_result(Sp *s) { return Py_XNewRef(s->result ? s->result : s->exception_args); }
+SP_EXPORT const char *sp_exception_name(Sp *s) {
+    return s->exception_type ? ((PyTypeObject *)s->exception_type)->tp_name : NULL;
+}
+SP_EXPORT int sp_collect(Sp *s) {
+    if (!sp_validate(s)) return 0;
+    if (PyGC_Collect() < 0 || PyErr_Occurred()) return fail(s, "private full GC failed");
+    return sp_validate(s);
+}
+SP_EXPORT int sp_kind(PyObject *value) {
+    if (value == Py_None) return 1;
+    if (PyBool_Check(value)) return 2;
+    if (PyLong_CheckExact(value)) return 3;
+    if (PyFloat_CheckExact(value)) return 4;
+    if (PyUnicode_CheckExact(value)) return 5;
+    if (PyList_CheckExact(value)) return 6;
+    if (PyTuple_CheckExact(value)) return 7;
+    if (PyDict_CheckExact(value)) return 8;
+    if (PySet_CheckExact(value)) return 9;
+    if (PyFrozenSet_CheckExact(value)) return 10;
+    return 0;
+}
+SP_EXPORT int sp_boolean(PyObject *value) { return value == Py_True; }
+SP_EXPORT double sp_float(PyObject *value) { return PyFloat_AS_DOUBLE(value); }
+SP_EXPORT PyObject *sp_string_bytes(PyObject *value) { return PyUnicode_AsEncodedString(value, "utf-8", "surrogatepass"); }
+SP_EXPORT PyObject *sp_integer_bytes(PyObject *value) {
+    size_t bits = _PyLong_NumBits(value);
+    if (bits == (size_t)-1 && PyErr_Occurred()) return NULL;
+    if (bits > 8 * 1024 * 1024) { PyErr_SetString(PyExc_ValueError, "integer encoding limit"); return NULL; }
+    size_t length = bits / 8 + 1;
+    PyObject *bytes = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)length);
+    if (bytes && _PyLong_AsByteArray((PyLongObject *)value, (unsigned char *)PyBytes_AS_STRING(bytes), length, 1, 1))
+        Py_CLEAR(bytes);
+    return bytes;
+}
+SP_EXPORT const unsigned char *sp_bytes_data(PyObject *value, Py_ssize_t *length) {
+    *length = PyBytes_GET_SIZE(value);
+    return (const unsigned char *)PyBytes_AS_STRING(value);
+}
+SP_EXPORT Py_ssize_t sp_length(PyObject *value) {
+    switch (sp_kind(value)) {
+        case 6: return PyList_GET_SIZE(value);
+        case 7: return PyTuple_GET_SIZE(value);
+        case 8: return PyDict_Size(value);
+        case 9: case 10: return PySet_GET_SIZE(value);
+        default: return -1;
+    }
+}
+SP_EXPORT PyObject *sp_item(PyObject *value, Py_ssize_t index) {
+    return Py_NewRef(PyList_CheckExact(value) ? PyList_GET_ITEM(value, index) : PyTuple_GET_ITEM(value, index));
+}
+SP_EXPORT int sp_dict_next(PyObject *value, Py_ssize_t *position, PyObject **key, PyObject **item) {
+    return PyDict_Next(value, position, key, item);
+}
+SP_EXPORT int sp_set_next(PyObject *value, Py_ssize_t *position, PyObject **item) {
+    Py_hash_t hash;
+    return _PySet_NextEntry(value, position, item, &hash);
+}
+SP_EXPORT PyObject *sp_none(void) { return Py_NewRef(Py_None); }
+SP_EXPORT PyObject *sp_new_bool(int value) { return PyBool_FromLong(value); }
+SP_EXPORT PyObject *sp_new_float(double value) { return PyFloat_FromDouble(value); }
+SP_EXPORT PyObject *sp_new_int(const char *value) { return PyLong_FromString(value, NULL, 10); }
+SP_EXPORT PyObject *sp_new_string(const char *value, Py_ssize_t length) { return PyUnicode_DecodeUTF8(value, length, "surrogatepass"); }
+SP_EXPORT PyObject *sp_new_list(Py_ssize_t length) { return PyList_New(length); }
+SP_EXPORT PyObject *sp_new_tuple(Py_ssize_t length) { return PyTuple_New(length); }
+SP_EXPORT PyObject *sp_new_dict(void) { return PyDict_New(); }
+SP_EXPORT int sp_set_item(PyObject *container, Py_ssize_t index, PyObject *value) {
+    Py_INCREF(value);
+    return PyList_CheckExact(container) ? PyList_SetItem(container, index, value) : PyTuple_SetItem(container, index, value);
+}
+SP_EXPORT int sp_dict_set(PyObject *container, PyObject *key, PyObject *value) { return PyDict_SetItem(container, key, value); }

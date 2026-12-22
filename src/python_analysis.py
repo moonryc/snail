@@ -1,6 +1,7 @@
 # Trusted, metadata-only parser. This process never executes submitted source.
 import ast
 import builtins
+import copy
 import io
 import json
 import symtable
@@ -11,7 +12,7 @@ DENIED = {
     '__del__', '__builtins__', '__import__', 'eval', 'exec', 'compile',
     'globals', 'locals', 'vars', 'getattr', 'setattr', 'delattr', 'dir',
     'type', 'object', 'super', 'id', 'breakpoint', 'input', 'open', 'print',
-    'settrace', 'setprofile', 'addaudithook', 'finalize',
+    'settrace', 'setprofile', 'addaudithook', 'finalize', 'attrgetter', 'methodcaller',
 }
 MODULE_DENIED = {
     'gc', 'weakref', '_weakref', 'atexit', 'signal', '_signal', 'os', 'posix',
@@ -134,10 +135,14 @@ def inspect_function(node, source, packages, entry):
 def dedent_tokens(source, indent):
     if not indent:
         return source
-    protected = set()
+    protected, fstrings = set(), []
     for token in tokenize.generate_tokens(io.StringIO(source).readline):
         if token.type == tokenize.STRING:
             protected.update(range(token.start[0] + 1, token.end[0] + 1))
+        elif token.type == tokenize.FSTRING_START:
+            fstrings.append(token.start[0])
+        elif token.type == tokenize.FSTRING_END:
+            protected.update(range(fstrings.pop() + 1, token.end[0] + 1))
     return ''.join(line[len(indent):] if index not in protected and line.startswith(indent) else line
                    for index, line in enumerate(source.splitlines(keepends=True), 1))
 
@@ -158,7 +163,7 @@ def analyze(request):
                 first = min([node.lineno] + [d.lineno for d in node.decorator_list])
                 if first == start and node.end_lineno == end:
                     matches.append((node, parent))
-            elif isinstance(node, ast.ClassDef):
+            elif isinstance(node, ast.ClassDef) and parent is None:
                 visit(node.body, node)
     visit(tree.body)
     if len(matches) != 1:
@@ -223,6 +228,19 @@ def analyze(request):
             return sum(map(len, rows[:position[0] - 1])) + position[1]
         measured = measured[:offset(tokens[left].end)] + measured[offset(stop):]
     normalized = ast.parse(measured)
+    expected = copy.deepcopy(node)
+    expected.decorator_list = []
+    if receiver is not None:
+        count = len(expected.args.posonlyargs) + len(expected.args.args)
+        if len(expected.args.defaults) == count:
+            expected.args.defaults = expected.args.defaults[1:]
+        if expected.args.posonlyargs:
+            expected.args.posonlyargs = expected.args.posonlyargs[1:]
+        else:
+            expected.args.args = expected.args.args[1:]
+    expected = ast.Module(body=[expected], type_ignores=[])
+    if ast.dump(expected, include_attributes=False) != ast.dump(normalized, include_attributes=False):
+        refuse('source adapter changed executable nodes or string constants')
     declaration = normalized.body[0]
     globals_used = inspect_function(declaration, measured, set(request.get('packages', [])), entry)
     if parent is not None:
@@ -232,13 +250,49 @@ def analyze(request):
             refuse('method uses an implicit module global')
     if request.get('file'):
         bindings = symtable.symtable(full, '<source>', 'exec')
+        entry_bindings = []
+        class ModuleBindings(ast.NodeVisitor):
+            def visit_FunctionDef(self, value):
+                if value.name == entry:
+                    entry_bindings.append(value)
+            visit_AsyncFunctionDef = visit_FunctionDef
+            visit_ClassDef = visit_FunctionDef
+            def visit_Lambda(self, value):
+                pass
+            def visit_Name(self, value):
+                if value.id == entry and isinstance(value.ctx, (ast.Store, ast.Del)):
+                    entry_bindings.append(value)
+            def visit_Import(self, value):
+                if any((alias.asname or alias.name.split('.')[0]) == entry for alias in value.names):
+                    entry_bindings.append(value)
+            def visit_ImportFrom(self, value):
+                if any((alias.asname or alias.name) == entry for alias in value.names):
+                    entry_bindings.append(value)
+            def visit_ExceptHandler(self, value):
+                if value.name == entry:
+                    entry_bindings.append(value)
+                self.generic_visit(value)
+            def visit_MatchAs(self, value):
+                if value.name == entry:
+                    entry_bindings.append(value)
+                self.generic_visit(value)
+            visit_MatchStar = visit_MatchAs
+            def visit_MatchMapping(self, value):
+                if value.rest == entry:
+                    entry_bindings.append(value)
+                self.generic_visit(value)
+        ModuleBindings().visit(tree)
+        if any(value.get_name() == '__builtins__' and (value.is_assigned() or value.is_imported()) for value in bindings.get_symbols()):
+            refuse('rebound builtins context')
+        if parent is None and entry in globals_used and entry_bindings != [node]:
+            refuse('rebound entry is an implicit module global')
         for symbol in bindings.get_symbols():
             name = symbol.get_name()
             if name in globals_used | set(decorators) and (symbol.is_assigned() or symbol.is_imported()):
                 if not (parent is None and name == entry):
                     refuse('shadowed builtin or implicit module global ' + name)
         if parent is not None:
-            context = next(child for child in bindings.get_children() if child.get_name() == parent.name)
+            context = next(child for child in bindings.get_children() if child.get_name() == parent.name and child.get_lineno() == parent.lineno)
             for symbol in context.get_symbols():
                 if symbol.get_name() in decorators and (symbol.is_assigned() or symbol.is_imported()):
                     refuse('shadowed builtin decorator ' + symbol.get_name())

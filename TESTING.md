@@ -476,3 +476,26 @@ compilation, with the expected unrecognized `python` field.
 analysis: four contracts passed in 4.01 s (12.48 s compilation). Submitted code is
 parsed, never executed, by this metadata subprocess. Method checks preserve
 multiline string content and reject used receivers or multi-method ranges.
+
+Source adaptation now independently compares the measured AST with the original
+selection, normalizing only the agreed receiver/decorator context. The initial
+formatted-string contract failed (5/6 passed, 4.32 s); protecting formatted-string
+token spans makes all six declaration contracts pass in 4.27 s.
+
+The native bridge has an isolated-child unit contract for exact values and
+aliases, equivalent mutation, state/callback refusals, resource failures, and
+private full-GC revalidation of an earlier argument graph. Its initial seven
+fixtures pass (one Rust contract, 25.98 s; compile 6.94 s). Child startup and
+selected-runtime inventory checks dominate this contract. The GC fixture is
+internal and independently exercises the guard; manifest admission still refuses
+its finalizer/default constructs. No candidate can enable this fixture, and no
+candidate invokes GC. Execution manifests remain disabled until the isolated
+worker and selection integration are complete.
+
+The related declaration/native set passes **7/7** in 29.42 s (compile 2.46 s).
+A focused exception-class contract then failed in 3.59 s: identity admission must
+not invoke a custom metaclass hash. Comparing strongly pinned class pointers
+fixes it. The expanded native contract passes all ten isolated fixtures in
+36.38 s (compile 3.05 s), including private trace/profile function/object state
+changes that do not alter the public getter's `None` result. No state is reset
+and no timing is retained after a violation.

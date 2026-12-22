@@ -11,6 +11,11 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
+#[cfg(snail_python_native)]
+pub(crate) mod canonical;
+#[cfg(snail_python_native)]
+pub(crate) mod native;
+
 const ANALYSIS: &str = include_str!("python_analysis.py");
 const METADATA: &str = r#"
 import sys, sysconfig, os, json
@@ -365,6 +370,39 @@ mod tests {
         assert_eq!(declaration.decorators, ["staticmethod"]);
         let again = runtime.analyze(&declaration.code, Some("f"), &[]).unwrap();
         assert_eq!(declaration.ast, again.ast);
+    }
+    #[test]
+    fn python_ast_proof_preserves_fstrings_and_receiver_defaults() {
+        let runtime = runtime();
+        let file = "class C:\n    def f(self=(1, 2), xs=()):\n        return f'''first\n  {xs!r}\n        last'''\n";
+        let declaration = runtime.analyze_range(file, 2, 5, Some("f"), &[]).unwrap();
+        let control = runtime
+            .analyze(
+                "def f(xs=()):\n    return f'''first\n  {xs!r}\n        last'''\n",
+                Some("f"),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(declaration.ast, control.ast);
+    }
+    #[test]
+    fn python_source_context_cannot_shadow_builtins_or_rebind_entry() {
+        let runtime = runtime();
+        for (file, start, end) in [
+            ("len = sorted\ndef f(xs):\n    return len(xs)\n", 2, 3),
+            ("def f(xs):\n    return f is sorted\nf = sorted\n", 1, 2),
+            (
+                "class C:\n    staticmethod = list\n    @staticmethod\n    def f(xs):\n        return xs\n",
+                3,
+                5,
+            ),
+        ] {
+            assert!(
+                runtime
+                    .analyze_range(file, start, end, Some("f"), &[])
+                    .is_err()
+            );
+        }
     }
     #[test]
     fn python_unused_receiver_and_exact_single_method_ranges() {
