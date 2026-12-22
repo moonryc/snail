@@ -273,6 +273,10 @@ mod tests {
         assert!(!fact.matches(sql, &other));
         other = schema.clone(); other.binding.snapshot_digest[0] ^= 1;
         assert!(!fact.matches(sql, &other));
+        other = schema.clone(); other.binding.source_digest[0] ^= 1;
+        assert!(!fact.matches(sql, &other));
+        other = schema.clone(); other.binding.device += 1;
+        assert!(!fact.matches(sql, &other));
     }
 
     #[test]
