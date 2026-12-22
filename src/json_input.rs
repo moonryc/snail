@@ -46,8 +46,10 @@ pub(crate) fn parse(input: &[u8]) -> Result<Value, Error> {
     }
     let mut value: Value =
         serde_json::from_slice(input).map_err(|e| Error::invalid(format!("invalid JSON: {e}")))?;
-    let python = value["language"] == "python";
-    normalize(&mut value, python, false, true)?;
+    // Native scalar backends preserve raw integer/real token distinctions.
+    // SQLite's caller data is restricted to scalars and byte arrays.
+    let native_exact = value["language"] == "python" || value["language"] == "sqlite";
+    normalize(&mut value, native_exact, false, true)?;
     Ok(value)
 }
 pub(crate) fn canonical(value: &Value, python: bool) -> Result<Vec<u8>, Error> {
