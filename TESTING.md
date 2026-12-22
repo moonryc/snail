@@ -703,3 +703,9 @@ method round-trip red0/1,0.31 s; green1/1,1.33 s (compile1.35 s).
 Clean-checkout offline portability checks exposed worker-only dead code when the
 native adapter is absent; capability-gating fixed it without suppressing warnings.
 All-target no-SDK clippy passed3.03 s; selected-SDK offline build passed18.57 s.
+
+Monitoring admission/alias contracts: red0/1,0.24 s; green1/1,0.72 s (compile2.63 s).
+A trusted state-only fixture reserves one monitoring tool without installing a
+callback: bypassing registry validation gives red0/1,0.50 s; the guard restores
+green1/1,0.53 s. The report fingerprints all six tool IDs/event masks. Existing
+GC contracts are unchanged. All-target clippy passed4.42 s.

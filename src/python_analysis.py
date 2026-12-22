@@ -10,6 +10,7 @@ import sys
 import tokenize
 
 DENIED = {
+    'monitoring',
     '__del__', '__builtins__', '__import__', 'eval', 'exec', 'compile',
     'globals', 'locals', 'vars', 'getattr', 'setattr', 'delattr', 'dir',
     'type', 'object', 'super', 'id', 'breakpoint', 'input', 'open', 'print',
@@ -54,6 +55,14 @@ def annotation(node):
                             and (node.value is None or type(node.value) is str))
 
 
+def reject_monitoring_import(item):
+    names = [alias.name for alias in item.names] if isinstance(item, ast.Import) else [item.module or '']
+    if any(name == 'sys.monitoring' or name.startswith('sys.monitoring.') for name in names):
+        refuse('sys.monitoring instrumentation')
+    if isinstance(item, ast.ImportFrom) and item.module == 'sys' and any(alias.name == 'monitoring' for alias in item.names):
+        refuse('sys.monitoring instrumentation')
+
+
 def inspect_function(node, source, packages, entry):
     imported = {}
     for item in ast.walk(node):
@@ -66,6 +75,7 @@ def inspect_function(node, source, packages, entry):
         if isinstance(item, ast.Constant) and item.value == '__del__':
             refuse('__del__ dynamic finalization')
         if isinstance(item, (ast.Import, ast.ImportFrom)):
+            reject_monitoring_import(item)
             if isinstance(item, ast.ImportFrom) and item.level:
                 refuse('relative imports are not enabled')
             names = [alias.name for alias in item.names] if isinstance(item, ast.Import) else [item.module or '']
@@ -421,6 +431,7 @@ def dependency(request):
             if isinstance(item, ast.Constant) and item.value == '__del__':
                 refuse('__del__ dynamic finalization')
             if isinstance(item, (ast.Import, ast.ImportFrom)):
+                reject_monitoring_import(item)
                 names = [alias.name for alias in item.names] if isinstance(item, ast.Import) else [item.module or '']
                 if any(name.split('.')[0] in MODULE_DENIED | {'builtins'} for name in names):
                     refuse('prohibited package dependency')

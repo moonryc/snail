@@ -576,6 +576,7 @@ mod tests {
                 "exception_identity",
                 "trace_state",
                 "profile_state",
+                "monitoring_state",
                 "isolation",
                 "timezone",
                 "prefix",
@@ -648,9 +649,8 @@ mod tests {
                 "def f(xs):\n    return (True,1,1.0,-0.0,float('nan'),float('inf'),10**200,'\\ud800',{'a':xs,1:2},set([3,1,2]),frozenset([2,1]))\n"
             }
             "mutation" => "def f(xs):\n    xs.reverse()\n    return xs\n",
-            "alias" | "trace_state" | "profile_state" | "timezone" | "prefix" => {
-                "def f(xs):\n    return xs\n"
-            }
+            "alias" | "trace_state" | "profile_state" | "monitoring_state" | "timezone"
+            | "prefix" => "def f(xs):\n    return xs\n",
             "isolation" => {
                 "def f(xs):\n    import math\n    import unicodedata\n    return (sorted(xs),math.sqrt(4),unicodedata.normalize('NFC','e\\u0301'))\n"
             }
@@ -729,6 +729,41 @@ mod tests {
                 );
             }
             native.validate().unwrap();
+            return;
+        }
+        if mode == "monitoring_state" {
+            let settings = native.settings().unwrap();
+            assert!(settings.monitoring_active_tool_ids.is_empty());
+            assert_eq!(settings.monitoring_events, [0; 6]);
+            let monitoring = module_attribute(&native, &metadata, "sys", "monitoring");
+            let path = path_string(&metadata.library).unwrap();
+            let library = unsafe { dlopen(path.as_ptr(), 2 | 8) };
+            let pointer = unsafe { dlsym(library, c"PyObject_CallMethod".as_ptr()) };
+            assert!(!pointer.is_null());
+            let call = unsafe {
+                std::mem::transmute::<
+                    Ptr,
+                    unsafe extern "C" fn(Ptr, *const c_char, *const c_char, ...) -> Ptr,
+                >(pointer)
+            };
+            // A trusted fixture reserves an otherwise idle tool; it installs no callback.
+            let result = unsafe {
+                call(
+                    monitoring.pointer.as_ptr(),
+                    c"use_tool_id".as_ptr(),
+                    c"is".as_ptr(),
+                    2 as c_int,
+                    c"state contract".as_ptr(),
+                )
+            };
+            assert!(!result.is_null());
+            assert!(
+                native
+                    .validate()
+                    .unwrap_err()
+                    .message
+                    .contains("monitoring")
+            );
             return;
         }
         if matches!(mode.as_str(), "trace_state" | "profile_state") {

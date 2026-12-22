@@ -15,13 +15,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # CPython 3.12.16 is a source-only security release on macOS.
-      - name: Cache the selected CPython framework SDK
+      - name: Cache the selected CPython shared SDK
         id: python-sdk
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/snail-python-framework
-          key: cpython-3.12.16-framework-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageOS }}
-      - name: Build the selected CPython framework SDK
+          path: ${{ runner.temp }}/snail-python-sdk
+          key: cpython-3.12.16-shared-v3-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageOS }}
+      - name: Build the selected CPython shared SDK
         if: steps.python-sdk.outputs.cache-hit != 'true'
         shell: bash
         run: |
@@ -31,22 +31,21 @@ jobs:
           echo '710c3e75dac8b2f258d9cd0f76e5c4c2e9175fac9e249c98901552f7cf33b7dd  Python-3.12.16.tgz' | shasum -a 256 -c -
           tar -xzf Python-3.12.16.tgz
           cd Python-3.12.16
-          ./configure --enable-framework="$RUNNER_TEMP/snail-python-framework" --without-ensurepip --disable-test-modules
+          ./configure --prefix="$RUNNER_TEMP/snail-python-sdk" --enable-shared --without-ensurepip --disable-test-modules
           make -j3
-          # Neither install nor altinstall is safe here: both invoke the macOS
-          # app and Unix-tool installers. Install only the framework SDK targets.
-          make frameworkinstallstructure altbininstall libinstall inclinstall libainstall sharedinstall frameworkinstallmaclib
+          make altinstall
       - name: Verify and select the release shared CPython SDK
         shell: bash
         run: |
           set -euo pipefail
-          python_path="$RUNNER_TEMP/snail-python-framework/Python.framework/Versions/3.12/bin/python3.12"
-          "$python_path" -I -S -B - <<'PY'
+          python_path="$RUNNER_TEMP/snail-python-sdk/bin/python3.12"
+          "$python_path" -I -S -B - "$python_path" <<'PY'
           import os, struct, sys, sysconfig
           assert sys.implementation.name == 'cpython' and sys.version_info[:3] == (3, 12, 16)
           assert not any(sysconfig.get_config_var(name) for name in ('Py_DEBUG', 'Py_GIL_DISABLED', 'Py_TRACE_REFS'))
           assert struct.calcsize('P') == 8
-          assert sysconfig.get_config_var('Py_ENABLE_SHARED') or sysconfig.get_config_var('PYTHONFRAMEWORK')
+          assert os.path.realpath(sys.executable) == os.path.realpath(sys.argv[1]), 'select the CPython binary directly'
+          assert sysconfig.get_config_var('Py_ENABLE_SHARED') and not sysconfig.get_config_var('PYTHONFRAMEWORK')
           assert os.path.isfile(os.path.join(sysconfig.get_path('include'), 'Python.h'))
           libdir, name = (sysconfig.get_config_var(k) for k in ('LIBDIR', 'LDLIBRARY'))
           candidates = ([os.path.join(libdir, name)] if libdir and name else []) + [os.path.join(sys.base_prefix, 'Python')]

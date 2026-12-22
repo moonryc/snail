@@ -107,6 +107,8 @@ pub(crate) struct RuntimeSettings {
     pub recursion_limit: u32,
     pub thread_switch_interval_seconds: f64,
     pub live_os_threads: u64,
+    pub monitoring_active_tool_ids: Vec<u8>,
+    pub monitoring_events: [u64; 6],
 }
 #[cfg(snail_python_native)]
 impl RuntimeSettings {
@@ -114,6 +116,8 @@ impl RuntimeSettings {
         if !self.gc_enabled
             || self.recursion_limit == 0
             || self.live_os_threads == 0
+            || !self.monitoring_active_tool_ids.is_empty()
+            || self.monitoring_events.iter().any(|mask| *mask != 0)
             || !self.thread_switch_interval_seconds.is_finite()
             || self.thread_switch_interval_seconds <= 0.0
         {
@@ -790,6 +794,41 @@ mod tests {
                     .analyze_dependency(source, false)
                     .unwrap()
                     .is_empty()
+            );
+        }
+    }
+    #[test]
+    fn monitoring_and_thread_instrumentation_aliases_are_not_admitted() {
+        let metadata = runtime();
+        for body in [
+            "import sys\n    sys.monitoring.get_tool(0)",
+            "import sys as runtime\n    runtime.monitoring.get_tool(0)",
+            "from sys import monitoring as tools",
+            "import sys.monitoring as tools",
+            "from sys.monitoring import get_tool as lookup",
+            "import threading as threads\n    threads.settrace(None)",
+            "from threading import setprofile as profile",
+            "from threading import Timer as timer",
+            "import _thread as threads",
+        ] {
+            let source = format!("def f(xs):\n    {body}\n    return xs\n");
+            assert_eq!(
+                metadata
+                    .analyze(
+                        &source,
+                        Some("f"),
+                        &["sys".into(), "threading".into(), "_thread".into()]
+                    )
+                    .expect_err(body)
+                    .code,
+                ExitCode::Unsupported
+            );
+            assert_eq!(
+                metadata
+                    .analyze_dependency(&source, false)
+                    .expect_err(body)
+                    .code,
+                ExitCode::Unsupported
             );
         }
     }

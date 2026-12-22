@@ -15,6 +15,8 @@ typedef struct {
     PyObject *graph_names, *stdlib_names, *trusted_scopes;
     PyObject *gc_enabled, *gc_threshold, *gc_frozen, *perf, *tzset, *time_module;
     PyObject *get_switch, *get_trace, *get_profile;
+    PyObject *monitoring, *monitoring_get_tool, *monitoring_get_events;
+    unsigned long monitoring_events_base[6];
     PyObject *scope, *function, *result, *exception_type, *exception_value, *exception_args;
     PyObject *builtins_base, *public_base, *modules_base, *scope_base, *facade_base;
     PyObject *defaults, *kwdefaults, *kwdefaults_base, *attributes, *attributes_base;
@@ -324,6 +326,9 @@ SP_EXPORT Sp *sp_create(const char *program, const char *home, const char *stdli
     s->time_module = Py_XNewRef(time);
     s->get_switch = attribute(s->sys, "getswitchinterval");
     s->get_trace = attribute(s->sys, "gettrace"); s->get_profile = attribute(s->sys, "getprofile");
+    s->monitoring = attribute(s->sys, "monitoring");
+    s->monitoring_get_tool = s->monitoring ? attribute(s->monitoring, "get_tool") : NULL;
+    s->monitoring_get_events = s->monitoring ? attribute(s->monitoring, "get_events") : NULL;
     s->modules = Py_NewRef(PyImport_GetModuleDict());
     s->public_builtins = PyDict_New(); s->sys_facade = PyModule_New("sys");
     s->sys_calls = PyDict_New(); s->allowed = PySet_New(NULL); s->loaded = PyDict_New();
@@ -331,6 +336,8 @@ SP_EXPORT Sp *sp_create(const char *program, const char *home, const char *stdli
     s->exception_names = PyDict_New();
     s->exception_metadata = PyList_New(0);
     if (!s->sys || !s->builtins || !s->gc_enabled || !s->gc_threshold || !s->gc_frozen || !s->perf
+        || !s->monitoring || !s->monitoring_get_tool || !s->monitoring_get_events
+        || !PyModule_CheckExact(s->monitoring) || !PyCFunction_Check(s->monitoring_get_tool) || !PyCFunction_Check(s->monitoring_get_events)
         || !s->get_switch || !s->get_trace || !s->get_profile || !s->tzset || !s->time_module || !s->public_builtins || !s->sys_facade
         || !s->sys_calls || !s->allowed || !s->loaded || !s->exception_types || !s->exception_names || !s->exception_metadata)
         { fail(s, "cannot initialize private runtime controls"); return s; }
@@ -470,11 +477,30 @@ SP_EXPORT int sp_compile(Sp *s, const char *source, const char *entry) {
     Py_INCREF(s->function);
     return 1;
 }
+/* Retained C getters inspect the interpreter's monitoring registry, not a public facade. */
+static int monitoring_state(Sp *s, int capture) {
+    if (PyDict_GetItemString(PyModule_GetDict(s->sys), "monitoring") != s->monitoring
+        || PyDict_GetItemString(PyModule_GetDict(s->monitoring), "get_tool") != s->monitoring_get_tool
+        || PyDict_GetItemString(PyModule_GetDict(s->monitoring), "get_events") != s->monitoring_get_events)
+        return fail(s, "not supported: sys.monitoring identity changed");
+    for (int id=0; id<6; ++id) {
+        PyObject *tool=PyObject_CallFunction(s->monitoring_get_tool, "i", id);
+        PyObject *events=PyObject_CallFunction(s->monitoring_get_events, "i", id);
+        unsigned long mask=events && PyLong_CheckExact(events) ? PyLong_AsUnsignedLong(events) : (unsigned long)-1;
+        int unchanged=tool==Py_None && mask==0 && !PyErr_Occurred();
+        Py_XDECREF(tool); Py_XDECREF(events);
+        if (!unchanged || (!capture && mask!=s->monitoring_events_base[id]))
+            return fail(s, "not supported: sys.monitoring interpreter state changed");
+        if (capture) s->monitoring_events_base[id]=mask;
+    }
+    return 1;
+}
 SP_EXPORT int sp_seal(Sp *s) {
     if (s->error[0] || s->violation || !s->function || s->sealed) return fail(s, "cannot seal interpreter baseline");
     if (!scalar_state(s, &s->enabled_base, s->threshold_base, &s->frozen_base, &s->switch_base)
         || !threads(&s->threads_base)) return fail(s, "cannot capture interpreter state");
     if (!s->enabled_base) return fail(s, "normal GC must be enabled before the interpreter baseline");
+    if (!monitoring_state(s, 1)) return 0;
     s->recursion_base = Py_GetRecursionLimit();
     s->trace_base = PyObject_CallNoArgs(s->get_trace); s->profile_base = PyObject_CallNoArgs(s->get_profile);
     PyThreadState *thread = PyThreadState_Get();
@@ -503,6 +529,7 @@ SP_EXPORT int sp_seal(Sp *s) {
 }
 SP_EXPORT int sp_validate(Sp *s) {
     if (!s->sealed || s->error[0] || s->violation) return fail(s, "interpreter policy violation");
+    if (!monitoring_state(s, 0)) return 0;
     for (Py_ssize_t i=0;i<PyList_GET_SIZE(s->exception_metadata);++i) {
         PyObject *record=PyList_GET_ITEM(s->exception_metadata,i);PyTypeObject *type=(PyTypeObject *)PyTuple_GET_ITEM(record,0);
         PyObject *namespace=PyType_GetDict(type);PyObject *owner=namespace ? PyDict_GetItemString(namespace,"__module__") : NULL;
@@ -545,9 +572,11 @@ SP_EXPORT int sp_validate(Sp *s) {
 SP_EXPORT const char *sp_settings(Sp *s) {
     if (!sp_validate(s)) return NULL;
     int length=snprintf(s->settings,sizeof(s->settings),
-        "{\"gc_enabled\":true,\"gc_thresholds\":[%ld,%ld,%ld],\"gc_frozen_objects\":%lld,\"recursion_limit\":%d,\"thread_switch_interval_seconds\":%.17g,\"live_os_threads\":%u}",
+        "{\"gc_enabled\":true,\"gc_thresholds\":[%ld,%ld,%ld],\"gc_frozen_objects\":%lld,\"recursion_limit\":%d,\"thread_switch_interval_seconds\":%.17g,\"live_os_threads\":%u,\"monitoring_active_tool_ids\":[],\"monitoring_events\":[%lu,%lu,%lu,%lu,%lu,%lu]}",
         s->threshold_base[0],s->threshold_base[1],s->threshold_base[2],(long long)s->frozen_base,
-        s->recursion_base,s->switch_base,(unsigned)s->threads_base);
+        s->recursion_base,s->switch_base,(unsigned)s->threads_base,
+        s->monitoring_events_base[0],s->monitoring_events_base[1],s->monitoring_events_base[2],
+        s->monitoring_events_base[3],s->monitoring_events_base[4],s->monitoring_events_base[5]);
     if (length<0 || (size_t)length>=sizeof(s->settings)) {fail(s,"interpreter settings exceeded bounds");return NULL;}
     return s->settings;
 }

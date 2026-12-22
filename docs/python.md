@@ -86,3 +86,9 @@ continues to sort object keys for deterministic identities; a regression in
 that canonicalization was caught and corrected. Enabling ordered JSON adds exact
 build dependencies `equivalent` 1.0.3, `foldhash` 0.2.0, `hashbrown` 0.17.2
 and `indexmap` 2.15.0.
+
+Interpreter instrumentation is not supported: `sys.monitoring` (including import
+aliases), tracing/profiling hooks, `threading`, `threading.Timer`, and `_thread`
+are refused. The runtime fingerprint includes all six monitoring tool IDs and
+event masks. Active monitoring tools or changed masks are rejected outside the
+invocation clocks, as are changes to the captured interpreter settings.

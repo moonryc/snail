@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Python rejects monitoring/thread instrumentation aliases and validates the interpreter monitoring registry outside invocation clocks.
+
 - Add the development Python native execution backend and its [runtime contract](docs/python.md).
   CLI integration and final verification remain in progress; the SQLite design is
   still a proposal.
