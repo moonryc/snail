@@ -1,6 +1,8 @@
 //! Foundations for a future SQLite backend. This module does not enable execution.
 
 pub mod authorization;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod boundary;
 pub mod options;
 pub mod parameters;
 pub mod resources;
@@ -10,3 +12,5 @@ pub mod runtime;
 pub mod snapshot;
 pub mod source;
 pub mod syntax;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod uri;
