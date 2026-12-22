@@ -39,7 +39,7 @@ pub mod syntax;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod uri;
 
-// Unwired until trusted, snapshot-bound schema introspection is implemented.
+// Semantic/catalog foundation; user-query execution is not wired yet.
 #[allow(dead_code)]
 pub(crate) mod admission;
 
@@ -50,7 +50,7 @@ pub(crate) fn unavailable() -> crate::error::Error {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod worker_policy_contract {
     #[test]
     fn cpu_allowance_has_the_shared_precise_ceiling() {

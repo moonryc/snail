@@ -1,13 +1,17 @@
 //! Conservative, unwired SQLite semantic admission foundation.
 //!
-//! This module cannot construct production schema facts yet. A future trusted
-//! introspector must build them from the same revalidated owned immutable
-//! snapshot, including source/copy identity, ordinary/view/virtual/shadow table kinds, column nullability
-//! and collations, ordinary-versus-generated/hidden columns, and complete
-//! non-partial/non-expression unique indexes.
+//! Its sole production constructor consumes a trusted catalog token issued
+//! only after FULL integrity_check of the revalidated immutable worker image.
+//! Introspection records actual table kinds, column nullability and collations,
+//! hidden/generated columns and complete non-partial/non-expression unique keys.
 //! Caller-supplied declarations and deserialization must never supply facts.
 //! This analysis never replaces SQLite prepare-tail, readonly, authorizer,
 //! resource or OS-boundary checks and never grants a worker readiness token.
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod catalog;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use catalog::verified_schema;
 
 use sqlparser::ast::{
     BinaryOperator, Expr, GroupByExpr, LimitClause, ObjectNamePart, OrderByKind, Query,
@@ -59,12 +63,22 @@ struct Table {
     unique_keys: Vec<UniqueKey>,
 }
 
-/// Opaque and non-deserializable. There is deliberately no production
-/// constructor until a snapshot-bound trusted schema introspector exists.
+/// Opaque and non-deserializable. Only the nested trusted catalog reader can
+/// construct production facts, from an integrity-checked worker connection.
 #[derive(Clone, Debug)]
 pub(crate) struct VerifiedSchema {
     binding: SnapshotBinding,
     tables: Vec<Table>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl VerifiedSchema {
+    pub(super) fn matches_image(&self, image: &super::snapshot::ImageStamp) -> bool {
+        self.binding.source_digest == image.digest
+            && self.binding.snapshot_digest == image.digest
+            && self.binding.device == image.device
+            && self.binding.inode == image.inode
+    }
 }
 
 /// Preliminary facts are bound to exact SQL bytes and one owned snapshot.
@@ -74,6 +88,7 @@ pub(crate) struct AdmissionFacts {
     sql: String,
     ordered: bool,
     total_order: bool,
+    table_name: String,
 }
 
 impl AdmissionFacts {
@@ -81,6 +96,9 @@ impl AdmissionFacts {
     /// actual owned snapshot against this schema immediately before preparation.
     pub(crate) fn matches(&self, sql: &str, schema: &VerifiedSchema) -> bool {
         self.sql.as_bytes() == sql.as_bytes() && self.binding == schema.binding
+    }
+    pub(crate) fn table_name(&self) -> &str {
+        &self.table_name
     }
     pub(crate) fn ordered(&self) -> bool {
         self.ordered
@@ -394,6 +412,7 @@ pub(crate) fn analyze(sql: &str, schema: &VerifiedSchema) -> Result<AdmissionFac
         sql: sql.to_owned(),
         ordered,
         total_order,
+        table_name: table.name.clone(),
     })
 }
 

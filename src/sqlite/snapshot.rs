@@ -390,6 +390,15 @@ pub(crate) struct SnapshotDescriptor {
     directory: Inode,
 }
 
+/// Current descriptor identity and digest after fresh image validation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ImageStamp {
+    pub(super) digest: [u8; 32],
+    pub(super) device: u64,
+    pub(super) inode: u64,
+    pub(super) bytes: u64,
+}
+
 /// A verified non-owning view. It holds only the private copy directory and a
 /// read-only copy descriptor; dropping it closes handles but never unlinks.
 /// Fresh validation is still required before installation and preparation.
@@ -439,6 +448,23 @@ impl WorkerSnapshot {
 
     pub(crate) fn path(&self) -> &Path {
         &self.expected.path
+    }
+
+    pub(crate) fn revalidated_stamp(&self) -> Result<ImageStamp, &'static str> {
+        self.validate()?;
+        let metadata = self
+            .file
+            .metadata()
+            .map_err(|_| "cannot inspect SQLite copy descriptor")?;
+        if source::identity(&metadata)? != self.expected.file {
+            return Err("SQLite copy identity changed");
+        }
+        Ok(ImageStamp {
+            digest: self.expected.digest,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            bytes: metadata.len(),
+        })
     }
 
     fn check_entries(&self) -> Result<(), &'static str> {

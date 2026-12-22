@@ -799,3 +799,13 @@ harness OS policy. Missing-API red: 9.76 s, no tests ran. Related units: 38/38,
 59.73 s; routing/bootstrap integration: 4/4, 51.46 s. Slowest step: unit compilation,
 59.05 s. Callback ownership and the existing 500 ms bootstrap deadline compile;
 these tests do not establish functional connection or database execution.
+
+## SQLite catalog representation contracts
+
+Five pure tests in `src/sqlite/{connection,admission}/catalog.rs` cover exact typed
+FULL-integrity success, name quoting, allocation accounting, strict metadata
+scalars and unambiguous column lookup. Missing-API red: 6.83 s, no tests ran;
+related units: 43/43, 59.04 s; routing/bootstrap integration: 4/4, 39.83 s. Slowest
+step: unit compilation, 58.42 s. The opaque catalog token and sole schema factory
+compile, but these controls do not open a database or establish actual catalog,
+worker OS policy or query functionality. Normal SQLite execution is still refused.

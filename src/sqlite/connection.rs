@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 use libsqlite3_sys as ffi;
 
+mod catalog;
+pub(crate) use catalog::Catalog;
+
 use super::{authorization, boundary, resources, runtime, uri};
 
 #[derive(Clone, Debug)]
@@ -139,7 +142,11 @@ impl<'a> Connection<'a> {
     /// Failed bootstrap closes the handle before returning.
     pub fn open(ready: &'a boundary::Ready<'a>) -> Result<Self, &'static str> {
         let info = runtime::identity()?;
-        if !info.compile_options.iter().any(|s| s == "THREADSAFE=1")
+        if !info
+            .compile_options
+            .iter()
+            .any(|s| s == "ENABLE_COLUMN_METADATA")
+            || !info.compile_options.iter().any(|s| s == "THREADSAFE=1")
             || !info.compile_options.iter().any(|s| s == "ENABLE_API_ARMOR")
             || info
                 .compile_options
@@ -240,6 +247,10 @@ impl<'a> Connection<'a> {
         .ok_or("invalid SQLite existing cache size")?;
         if page_size <= 0 || prior_cache_bytes < i64::from(resources::CACHE_KIB) * 1024 {
             return Err("SQLite existing cache budget is below the fixed budget");
+        }
+        self.exec_static(c"PRAGMA threads=0")?;
+        if self.read_static_integer(c"PRAGMA threads")? != 0 {
+            return Err("cannot disable SQLite worker threads");
         }
         self.exec_static(c"PRAGMA temp_store=MEMORY")?;
         self.exec_static(c"PRAGMA cache_size=-1024")?;
