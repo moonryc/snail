@@ -552,3 +552,14 @@ Changed contracts: cache1/1,0.01 s (compile3.51 s); JSON4/4,<0.01 s
 (compile7.88 s). Related library152/152,6.01 s (compile0.10 s), no ignored
 contracts. SQL equality here is a wire-format unit contract, not a database
 transaction claim. These are correctness checks, not performance measurements.
+
+Reserved JSON field refusals name the decoded offending key and retain exit4;
+`json_input::tests::reserved_metadata_keys_are_refused_not_reinterpreted`1/1,
+<0.01 s (compile1.62 s). The input-limits guide documents both keys and the
+string-value control.
+
+Private timezone control accepts only the two declared correctness zones and
+uses the captured native callable, with interpreter-state checks around sealed
+switches. Native value control1/1,0.50 s (compile4.17 s); related Python11/11,
+5.64 s (compile3.80 s). This validates the bridge controls, not an end-to-end
+native worker protocol run.

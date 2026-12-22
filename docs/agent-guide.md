@@ -30,3 +30,11 @@ More: [exit codes](exit-codes.md), [execution and limits](execution.md), [report
 
 ## When to use
 Run snail on performance-sensitive TS/JS/SQL you write or change: loops over large data, large or frequent queries, and code a review flagged as slow. Also run it when the owner asks for speed. Skip it for other code.
+
+## Input limits
+
+The object keys `$serde_json::private::Number` and
+`$serde_json::private::RawValue` are reserved JSON representation metadata.
+Inputs containing either key are refused with exit4 and an error naming the
+key, rather than interpreting a data object as a scalar. This applies to all
+languages; the same text inside a string value is allowed.

@@ -39,7 +39,7 @@ pub(crate) fn parse(input: &[u8]) -> Result<Value, Error> {
             ) {
                 return Err(Error::new(
                     ExitCode::Unsupported,
-                    "reserved JSON metadata field is not supported in input data",
+                    format!("reserved JSON metadata field {name:?} is not supported in input data"),
                 ));
             }
         }
@@ -180,6 +180,15 @@ mod tests {
     }
     #[test]
     fn reserved_metadata_keys_are_refused_not_reinterpreted() {
+        for key in [
+            "$serde_json::private::Number",
+            "$serde_json::private::RawValue",
+        ] {
+            let input = serde_json::json!({"payload":{key:"3"}}).to_string();
+            let error = parse(input.as_bytes()).unwrap_err();
+            assert_eq!(error.code, ExitCode::Unsupported);
+            assert!(error.message.contains(key), "{error}");
+        }
         assert!(
             parse(br#"{"payload":{"\u0024serde_json::private::Number":"3"}}"#)
                 .unwrap_err()
