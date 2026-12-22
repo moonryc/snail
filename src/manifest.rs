@@ -367,16 +367,7 @@ pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedMan
     };
     let native_exact = matches!(manifest.language.as_str(), "python" | "sqlite");
     let canonical = crate::json_input::canonical(&hash_value, native_exact)?;
-    let mut generator_fields = serde_json::json!({"original":value["original"],"inputs":value["inputs"],"mocks":value.get("mocks").cloned().unwrap_or(serde_json::json!([]))});
-    if manifest.language == "sqlite" { generator_fields["sqlite"] = value["sqlite"].clone(); }
-    let generator_hash = Sha256::digest(crate::json_input::canonical(
-        &generator_fields,
-        native_exact,
-    )?);
-    let generation_seed = manifest
-        .inputs
-        .seed
-        .unwrap_or(u32::from_be_bytes(generator_hash[..4].try_into().unwrap()));
+    let generation_seed = shared_generation_seed(&value, &manifest.language, manifest.inputs.seed)?;
     Ok(ParsedManifest {
         active_workload: false,
         manifest,
@@ -387,6 +378,16 @@ pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedMan
         generation_seed,
         hash: format!("{:x}", Sha256::digest(canonical)),
     })
+}
+
+// Preserve the legacy shared seed derivation for other languages; SQLite adds
+// its own parameter/template options to identity, without claiming database
+// contents before the snapshot stage.
+pub(crate) fn shared_generation_seed(value: &Value, language: &str, explicit: Option<u32>) -> Result<u32, Error> {
+    let mut fields = serde_json::json!({"original":value["original"],"inputs":value["inputs"],"mocks":value.get("mocks").cloned().unwrap_or(serde_json::json!([]))});
+    if language == "sqlite" { fields["sqlite"] = value["sqlite"].clone(); }
+    let hash = Sha256::digest(crate::json_input::canonical(&fields, matches!(language, "python" | "sqlite"))?);
+    Ok(explicit.unwrap_or(u32::from_be_bytes(hash[..4].try_into().unwrap())))
 }
 
 // Raw SQLite validation deliberately precedes source-file resolution: until the
@@ -1231,6 +1232,17 @@ mod sqlite_raw_contracts {
         assert_eq!(parse_value(&value).code, ExitCode::Unsupported);
         value["original"]["code_file"]["start_line"] = json!(0);
         assert_eq!(parse_value(&value).code, ExitCode::InvalidManifest);
+    }
+    #[test]
+    fn sqlite_seed_identity_includes_parameter_options_without_hiding_explicit_seed() {
+        let a = valid();
+        let mut b = a.clone();
+        b["sqlite"]["template"] = json!("another.db");
+        assert_ne!(shared_generation_seed(&a, "sqlite", None).unwrap(), shared_generation_seed(&b, "sqlite", None).unwrap());
+        assert_eq!(shared_generation_seed(&a, "sqlite", Some(17)).unwrap(), 17);
+        assert_eq!(shared_generation_seed(&b, "sqlite", Some(17)).unwrap(), 17);
+        b = a.clone(); b["sqlite"]["parameters"][0] = json!({"type":"text"});
+        assert_ne!(shared_generation_seed(&a, "sqlite", None).unwrap(), shared_generation_seed(&b, "sqlite", None).unwrap());
     }
     #[test]
     fn typed_cases_and_independent_workloads_fail_closed() {
