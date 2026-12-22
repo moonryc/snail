@@ -382,3 +382,12 @@ the first parser-dependency build took 14.43 s (the slowest phase).
 `src/relative_imports.rs` has two parser/purity contracts (under 0.01 s, 5.93 s
 cold test linking). All fixtures are self-contained; no containment probes are
 part of this test class.
+
+## Correctness regression proofs
+
+`tests/review_regressions.rs` loads the small self-contained modules in
+`tests/review_regressions/`: receiver/template/class context, unresolved original
+bindings, keyset preconditions, distinct arguments, return/throw and
+null/undefined. Nine proofs passed in 2.28 s; the slowest phase is CLI startup
+and correctness checking. Execution proofs use quick mode. No private fixtures,
+installed packages, containment probes or precise performance runs are needed.

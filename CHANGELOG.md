@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### 1.5.0
+
+- Keep self-contained correctness regression proofs for receiver/class context,
+  unresolved bindings, keyset preconditions, distinct arguments and outcome values.
+
 - Load bounded, read-only relative TS/JS source modules in the existing isolated
   realm, preserving native namespaces and live bindings. Refuse cycles and
   side-effecting module initialization; resolve allowlisted packages per importer.
