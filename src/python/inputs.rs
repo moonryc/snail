@@ -5,6 +5,7 @@ use crate::error::{Error, ExitCode};
 use crate::manifest::{NumberDomain, TypeDescription};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(snail_python_native)]
 use std::collections::BTreeMap;
 
 pub(crate) const MAX_NODES: usize = 2_001_024;

@@ -17,7 +17,9 @@ pub(crate) mod canonical;
 pub(crate) mod dependencies;
 #[cfg(snail_python_native)]
 pub(crate) mod doctor;
+#[cfg(any(snail_python_native, test))]
 pub(crate) mod input_policy;
+#[cfg(any(snail_python_native, test))]
 pub(crate) mod inputs;
 #[cfg(snail_python_native)]
 pub(crate) mod isolation;
@@ -405,6 +407,7 @@ impl Metadata {
     ) -> Result<Declaration, Error> {
         self.analyze_request(json!({"source":source,"entry":entry,"packages":packages}))
     }
+    #[cfg(any(snail_python_native, test))]
     pub(crate) fn analyze_dependency(
         &self,
         source: &str,
