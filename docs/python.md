@@ -58,6 +58,8 @@ repeating SDK reads/hashes within that pass. Runtime metadata must name the same
 canonical files and expected hashes as the inventory. Dependency bytes are
 checked first; selection/configuration, runtime aliases and runtime bytes are
 checked last, immediately before loading the shared interpreter in the child.
+When runtime paths alias the same file, its byte check keeps the final alias's
+position rather than moving the last check earlier.
 The SDK and dependency tree must remain trusted and unchanged during the run;
 revalidation does not make checking and loading atomic against another process.
 

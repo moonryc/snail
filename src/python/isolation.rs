@@ -141,7 +141,9 @@ impl Inventory {
             if self.files.get(&canonical) != Some(expected) {
                 return Err(changed());
             }
-            runtime.insert(canonical, expected);
+            // Retain the last alias position so deduplication never moves a
+            // runtime byte check earlier than its previous final check.
+            runtime.insert(canonical, (expected, path));
         }
         // Verify non-runtime files first. Runtime aliases, selection/configuration
         // and bytes remain the final checks immediately before loading Python.
@@ -151,13 +153,15 @@ impl Inventory {
             }
         }
         metadata.validate_selection()?;
-        let mut checked = BTreeSet::new();
         for (path, expected) in &metadata.file_hashes {
             let canonical = path.canonicalize().map_err(|_| changed())?;
-            if runtime.get(&canonical).copied() != Some(expected) {
+            let Some((hash, last_alias)) = runtime.get(&canonical) else {
+                return Err(changed());
+            };
+            if *hash != expected {
                 return Err(changed());
             }
-            if checked.insert(canonical.clone()) {
+            if *last_alias == path {
                 Self::validate_file(&canonical, expected)?;
             }
         }
@@ -293,8 +297,9 @@ mod tests {
         let alias = root.join("runtime-alias");
         std::os::unix::fs::symlink(&runtime, &alias).unwrap();
         let mut aliased = metadata.clone();
-        aliased.file_hashes =
-            BTreeMap::from([(alias.clone(), metadata.file_hashes[&runtime].clone())]);
+        aliased
+            .file_hashes
+            .insert(alias.clone(), metadata.file_hashes[&runtime].clone());
         inventory.validate_metadata(&aliased).unwrap();
         std::fs::remove_file(&alias).unwrap();
         std::os::unix::fs::symlink(&dependency, &alias).unwrap();

@@ -44,6 +44,15 @@ fn run(
     (output, value)
 }
 fn passed(output: &Output, report: &Value) {
+    eprintln!(
+        "Python import budget evidence: {}",
+        json!({
+            "budget_ms": report["execution"]["budget_ms"],
+            "total_wall_ms": report["execution"]["total_wall_ms"],
+            "startup_ms": report["execution"]["startup_ms"],
+            "validation_ms": report["execution"]["validation_ms"],
+        })
+    );
     assert!(
         output.status.success(),
         "{}",
