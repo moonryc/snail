@@ -1897,12 +1897,12 @@ pub fn evaluate_cached<'a>(
         let reference_start = Instant::now();
         let reference_root = root.join("reference");
         fs::create_dir(&reference_root)
-            .map_err(|error| Error::internal(format!("create reference directory: {error}")))?;
+            .map_err(|error| Error::internal("create reference directory", error))?;
         let mut command = backend.command(
             0,
             codes[0]
                 .as_deref()
-                .ok_or_else(|| Error::internal("missing reference declaration"))?,
+                .map_err(|error| Error::internal("missing reference declaration", error))?,
             &reference_root,
             parsed,
         )?;
