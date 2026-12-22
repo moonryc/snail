@@ -2,6 +2,23 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    // libsqlite3-sys permits a system-library override and custom SQLite C
+    // options. The SQLite backend promises a pinned bundled build instead.
+    for name in [
+        "LIBSQLITE3_SYS_USE_PKG_CONFIG",
+        "LIBSQLITE3_FLAGS",
+        "SQLITE_MAX_VARIABLE_NUMBER",
+        "SQLITE_MAX_EXPR_DEPTH",
+        "SQLITE_MAX_COLUMN",
+    ] {
+        println!("cargo:rerun-if-env-changed={name}");
+        if let Some(value) = std::env::var_os(name) {
+            assert!(
+                name == "LIBSQLITE3_SYS_USE_PKG_CONFIG" && value == "0",
+                "SQLite build overrides are unsupported: unset {name}"
+            );
+        }
+    }
     println!("cargo:rustc-check-cfg=cfg(snail_python_native)");
     println!("cargo:rerun-if-changed=src/python_adapter.c");
     println!("cargo:rerun-if-env-changed=SNAIL_BUILD_PYTHON");
