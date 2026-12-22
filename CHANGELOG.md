@@ -1,15 +1,15 @@
 # Changelog
 
-## Unreleased
+## 1.6.0
+
+Python support. snail now checks and times Python 3 functions in a native worker, with the same correctness-first selection as TS/JS. See the [Python runtime contract](docs/python.md). SQLite execution is not supported yet.
 
 - Confirm Python gains with one prepared-batch parent clock, distribution-capped trusted-phase subtraction, immediate result/traceback release, and untimed result transfer. Use a separate reference worker and deterministic identity-reference release order for symmetric verification. Charge excess guard/hash/GC work and report the measured confirmable-gain estimate with per-phase excess.
 - Deduplicate SDK reads/hashes within each fresh startup validation pass while retaining selection/configuration, canonical inventory identity, regular-file, size and byte checks. Keep the child's final SDK checks immediately before loading; distinguish startup-budget exhaustion from correctness exhaustion.
 - Keep development/test verification optimized with assertions and overflow checks enabled; run native timing contracts against the freshly built release CLI.
 - Build the CI shared Python SDK without unused OpenSSL modules; retain evidence gracefully when SDK setup fails before tests.
 - Reserve Python post-check time from active primary-seed checks without double-counting the secondary seed; explain quick-budget correctness exhaustion and surrounding import/helper placement.
-
 - Python rejects monitoring/thread instrumentation aliases and validates the interpreter monitoring registry outside invocation clocks.
-
 - Add the Python native execution backend and its [runtime contract](docs/python.md).
   SQLite execution is not supported.
 - Preserve Python JSON object order and numeric kinds. Reserve the two serde_json
