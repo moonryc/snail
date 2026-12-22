@@ -1,0 +1,284 @@
+//! Unwired, capability-gated SQLite connection bootstrap.
+//!
+//! This module has no user-statement execution API. Its readiness token cannot
+//! currently be issued. Future worker integration must separately implement
+//! virtual-table/schema admission, prepare-tail/read-only checks, result bounds,
+//! deadline progress/interrupt backstops and the reviewed sampling protocol.
+
+use std::ffi::{CStr, c_char, c_void};
+use std::marker::PhantomData;
+use std::os::unix::ffi::OsStrExt;
+use std::ptr;
+use std::rc::Rc;
+
+use libsqlite3_sys as ffi;
+
+use super::{authorization, boundary, resources, runtime, uri};
+
+#[derive(Clone, Debug)]
+pub struct SetupIdentity {
+    pub runtime: runtime::RuntimeIdentity,
+    pub limits: resources::ConnectionLimits,
+    pub hard_heap_bytes: i64,
+    pub cache_kib: i32,
+}
+
+/// Borrows the OS readiness token, which in turn borrows the owned snapshot.
+/// Therefore safe code cannot clean up that snapshot while this handle exists.
+pub struct Connection<'a> {
+    db: *mut ffi::sqlite3,
+    _ready: &'a boundary::Ready<'a>,
+    _not_send: PhantomData<Rc<()>>,
+    setup: Option<SetupIdentity>,
+}
+
+unsafe extern "C" fn authorizer(
+    _context: *mut c_void,
+    action: i32,
+    first: *const c_char,
+    second: *const c_char,
+    database: *const c_char,
+    _view: *const c_char,
+) -> i32 {
+    // SQLite owns these strings for the duration of this callback.
+    unsafe fn text<'a>(ptr: *const c_char) -> Option<&'a str> {
+        if ptr.is_null() {
+            None
+        } else {
+            unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+        }
+    }
+    let decision = authorization::action(
+        action,
+        unsafe { text(first) },
+        unsafe { text(second) },
+        unsafe { text(database) },
+    );
+    if decision == authorization::Decision::Allow {
+        ffi::SQLITE_OK
+    } else {
+        ffi::SQLITE_DENY
+    }
+}
+
+impl<'a> Connection<'a> {
+    /// Open only the snapshot bound to a verified worker capability. At present
+    /// the capability issuer always fails closed, so this cannot be invoked in
+    /// safe code. Failed bootstrap closes the handle before returning.
+    pub fn open(ready: &'a boundary::Ready<'a>) -> Result<Self, &'static str> {
+        let info = runtime::identity()?;
+        if !info.compile_options.iter().any(|s| s == "THREADSAFE=1")
+            || !info.compile_options.iter().any(|s| s == "ENABLE_API_ARMOR")
+            || unsafe { ffi::sqlite3_threadsafe() } != 1
+        {
+            return Err("SQLite build options are incompatible");
+        }
+        let snapshot = ready.snapshot();
+        snapshot.validate()?;
+        let canonical =
+            std::fs::canonicalize(snapshot.path()).map_err(|_| "cannot resolve SQLite snapshot")?;
+        if canonical != snapshot.path() {
+            return Err("SQLite snapshot path changed");
+        }
+        let filename = uri::immutable_file_uri(&canonical)?;
+        // This setting is process-global and is legal only inside the owned,
+        // single-purpose worker represented by the readiness capability.
+        let current_heap = unsafe { ffi::sqlite3_hard_heap_limit64(-1) };
+        let heap = resources::bounded_heap(current_heap)?;
+        unsafe {
+            ffi::sqlite3_hard_heap_limit64(heap);
+        }
+        if unsafe { ffi::sqlite3_hard_heap_limit64(-1) } != heap {
+            return Err("cannot enforce SQLite hard heap limit");
+        }
+        let mut db = ptr::null_mut();
+        let rc = unsafe {
+            ffi::sqlite3_open_v2(
+                filename.as_ptr(),
+                &mut db,
+                ffi::SQLITE_OPEN_READONLY | ffi::SQLITE_OPEN_URI | ffi::SQLITE_OPEN_NOFOLLOW,
+                ptr::null(),
+            )
+        };
+        if rc != ffi::SQLITE_OK || db.is_null() {
+            if !db.is_null() && unsafe { ffi::sqlite3_close(db) } != ffi::SQLITE_OK {
+                return Err("SQLite open failed and connection cleanup failed");
+            }
+            return Err("cannot open owned SQLite snapshot read-only");
+        }
+        let mut conn = Self {
+            db,
+            _ready: ready,
+            _not_send: PhantomData,
+            setup: None,
+        };
+        if let Err(error) = conn.bootstrap(&canonical, info, heap) {
+            if conn.close_inner().is_err() {
+                return Err("SQLite setup failed and connection cleanup failed");
+            }
+            return Err(error);
+        }
+        Ok(conn)
+    }
+
+    fn bootstrap(
+        &mut self,
+        canonical: &std::path::Path,
+        info: runtime::RuntimeIdentity,
+        heap: i64,
+    ) -> Result<(), &'static str> {
+        if unsafe { ffi::sqlite3_db_readonly(self.db, c"main".as_ptr()) } != 1 {
+            return Err("SQLite snapshot is not read-only");
+        }
+        let actual = unsafe { ffi::sqlite3_db_filename(self.db, c"main".as_ptr()) };
+        if actual.is_null()
+            || unsafe { CStr::from_ptr(actual) }.to_bytes() != canonical.as_os_str().as_bytes()
+        {
+            return Err("SQLite opened a different snapshot");
+        }
+        self.config(ffi::SQLITE_DBCONFIG_DEFENSIVE, 1)?;
+        self.config(ffi::SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0)?;
+        if unsafe { ffi::sqlite3_enable_load_extension(self.db, 0) } != ffi::SQLITE_OK {
+            return Err("cannot disable SQLite extension loading");
+        }
+        self.config(ffi::SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0)?;
+        self.exec_static(c"PRAGMA temp_store=MEMORY")?;
+        self.exec_static(c"PRAGMA cache_size=-8192")?;
+        self.exec_static(c"PRAGMA mmap_size=0")?;
+        if self.read_static_integer(c"PRAGMA temp_store")? != 2
+            || self.read_static_integer(c"PRAGMA cache_size")? != -(resources::CACHE_KIB as i64)
+            || self.read_static_integer(c"PRAGMA mmap_size")? != 0
+        {
+            return Err("cannot enforce SQLite connection settings");
+        }
+        let current = resources::ConnectionLimits {
+            length: self.limit(ffi::SQLITE_LIMIT_LENGTH, -1),
+            sql_length: self.limit(ffi::SQLITE_LIMIT_SQL_LENGTH, -1),
+            expression_depth: self.limit(ffi::SQLITE_LIMIT_EXPR_DEPTH, -1),
+            compound_select: self.limit(ffi::SQLITE_LIMIT_COMPOUND_SELECT, -1),
+            variables: self.limit(ffi::SQLITE_LIMIT_VARIABLE_NUMBER, -1),
+        };
+        let limits = current.bounded()?;
+        for (kind, value) in [
+            (ffi::SQLITE_LIMIT_LENGTH, limits.length),
+            (ffi::SQLITE_LIMIT_SQL_LENGTH, limits.sql_length),
+            (ffi::SQLITE_LIMIT_EXPR_DEPTH, limits.expression_depth),
+            (ffi::SQLITE_LIMIT_COMPOUND_SELECT, limits.compound_select),
+            (ffi::SQLITE_LIMIT_VARIABLE_NUMBER, limits.variables),
+        ] {
+            self.limit(kind, value);
+            if self.limit(kind, -1) != value {
+                return Err("cannot enforce SQLite connection limit");
+            }
+        }
+        if unsafe { ffi::sqlite3_set_authorizer(self.db, Some(authorizer), ptr::null_mut()) }
+            != ffi::SQLITE_OK
+        {
+            return Err("cannot install SQLite authorizer");
+        }
+        self.setup = Some(SetupIdentity {
+            runtime: info,
+            limits,
+            hard_heap_bytes: heap,
+            cache_kib: resources::CACHE_KIB,
+        });
+        Ok(())
+    }
+
+    fn limit(&self, kind: i32, value: i32) -> i32 {
+        unsafe { ffi::sqlite3_limit(self.db, kind, value) }
+    }
+
+    fn config(&self, option: i32, value: i32) -> Result<(), &'static str> {
+        let mut result = -1i32;
+        // These documented sqlite3_db_config operations take int, int*.
+        if unsafe { ffi::sqlite3_db_config(self.db, option, value, &mut result as *mut i32) }
+            != ffi::SQLITE_OK
+            || result != value
+        {
+            return Err("cannot set SQLite defensive configuration");
+        }
+        result = -1;
+        if unsafe { ffi::sqlite3_db_config(self.db, option, -1i32, &mut result as *mut i32) }
+            != ffi::SQLITE_OK
+            || result != value
+        {
+            return Err("cannot verify SQLite defensive configuration");
+        }
+        Ok(())
+    }
+
+    fn exec_static(&self, sql: &CStr) -> Result<(), &'static str> {
+        if unsafe {
+            ffi::sqlite3_exec(
+                self.db,
+                sql.as_ptr(),
+                None,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        } != ffi::SQLITE_OK
+        {
+            return Err("cannot set SQLite connection configuration");
+        }
+        Ok(())
+    }
+
+    fn read_static_integer(&self, sql: &CStr) -> Result<i64, &'static str> {
+        let mut stmt = ptr::null_mut();
+        let rc = unsafe {
+            ffi::sqlite3_prepare_v2(self.db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut())
+        };
+        if rc != ffi::SQLITE_OK || stmt.is_null() {
+            if !stmt.is_null() {
+                unsafe {
+                    ffi::sqlite3_finalize(stmt);
+                }
+            }
+            return Err("cannot inspect SQLite connection configuration");
+        }
+        struct Statement(*mut ffi::sqlite3_stmt);
+        impl Drop for Statement {
+            fn drop(&mut self) {
+                unsafe {
+                    ffi::sqlite3_finalize(self.0);
+                }
+            }
+        }
+        let stmt = Statement(stmt);
+        if unsafe { ffi::sqlite3_step(stmt.0) } != ffi::SQLITE_ROW
+            || unsafe { ffi::sqlite3_column_count(stmt.0) } != 1
+            || unsafe { ffi::sqlite3_column_type(stmt.0, 0) } != ffi::SQLITE_INTEGER
+        {
+            return Err("invalid SQLite configuration response");
+        }
+        let value = unsafe { ffi::sqlite3_column_int64(stmt.0, 0) };
+        if unsafe { ffi::sqlite3_step(stmt.0) } != ffi::SQLITE_DONE {
+            return Err("invalid SQLite configuration response");
+        }
+        Ok(value)
+    }
+
+    pub fn setup_identity(&self) -> Option<&SetupIdentity> {
+        self.setup.as_ref()
+    }
+    fn close_inner(&mut self) -> Result<(), &'static str> {
+        if self.db.is_null() {
+            return Ok(());
+        }
+        if unsafe { ffi::sqlite3_close(self.db) } != ffi::SQLITE_OK {
+            return Err("cannot close SQLite connection");
+        }
+        self.db = ptr::null_mut();
+        Ok(())
+    }
+    pub fn close(mut self) -> Result<(), &'static str> {
+        self.close_inner()
+    }
+}
+
+impl Drop for Connection<'_> {
+    fn drop(&mut self) {
+        let _ = self.close_inner();
+    }
+}

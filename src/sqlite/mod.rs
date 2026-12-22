@@ -3,6 +3,8 @@
 pub mod authorization;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod boundary;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod connection;
 pub mod options;
 pub mod parameters;
 pub mod resources;
