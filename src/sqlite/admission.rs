@@ -3,7 +3,8 @@
 //! This module cannot construct production schema facts yet. A future trusted
 //! introspector must build them from the same revalidated owned immutable
 //! snapshot, including source/copy identity, table kinds, column nullability
-//! and collations, and complete non-partial/non-expression unique indexes.
+//! and collations, ordinary-versus-generated/hidden columns, and complete
+//! non-partial/non-expression unique indexes.
 //! Caller-supplied declarations and deserialization must never supply facts.
 //! This analysis never replaces SQLite prepare-tail, readonly, authorizer,
 //! resource or OS-boundary checks and never grants a worker readiness token.
@@ -25,6 +26,8 @@ struct SnapshotBinding {
 struct Column {
     name: String,
     non_null: bool,
+    /// Ordinary stored column, not hidden or generated.
+    plain: bool,
     /// Introspection verified the column's implicit comparison collation.
     binary_collation: bool,
 }
@@ -91,6 +94,7 @@ fn column<'a>(table: &'a Table, name: &str) -> Result<&'a Column, &'static str> 
     let mut matching = table.columns.iter().filter(|c| equal(&c.name, name));
     let found = matching.next().ok_or("column is absent from verified table schema")?;
     if matching.next().is_some() { return Err("ambiguous verified column name"); }
+    if !found.plain { return Err("hidden or generated columns are not admitted"); }
     if !found.binary_collation { return Err("column collation is not verified BINARY"); }
     Ok(found)
 }
@@ -248,7 +252,7 @@ mod tests {
             binding: SnapshotBinding { source_digest: [1; 32], snapshot_digest: [2; 32], device: 3, inode: 4 },
             tables: vec![Table {
                 name: "pages".into(), kind: TableKind::Ordinary,
-                columns: vec![Column { name: "id".into(), non_null: true, binary_collation: true }, Column { name: "title".into(), non_null: false, binary_collation: true }],
+                columns: vec![Column { name: "id".into(), non_null: true, plain: true, binary_collation: true }, Column { name: "title".into(), non_null: false, plain: true, binary_collation: true }],
                 unique_keys: vec![UniqueKey { columns: vec!["id".into()], complete_binary: true }],
             }],
         }
@@ -284,6 +288,8 @@ mod tests {
         assert!(analyze(sql, &nullable).is_err());
         let mut nonbinary = schema.clone(); nonbinary.tables[0].columns[0].binary_collation = false;
         assert!(analyze(sql, &nonbinary).is_err());
+        let mut generated = schema.clone(); generated.tables[0].columns[0].plain = false;
+        assert!(analyze(sql, &generated).is_err());
         let mut partial_or_expr = schema.clone(); partial_or_expr.tables[0].unique_keys[0].complete_binary = false;
         assert!(analyze(sql, &partial_or_expr).is_err());
         let mut missing_key = schema.clone(); missing_key.tables[0].unique_keys.clear();
