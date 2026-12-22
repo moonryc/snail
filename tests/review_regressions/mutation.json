@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "language": "js",
+  "original": {
+    "code": "function f(xs) { const out = xs.slice(); let s = 0; for (let k = 0; k < 20000; k++) s += k % 3; out.reverse(); return out.concat(s * 0 === 0 ? [] : [1]); }",
+    "entry": "f"
+  },
+  "candidates": [
+    {
+      "id": "inplace",
+      "source": "agent",
+      "code": "function f(xs) { return xs.reverse(); }"
+    }
+  ],
+  "inputs": {
+    "cases": [
+      {
+        "args": [
+          [
+            1,
+            2,
+            3
+          ]
+        ]
+      }
+    ],
+    "types": [
+      {
+        "type": "array",
+        "items": {
+          "type": "number"
+        }
+      }
+    ]
+  }
+}

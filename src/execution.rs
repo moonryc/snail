@@ -396,7 +396,7 @@ impl Worker {
                                 Some("return" | "resolve" | "throw" | "reject" | "skipped")
                             )
                             && v["name"].is_string()
-                            && valid_hash(&v["hash"])
+                            && valid_outcome_hash(&v["hash"])
                             && v["preview"]
                                 .as_str()
                                 .is_some_and(|s| s.chars().count() <= 160)
@@ -412,13 +412,14 @@ impl Worker {
             }
             "prepare" => response["prepared"] == true,
             "oracle" => response["hashes"].as_array().is_some_and(|xs| {
-                Some(xs.len() as u64) == request["count"].as_u64() && xs.iter().all(valid_hash)
+                Some(xs.len() as u64) == request["count"].as_u64()
+                    && xs.iter().all(valid_outcome_hash)
             }),
-            "result" => valid_hash(&response["hash"]),
+            "result" => valid_outcome_hash(&response["hash"]),
             "sample" => {
                 response["hashes"]
                     .as_array()
-                    .is_some_and(|xs| !xs.is_empty() && xs.iter().all(valid_hash))
+                    .is_some_and(|xs| !xs.is_empty() && xs.iter().all(valid_outcome_hash))
                     && response["us"]
                         .as_f64()
                         .is_some_and(|us| us.is_finite() && us > 0.0)
@@ -468,6 +469,21 @@ impl Drop for Worker {
     }
 }
 
+fn baseline_incomplete_reason(status: Option<&str>, budget: bool, location: &str) -> String {
+    if let Some(reason) = status.filter(|reason| reason.starts_with("post-timing checks")) {
+        return reason.to_owned();
+    }
+    if budget {
+        return format!("{location}: wall budget cap; insufficient complete samples");
+    }
+    status.unwrap_or("post-timing checks, variant original, size index n/a, case unknown: checks did not pass").to_owned()
+}
+
+fn valid_outcome_hash(value: &Value) -> bool {
+    value.as_object().is_some_and(|object| {
+        object.len() == 2 && valid_hash(&value["outcome"]) && valid_hash(&value["arguments"])
+    })
+}
 fn valid_hash(value: &Value) -> bool {
     value.as_str().is_some_and(|s| {
         s.len() == 64
@@ -1330,7 +1346,16 @@ pub fn evaluate_cached<'a>(
                 || results.len() != baseline.len()
             {
                 candidate.status = "failed";
-                candidate.reason = Some("output/error/mock-call mismatch".to_owned());
+                candidate.reason = Some(
+                    if baseline.iter().zip(results).any(|(base, actual)| {
+                        base["hash"]["arguments"] != actual["hash"]["arguments"]
+                    }) {
+                        "mutates its arguments differently"
+                    } else {
+                        "output/error/mock-call mismatch (including aliasing)"
+                    }
+                    .to_owned(),
+                );
                 workers[index] = None;
             } else {
                 candidate.status = "passed";
@@ -1424,6 +1449,10 @@ pub fn evaluate_cached<'a>(
             break;
         }
         for size_index in 0..size_count {
+            if Instant::now() >= sampling_deadline {
+                budget_capped = true;
+                break 'sampling;
+            }
             if let Some(batch) = workload_batch {
                 iterations[size_index] = batch.iterations(iterations[size_index]);
             }
@@ -1433,8 +1462,11 @@ pub fn evaluate_cached<'a>(
                 "{}, variant original, size index {size_index}, case batch:{round} oracle",
                 if round < 2 { "calibration" } else { "timing" }
             );
+            // The soft cutoff stops new work. Finish admitted protocol exchanges
+            // within the unchanged hard deadline, avoiding a late reply poisoning
+            // the reserved post-timing checks.
             let expected = match workers[0].as_mut().ok_or("baseline worker unavailable".to_owned()).and_then(|w| {
-                w.request(json!({"op":"oracle","index":size_index,"batch":round,"count":iterations[size_index]}),sampling_deadline)
+                w.request(json!({"op":"oracle","index":size_index,"batch":round,"count":iterations[size_index]}),deadline)
             }) {
                 Ok(value) => value["hashes"].as_array().unwrap().clone(),
                 Err(reason) => {
@@ -1462,7 +1494,7 @@ pub fn evaluate_cached<'a>(
                     continue;
                 }
                 if let Some(worker) = &mut workers[index] {
-                    match sample_batch(worker, size_index, round, &expected, sampling_deadline)
+                    match sample_batch(worker, size_index, round, &expected, deadline)
                         .map_err(|reason| format!("{sampling_location}: {reason}"))
                     {
                         Ok((us, wall_per_call)) => {
@@ -1614,8 +1646,9 @@ pub fn evaluate_cached<'a>(
             let mut previous_pair = Duration::ZERO;
             let mut confirmation_budget = false;
             for round in 0..rounds {
-                if sampling_deadline.saturating_duration_since(Instant::now())
-                    < previous_pair.mul_f64(1.4)
+                if Instant::now() >= sampling_deadline
+                    || sampling_deadline.saturating_duration_since(Instant::now())
+                        < previous_pair.mul_f64(1.4)
                 {
                     confirmation_budget = true;
                     break;
@@ -1624,7 +1657,7 @@ pub fn evaluate_cached<'a>(
                 let batch = 100_000 + index * (selection::MAX_PRECISE_ROUNDS + 2) + round;
                 let mut pair_times = [0.0_f64; 2];
                 let mut slowest_wall = 0.0_f64;
-                let expected=workers[0].as_mut().unwrap().request(json!({"op":"oracle","index":size_index,"batch":batch,"count":iterations[size_index]}),sampling_deadline).map_err(|e|(0,e))?["hashes"].as_array().unwrap().clone();
+                let expected=workers[0].as_mut().unwrap().request(json!({"op":"oracle","index":size_index,"batch":batch,"count":iterations[size_index]}),deadline).map_err(|e|(0,e))?["hashes"].as_array().unwrap().clone();
                 let order = if round % 2 == 0 {
                     [0, index]
                 } else {
@@ -1636,7 +1669,7 @@ pub fn evaluate_cached<'a>(
                         size_index,
                         batch,
                         &expected,
-                        sampling_deadline,
+                        deadline,
                     )
                     .map_err(|e| (i, e))?;
                     pair_times[usize::from(i != 0)] = time;
@@ -1761,7 +1794,14 @@ pub fn evaluate_cached<'a>(
                     } else {
                         mismatch_preview(&baseline[i], actual.and_then(|a| a.get(i)))
                     };
-                    Err(preview)
+                    let mutation = actual.and_then(|a| a.get(i)).is_some_and(|v| {
+                        v["hash"]["arguments"] != baseline[i]["hash"]["arguments"]
+                    });
+                    Err(if mutation {
+                        format!("mutates its arguments differently; {preview}")
+                    } else {
+                        preview
+                    })
                 }
             });
             if let Err(reason) = repeated {
@@ -1894,12 +1934,11 @@ pub fn evaluate_cached<'a>(
         });
     }
     if !baseline_eligible || report.original_measurements.timings_per_size.len() != size_count {
-        let reason = if budget_capped {
-            format!("{sampling_location}: wall budget cap; insufficient complete samples")
-        } else {
-            report.original_measurements.sampling_status.clone().unwrap_or_else(||
-                "post-timing checks, variant original, size index n/a, case unknown: checks did not pass".to_owned())
-        };
+        let reason = baseline_incomplete_reason(
+            report.original_measurements.sampling_status.as_deref(),
+            budget_capped,
+            &sampling_location,
+        );
         report.decision =
             selection::Decision::original(&format!("baseline_timing_incomplete: {reason}"));
     } else {
@@ -2123,8 +2162,13 @@ fn sample_batch(
             .zip(expected)
             .position(|(a, b)| a != b)
             .unwrap_or(0);
+        let mutation = if result["hashes"][call]["arguments"] != expected[call]["arguments"] {
+            " (mutates its arguments differently)"
+        } else {
+            " (including aliasing)"
+        };
         return Err(format!(
-            "timed output/error/mock-call mismatch at batch {batch}, size index {index}, call {call}"
+            "timed output/error/mock-call mismatch{mutation} at batch {batch}, size index {index}, call {call}"
         ));
     }
     Ok((
@@ -3051,6 +3095,36 @@ fn copy_tree(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn specific_post_timing_failure_precedes_budget_label() {
+        let reason =
+            "post-timing checks, variant original: size index 2, case size:100000: timeout";
+        assert_eq!(
+            super::baseline_incomplete_reason(Some(reason), true, "timing"),
+            reason
+        );
+        assert!(
+            super::baseline_incomplete_reason(None, true, "calibration")
+                .starts_with("calibration: wall budget cap")
+        );
+    }
+
+    #[test]
+    fn outcome_signature_requires_both_exact_digests() {
+        let hash = "a".repeat(64);
+        let valid = serde_json::json!({"outcome":hash,"arguments":hash});
+        assert!(super::valid_outcome_hash(&valid));
+        assert!(!super::valid_outcome_hash(&serde_json::json!(hash)));
+        assert!(!super::valid_outcome_hash(
+            &serde_json::json!({"outcome":hash})
+        ));
+        assert!(!super::valid_outcome_hash(
+            &serde_json::json!({"outcome":hash,"arguments":"bad"})
+        ));
+        assert!(!super::valid_outcome_hash(
+            &serde_json::json!({"outcome":hash,"arguments":hash,"extra":true})
+        ));
+    }
     use super::*;
     #[test]
     fn formatter_failure_diagnostics_are_single_line_bounded_and_path_sanitized() {

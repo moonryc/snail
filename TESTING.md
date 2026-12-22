@@ -403,3 +403,62 @@ module must return exit 3, retain the refusal report and remove patch output.
 Five patch unit contracts passed in 0.05 s; five integration contracts passed
 in 8.27 s (qualification dominates). The graph guard also preserves successful
 emission with an unchanged transpiled TS module.
+
+## Post-call arguments and sharing
+
+`tests/review_regressions/mutation.json` is a copy/reverse correctness case: an
+in-place reverse must fail even when return values match. The thirteen contracts in
+`mutation.rs` also cover return/input aliasing, shared return nodes, equal-looking
+input-node replacement, equivalent allowed mutation, timed-only mutation and
+owned mock-spy state. Initial 15 regression proofs passed in 21.56 s; CLI checks
+and quick-mode timing dominate. The strict signature-shape unit passed in under 0.01 s. Identity anchors
+are prepared before calls; post-call graph encoding is outside the timed region.
+
+Streaming argument snapshots retain the 100,000-row quick-mode completion
+contract without another input-sized canonical tree (7.00 s). The related mock
+contracts passed 3/3 in 6.34 s; package closure/cache invalidation passed in
+43.92 s, async known-fix qualification in 26.25 s and the unverified-winner budget
+contract in 9.31 s.
+
+The 1.5.1 strict suite passed **371/371**, zero failed/ignored/skipped, in
+514.760 s, plus doctests and all 20 runner-policy contracts. Setup/build took
+17.007 s and parallel isolated groups 21.679 s. The slowest group was execution
+(45 tests, 97.170 s); all 16 review regressions passed in 16.172 s. Formatting,
+all-target warning-denying clippy and locked/offline build passed. PostgreSQL
+contracts used disposable primary/secondary servers, stopped after the suite.
+
+## Microtask quiescence
+
+The deferred-mutation fixtures `tests/review_regressions/late3.json` and
+`lateasync.json` require refusal after nested promise callbacks mutate arguments.
+Sync depths 3/50 and async depth 200 are covered; both non-mutating controls must
+pass. Both mutation contracts reported `passed` before the host event-loop drain.
+The expanded mutation set passes 10/10 in 34.05 s; CLI checks/quick-mode timing
+are the slowest step. The captured host turn is outside the invocation clock;
+existing deadlines still bound an endless microtask queue.
+
+The microtask-draining strict suite passed **374/374**, zero
+failed/ignored/skipped, in 667.763 s, plus doctests and all 20 runner-policy
+contracts. Setup/build took 17.137 s and parallel isolated groups 31.347 s.
+The slowest group was execution (45 tests, 140.960 s); all 19 review regressions
+passed in 37.867 s. Formatting, warning-denying all-target clippy and
+locked/offline build passed; disposable PostgreSQL fixtures were stopped.
+
+## Host scheduling and late argument state
+
+`atomics.json`, `atomics50.json` and `finreg.json` are admission contracts: the
+host-scheduling capabilities are refused before use, without forcing GC.
+Five primitive-access checks require named refusal; ordinary `Atomics.add` is
+still admitted. A retained-input contract changes an earlier input during a
+later checked call; the end-of-phase rehash refuses it, while copying first
+passes. Both admission and retained-input tests fail before these guards.
+The mutation set passes 13/13 in 73.22 s (CLI checks/quick-mode timing dominate).
+The 100,000-row quick-mode contract passes in 7.70 s and the three affected mock
+contracts pass in 11.75 s. Existing timing and resource limits are unchanged.
+
+The host-scheduling/quiet-recheck strict suite passed **377/377**, zero
+failed/ignored/skipped, in 781.102 s, plus doctests and all 20 runner-policy
+contracts. Setup/build took 17.254 s and parallel isolated groups 31.415 s.
+The slowest group was execution (45 tests, 157.956 s); all 22 review regressions
+passed in 76.103 s. Formatting, warning-denying all-target clippy and
+locked/offline build passed; disposable PostgreSQL fixtures were stopped.

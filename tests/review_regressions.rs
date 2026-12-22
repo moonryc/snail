@@ -50,3 +50,7 @@ fn run(root: &std::path::Path, input: &Value) -> Value {
     assert_eq!(report["decision"]["winner"], "original");
     report
 }
+
+#[cfg(target_os = "macos")]
+#[path = "review_regressions/mutation.rs"]
+mod mutation;

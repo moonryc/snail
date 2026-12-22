@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Compare post-call arguments during correctness checks and every timed call.
+  Refuse candidates that mutate arguments differently, including equal-looking
+  node replacements; preserve shared references and return/input aliasing.
+  Drain queued microtasks after settlement before hashing outcomes, so deferred
+  mutation cannot escape the comparison. Refuse host-scheduling primitives and
+  recheck retained arguments after an end-of-phase quiet period.
+
 ## 1.5.0
 
 ### 1.5.0

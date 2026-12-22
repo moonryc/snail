@@ -8,7 +8,9 @@ const apply = Reflect.apply, create = O.create, keys = O.keys, entries = O.entri
 const fromEntries = O.fromEntries, getProto = O.getPrototypeOf, symbols = O.getOwnPropertySymbols;
 const descriptor = O.getOwnPropertyDescriptor, is = O.is, hasOwn = O.hasOwn;
 const isArray = A.isArray, from = A.from;
-const hostObjectPrototype=O.prototype;
+const hostObjectPrototype=O.prototype, hostArrayPrototype=A.prototype, hostDatePrototype=D.prototype;
+const ownNames=O.getOwnPropertyNames, extensible=O.isExtensible, WeakMapCtor=WeakMap;
+const weakHas=Function.prototype.call.bind(WeakMapCtor.prototype.has), weakGet=Function.prototype.call.bind(WeakMapCtor.prototype.get), weakSet=Function.prototype.call.bind(WeakMapCtor.prototype.set);
 const arraySlice=Function.prototype.call.bind(A.prototype.slice);
 const stringSlice=Function.prototype.call.bind(S.prototype.slice);
 const repeat = Function.prototype.call.bind(S.prototype.repeat);
@@ -30,10 +32,12 @@ const clock = bind(process.hrtime.bigint, process.hrtime);
 const write = bind(process.stdout.write, process.stdout), exit = bind(process.exit, process);
 const environment = process.env, version = process.version, platform = process.platform;
 const hostSetTimeout = setTimeout, hostClearTimeout = clearTimeout;
+const hostSetImmediate = setImmediate;
 const PromiseCtor = Promise;
 const promiseThen = Function.prototype.call.bind(PromiseCtor.prototype.then);
 const promiseResolve = bind(PromiseCtor.resolve, PromiseCtor);
 const fsRead = require('node:fs').readFileSync;
+const isProxy = require('node:util').types.isProxy;
 const vm = require('node:vm'), Script = vm.Script;
 const createContext = bind(vm.createContext, vm), runInContext = bind(vm.runInContext, vm);
 const runScript = Function.prototype.call.bind(Script.prototype.runInContext);
@@ -80,6 +84,13 @@ const bootstrap = `((bridge, info, factories) => {
   const packageErrors = new WeakSet();
   const weakAdd = Function.prototype.call.bind(WeakSet.prototype.add), weakHas = Function.prototype.call.bind(WeakSet.prototype.has);
   function packageFailure(message) { const error=new ErrorCtor(message); weakAdd(packageErrors,error); return error; }
+  // These primitives can schedule work outside the tracked realm timers.
+  for(const name of ['SharedArrayBuffer','FinalizationRegistry','WeakRef']) {
+    define(globalThis,name,{get:()=>deny('host scheduling primitive: '+name),configurable:false});
+  }
+  for(const name of ['wait','waitAsync']) {
+    define(Atomics,name,{get:()=>deny('host scheduling primitive: Atomics.'+name),configurable:false});
+  }
   const runtime = parse(info), cache = Object.create(null);
   const own = Object.hasOwn, descriptors = runtime.modules;
   function load(id) {
@@ -198,6 +209,7 @@ const bootstrap = `((bridge, info, factories) => {
 })`;
 const context = createContext(create(null), {codeGeneration:{strings:false,wasm:false}});
 const realmObjectPrototype=runInContext('Object.prototype',context);
+const realmArrayPrototype=runInContext('Array.prototype',context), realmDatePrototype=runInContext('Date.prototype',context);
 const timers = create(null);
 function bridge(op, ...args) {
   try {
@@ -462,14 +474,93 @@ function generate(t,index,size,edge,benchmark=false,coverage=null) {
     default: throw new E('unknown type');
   }
 }
-function canonical(v,seen=new SetCtor()) {
+// Private pre-call anchors distinguish replacement by equal-looking copies.
+// Mock spies are the only admitted function arguments; their slots are trusted.
+function inputIdentities(args) {
+  const graph={ids:new WeakMapCtor(),next:0,visited:null,mocks:new WeakMapCtor(),mockPrototypes:new WeakMapCtor()};
+  for(let i=0;i<plan.mocks.length;i++) {
+    const fn=descriptor(args,S(args.length-plan.mocks.length+i)).value;
+    weakSet(graph.mocks,fn,i);weakSet(graph.mockPrototypes,fn,getProto(fn));
+  }
+  function visit(v) {
+    if(v===null || (typeof v!=='object' && typeof v!=='function') || weakHas(graph.ids,v)) return;
+    weakSet(graph.ids,v,graph.next++);
+    for(const key of ownNames(v)) {
+      const d=descriptor(v,key);
+      if(!hasOwn(d,'value')) throw new E('accessor inputs are not supported');
+      visit(d.value);
+    }
+  }
+  visit(args);return graph;
+}
+function graphId(v,graph) {
+  if(!weakHas(graph.ids,v)) weakSet(graph.ids,v,graph.next++);
+  return weakGet(graph.ids,v);
+}
+// Stream an unambiguous tagged JSON graph, not a second input-sized tree.
+// Flush whole tokens so UTF-16 surrogate pairs never straddle hash updates.
+function argumentHash(args,graph) {
+  const hash=createHash('sha256'),active=new SetCtor();let chunk='';
+  function write(text) {chunk+=text;if(chunk.length>=32768) {hashUpdate(hash,chunk);chunk='';}}
+  function visit(v) {
+    if(v===undefined) {write('["undefined"]');return;}
+    if(v===null) {write('["null"]');return;}
+    const type=typeof v;
+    if(type==='boolean') {write(v?'["boolean","true"]':'["boolean","false"]');return;}
+    if(type==='number') {write('["number","'+(isNaN(v)?'NaN':is(v,-0)?'-0':S(v))+'"]');return;}
+    if(type==='string') {write('["string:utf16le","'+bufferString(bufferFrom(v,'utf16le'),'hex')+'"]');return;}
+    if(type==='bigint') {write('["bigint","'+S(v)+'"]');return;}
+    if(type!=='object' && type!=='function') throw new E('unsupported argument: '+type);
+    if(isProxy(v)) throw new E('proxy arguments are not supported');
+    if(symbols(v).length) throw new E('symbol argument keys are not supported');
+    if(setHas(active,v)) throw new E('cyclic arguments are not supported');
+    const id=graphId(v,graph);
+    if(setHas(graph.visited,v)) {write('["ref",'+id+']');return;}
+    setAdd(graph.visited,v);setAdd(active,v);
+    let shape,epoch,date=false;
+    const proto=getProto(v);
+    if(typeof v==='function') {
+      if(!weakHas(graph.mocks,v) || proto!==weakGet(graph.mockPrototypes,v)) throw new E('only owned mock function arguments are supported');
+      shape='mock';
+    } else {
+      if(proto===realmDatePrototype || proto===hostDatePrototype) {
+        epoch=dateTime(v);date=true;shape='date';
+      } else if(isArray(v)) {
+        if(proto!==realmArrayPrototype && proto!==hostArrayPrototype) throw new E('unsupported argument prototype');
+        shape='array';
+      } else {
+        if(objectTag(v)!=='[object Object]' || (proto!==null && proto!==hostObjectPrototype && proto!==realmObjectPrototype)) throw new E('only plain object arguments are supported');
+        shape=proto===null?'object:null':'object';
+      }
+    }
+    write('['+stringify(shape)+','+id+','+(extensible(v)?'true':'false')+',');
+    if(date) {write(stringify(canonical(epoch)));write(',');}
+    if(shape==='mock') {write(S(weakGet(graph.mocks,v)));write(',');}
+    write('[');
+    const names=ownNames(v);
+    for(let i=0;i<names.length;i++) {
+      const key=names[i],d=descriptor(v,key);
+      if(!hasOwn(d,'value')) throw new E('accessor arguments are not supported');
+      const flags=(d.enumerable?1:0)+(d.configurable?2:0)+(d.writable?4:0);
+      if(i) write(',');
+      write('['+stringify(key)+','+flags+',');visit(d.value);write(']');
+    }
+    write(']]');setDelete(active,v);
+  }
+  visit(args);if(chunk.length) hashUpdate(hash,chunk);return hashDigest(hash,'hex');
+}
+function canonical(v,seen=new SetCtor(),graph=null) {
   if(v === undefined) return ['undefined'];
   if(v === null) return ['null'];
   if(typeof v === 'number') return ['number',isNaN(v)?'NaN':is(v,-0)?'-0':S(v)];
   if(typeof v === 'string') return ['string:utf16le',bufferString(bufferFrom(v,'utf16le'),'hex')];
   if(typeof v === 'boolean' || typeof v === 'bigint') return [typeof v,S(v)];
   if(typeof v !== 'object') throw new E('unsupported output: '+typeof v);
+  if(graph && isProxy(v)) throw new E('proxy outputs are not supported');
   if(setHas(seen,v)) throw new E('cyclic output is not supported');
+  const id=graph?graphId(v,graph):null;
+  if(graph && setHas(graph.visited,v)) return ['ref',id];
+  if(graph) setAdd(graph.visited,v);
   setAdd(seen,v);
   let result, epoch, date=false;
   try { epoch=dateTime(v);date=true; } catch(_) {}
@@ -478,7 +569,7 @@ function canonical(v,seen=new SetCtor()) {
     const d=descriptor(v,S(i));
     if(!d) return ['hole'];
     if(!hasOwn(d,'value')) throw new E('accessor outputs are not supported');
-    return canonical(d.value,seen);
+    return canonical(d.value,seen,graph);
   })];
   else {
     const proto=getProto(v);
@@ -487,9 +578,10 @@ function canonical(v,seen=new SetCtor()) {
     result=['object',arrayMap(sort(keys(v)), k=> {
       const d=descriptor(v,k);
       if(!hasOwn(d,'value')) throw new E('accessor outputs are not supported');
-      return [canonical(k),canonical(d.value,seen)];
+      return [canonical(k),canonical(d.value,seen,graph)];
     })];
   }
+  if(graph) push(result,id);
   setDelete(seen,v);return result;
 }
 const encodedMocks = stringify(arrayMap(plan.mocks,m=>({...m,delay_ms:m.batch_of ? plan.mocks.find(x=>x.name===m.batch_of).delay_ms : m.delay_ms,returns:canonical(m.batch_of ? plan.mocks.find(x=>x.name===m.batch_of).returns : m.returns)})));
@@ -503,27 +595,33 @@ function encodeInput(args) {
     return v;
   });
 }
-function makeInput(args,plain=false) {const token=++sequence;return {token,args:api.args(plain?stringify(args):encodeInput(args),encodedMocks,token,plain)};}
+function makeInput(args,plain=false) {const token=++sequence;const values=api.args(plain?stringify(args):encodeInput(args),encodedMocks,token,plain);return {token,args:values,graph:inputIdentities(values)};}
 async function invoke(args, preparedInput) {
   const input=preparedInput ?? makeInput(args);
-  const run={token:input.token,calls:[],completed:false};
+  const run={token:input.token,args:input.args,graph:input.graph,calls:[],completed:false};
   const done=new PromiseCtor(resolve=>{run.resolve=resolve;});
   current=run;run.start=clock();
   api.invoke(fn,input.args,run.token);
   await done;
+  // A host turn drains nested realm microtasks before any outcome snapshot.
+  // This is outside run.ns; the existing parent deadline bounds endless queues.
+  await new PromiseCtor(resolve=>hostSetImmediate(resolve));
   if(keys(timers).length) { violation='background timer survived function return'; }
   return run;
 }
 let unresolvedName = false;
 function outcome(run) {
+  const graph=run.graph;graph.visited=new SetCtor();
+  const args=argumentHash(run.args,graph);
   let result;
   if(run.kind==='throw'||run.kind==='reject') {
     const errorClass=S(run.value?.constructor?.name ?? typeof run.value);
     unresolvedName ||= errorClass==='ReferenceError';
     result=[run.kind,canonical(errorClass),canonical(S(run.value?.message ?? run.value))];
-  } else result=[run.kind,canonical(run.value)];
-  return {result,calls:arraySlice(run.calls)};
+  } else result=[run.kind,canonical(run.value,new SetCtor(),graph)];
+  const value={result,arguments:args,calls:arraySlice(run.calls)};current=null;return value;
 }
+function outcomeHash(value) {return {outcome:digest([value.result,value.calls]),arguments:value.arguments};}
 let diagnosticName=null, diagnosticLeaves=[];
 function readable(t) {
   if(t[0]==='string:utf16le') return stringify(bufferString(bufferFrom(t[1],'hex'),'utf16le'));
@@ -532,9 +630,11 @@ function readable(t) {
   if(t[0]==='array') return '[array length '+t[1].length+']';
   if(t[0]==='object') return '{object}';
   if(t[0]==='date') return 'Date('+readable(t[1])+')';
+  if(t[0]==='ref') return 'reference #'+S(t[1]);
   return t[0];
 }
 function leaves(t,path,out) {
+  if(t[2]!==undefined && ['array','object','date'].includes(t[0])) push(out,{path:path+'.<identity>',value:S(t[2])});
   if(t[0]==='array') {
     push(out,{path,value:'<array>'});
     push(out,{path:path+'.length',value:S(t[1].length)});
@@ -549,15 +649,21 @@ function leaves(t,path,out) {
     push(out,{path,value:'<end object>'});
   } else push(out,{path,value:stringSlice(readable(t),0,200),hash:digest(t)});
 }
+let checkSnapshots=null;
 function checked(name,run) {
-  if(run===null) return {name,kind:'skipped',hash:digest(null),preview:"skipped diagnostic",detail:null};
+  if(run===null) return {name,kind:'skipped',hash:outcomeHash({result:null,calls:[],arguments:digest(null)}),preview:"skipped diagnostic",detail:null};
   const value=outcome(run);
+  if(checkSnapshots) {
+    push(checkSnapshots,{name,args:run.args,graph:run.graph,hash:value.arguments,size_index:currentSizeIndex});
+    run.graph.visited=null; // Do not retain return-only nodes through the quiet period.
+  }
   const text=stringify(value);
   const detail=diagnosticName===name || text.length<=4096;
   if(detail) {
     diagnosticLeaves=[];
     push(diagnosticLeaves,{path:'$.outcome',value:value.result[0]});
     leaves(value.result[1],'$',diagnosticLeaves);
+    push(diagnosticLeaves,{path:'$.arguments',hash:value.arguments,value:value.arguments});
     if(value.result.length>2) leaves(value.result[2],'$.error',diagnosticLeaves);
     for(let i=0;i<value.calls.length;i++) {
       push(diagnosticLeaves,{path:'$.calls['+i+'].name',value:stringify(value.calls[i][0])});
@@ -565,33 +671,52 @@ function checked(name,run) {
     }
     push(diagnosticLeaves,{path:'$.calls.length',value:S(value.calls.length)});
   }
-  return {name,kind:run.kind,hash:digestText(text),preview:stringSlice(readable(value.result[1]),0,160),detail:detail && !diagnosticName ? diagnosticLeaves : null};
+  return {name,kind:run.kind,hash:outcomeHash(value),preview:stringSlice(readable(value.result[1]),0,160),detail:detail && !diagnosticName ? diagnosticLeaves : null};
 }
 let activeRequest=null;
-let currentCase=null;
+let currentCase=null,currentSizeIndex=null;
 async function diagnosticInvoke(args) { if(diagnosticName && currentCase!==diagnosticName) return null; return invoke(args); }
-function progress(name,size_index=null) {currentCase=name;reply({nonce:activeRequest.nonce,op:'progress',case:name,size_index});}
-async function check() {
-  recordUniqueProbes=true;
-  if(!fn) fn=plan.module_context?.module?await moduleEntry():runScript(script,context,{timeout:500});
-  if(typeof fn !== 'function') throw new E('entry must be a function');
-  const checks=[];
-  const zones=['UTC','America/New_York'];
-  for(let zone=0;zone<zones.length;zone++) {
-    const tz=zones[zone];environment.TZ=tz;
-    for(let i=0;i<plan.inputs.cases.length;i++) {const c=plan.inputs.cases[i];progress(`${tz}:explicit:${i}`);push(checks,checked(`${tz}:explicit:${i}`,await diagnosticInvoke(c.args)));}
-    if(!plan.workload && types.length) for(let i=0;i<33;i++) {progress(`${tz}:edge:${i}`);push(checks,checked(`${tz}:edge:${i}`,await diagnosticInvoke(generatedArgs(i,12,true))));}
-    if(!plan.workload && types.length) for(let i=0;i<16;i++) {progress(`${tz}:seeded:${i}`);push(checks,checked(`${tz}:seeded:${i}`,await diagnosticInvoke(generatedArgs(random(i)%10000,1+random(i+16)%16,false,false,null,i))));}
-    for(let i=0;!plan.workload && i<coveragePlans.length;i++) {
-      const c=coveragePlans[i],name=`${tz}:${c.array?'nested-array':c.string?'sample':c.enum?'enum':c.pattern?'pattern':'wrapper'}:${i}:${c.length??c.branch??'literal'}`;
-      progress(name);
-      push(checks,checked(name,await diagnosticInvoke(generatedArgs(i,4,false,false,c))));
-    }
+function progress(name,size_index=null) {currentCase=name;currentSizeIndex=size_index;reply({nonce:activeRequest.nonce,op:'progress',case:name,size_index});}
+async function quietArguments(snapshots) {
+  // A finite end-of-phase quiet period supplements primitive refusal. It does
+  // not extend any request deadline and is never inside an invocation clock.
+  await new PromiseCtor(resolve=>hostSetTimeout(resolve,75));
+  await new PromiseCtor(resolve=>hostSetImmediate(resolve));
+  for(const snapshot of snapshots) {
+    progress(snapshot.name,snapshot.size_index);
+    let actual;
+    snapshot.graph.visited=new SetCtor();
+    try {actual=argumentHash(snapshot.args,snapshot.graph);}
+    catch(error) {throw new E('mutates its arguments differently after call: '+snapshot.name+'; '+error.message);}
+    finally {snapshot.graph.visited=null;}
+    if(actual!==snapshot.hash) throw new E('mutates its arguments differently after call: '+snapshot.name);
   }
-  environment.TZ='UTC';
-  for(let i=0;i<plan.sizes.length;i++) {progress(`size:${plan.sizes[i]}`,i);push(checks,checked(`size:${plan.sizes[i]}`,await diagnosticInvoke(batchArgs(i,0,0))));}
-  recordUniqueProbes=false;
-  return {checks,input_types:types,scaling};
+}
+async function check() {
+  checkSnapshots=[];
+  try {
+    recordUniqueProbes=true;
+    if(!fn) fn=plan.module_context?.module?await moduleEntry():runScript(script,context,{timeout:500});
+    if(typeof fn !== 'function') throw new E('entry must be a function');
+    const checks=[];
+    const zones=['UTC','America/New_York'];
+    for(let zone=0;zone<zones.length;zone++) {
+      const tz=zones[zone];environment.TZ=tz;
+      for(let i=0;i<plan.inputs.cases.length;i++) {const c=plan.inputs.cases[i];progress(`${tz}:explicit:${i}`);push(checks,checked(`${tz}:explicit:${i}`,await diagnosticInvoke(c.args)));}
+      if(!plan.workload && types.length) for(let i=0;i<33;i++) {progress(`${tz}:edge:${i}`);push(checks,checked(`${tz}:edge:${i}`,await diagnosticInvoke(generatedArgs(i,12,true))));}
+      if(!plan.workload && types.length) for(let i=0;i<16;i++) {progress(`${tz}:seeded:${i}`);push(checks,checked(`${tz}:seeded:${i}`,await diagnosticInvoke(generatedArgs(random(i)%10000,1+random(i+16)%16,false,false,null,i))));}
+      for(let i=0;!plan.workload && i<coveragePlans.length;i++) {
+        const c=coveragePlans[i],name=`${tz}:${c.array?'nested-array':c.string?'sample':c.enum?'enum':c.pattern?'pattern':'wrapper'}:${i}:${c.length??c.branch??'literal'}`;
+        progress(name);
+        push(checks,checked(name,await diagnosticInvoke(generatedArgs(i,4,false,false,c))));
+      }
+    }
+    environment.TZ='UTC';
+    for(let i=0;i<plan.sizes.length;i++) {progress(`size:${plan.sizes[i]}`,i);push(checks,checked(`size:${plan.sizes[i]}`,await diagnosticInvoke(batchArgs(i,0,0))));}
+    recordUniqueProbes=false;
+    await quietArguments(checkSnapshots);
+    return {checks,input_types:types,scaling};
+  } finally {checkSnapshots=null;recordUniqueProbes=false;}
 }
 // Different deterministic content per batch AND per call, identical across
 // workers. No retained-input cache hits at the three-size benchmark boundary.
@@ -621,14 +746,14 @@ async function dispatch(request) {
   else if(request.op==='prepare') {prepared={index:request.index,batch:request.batch,next:0,inputs:from({length:request.count},(_,i)=>makeInput(batchArgs(request.index,request.batch,i),plainBatches))};result={prepared:true};}
   else if(request.op==='oracle') {
     const hashes=[];
-    for(let i=0;i<request.count;i++) push(hashes,digest(outcome(await invoke(null,makeInput(batchArgs(request.index,request.batch,i),plainBatches)))));
+    for(let i=0;i<request.count;i++) push(hashes,outcomeHash(outcome(await invoke(null,makeInput(batchArgs(request.index,request.batch,i),plainBatches)))));
     result={hashes};
   } else if(request.op==='sample') {
     if(!prepared || prepared.next!==0) throw new E('sample not prepared');
     const started=clock(),hashes=[];let ns=0n;
     for(let i=0;i<prepared.inputs.length;i++) {
       const run=await invoke(null,prepared.inputs[i]);ns+=run.ns;
-      push(hashes,digest(outcome(run))); // Outside each call's clock, before the next call.
+      push(hashes,outcomeHash(outcome(run))); // Outside each call's clock, before the next call.
     }
     result={us:N(ns)/1000/prepared.inputs.length,total_us:N(clock()-started)/1000,hashes};prepared=null;
   } else if(request.op==='call') {
@@ -638,7 +763,7 @@ async function dispatch(request) {
     result={us:N(pending.ns)/1000};
   } else if(request.op==='result') {
     if(!pending || !prepared || prepared.next!==request.call) throw new E('invalid result order');
-    result={hash:digest(outcome(pending))};pending=null;prepared.next++;
+    result={hash:outcomeHash(outcome(pending))};pending=null;prepared.next++;
   } else throw new E('unknown request');
   return {...result,nonce:request.nonce,op:request.op,violation,unresolved_name:unresolvedName};
 }
@@ -649,6 +774,6 @@ on(reader,'line',line=> {
   try {request=parse(line);} catch(_) {reply({error:'invalid request'});return;}
   tail=promiseThen(tail,async()=> {
     try {reply(await dispatch(request));}
-    catch(error) {reply({nonce:request.nonce,op:request.op,error:`${error.name}: ${error.message}`,violation});}
+    catch(error) {reply({nonce:request.nonce,op:request.op,error:`${error.name}: ${error.message}`,violation,unresolved_name:unresolvedName});}
   });
 });

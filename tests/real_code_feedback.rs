@@ -374,7 +374,9 @@ fn post_timing_timeout_keeps_its_exact_size_and_case() {
         report["decision"]["reason"]
             .as_str()
             .unwrap()
-            .starts_with("baseline_timing_incomplete: post-timing checks")
+            .starts_with("baseline_timing_incomplete: post-timing checks"),
+        "{}",
+        report["decision"]
     );
 }
 

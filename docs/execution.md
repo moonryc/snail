@@ -125,8 +125,8 @@ content shared across variants. Inputs are cloned into the context realm;
 mutation cannot contaminate a later input. Content-addressed caches do not get
 repeated retained benchmark arguments, but generation is finite and not an
 exhaustive freshness/memoization guarantee. Memoization-sensitive workloads,
-input-mutation equivalence, external side effects and nondeterminism are outside
-this contract. Repeat the full checks **after timing in the same contexts** to
+external side effects and nondeterminism remain outside this finite-check
+contract. Repeat the full checks **after timing in the same contexts** to
 catch state changes. Sharing contexts intentionally preserves these checks;
 V8 feedback from edge cases is not reset before benchmarking.
 
@@ -135,15 +135,42 @@ NaN; -0 differs from 0), exact UTF-16, null/undefined, bigint, booleans,
 order-sensitive arrays (holes distinct), sorted own enumerable object keys,
 Date epoch (including invalid Date, captured native brand method). Only actual
 plain/null-prototype objects are accepted, not an Object-looking custom
-prototype. Property order is ignored. Outcomes distinguish **return / resolve /
-throw / reject**; sync→async is not equivalent. Errors compare class name and
+prototype. Return-only object property order is ignored. Outcomes distinguish
+**return / resolve / throw / reject**; sync→async is not equivalent. Errors compare class name and
 exact message, ignoring stack/location. Thenables are settled inside the realm;
 no host resolver is exposed. A throwing `then` accessor is unsupported.
 
-Cycles, functions, symbols, Map/Set, typed-array/class-instance outputs fail
-closed. Enumerable getters may execute; descriptors, nonenumerable properties,
-aliasing and arbitrary prototypes are not compared. Checks return SHA-256
-**digests and bounded previews**, not full trees in a huge JSON frame.
+Every checked and timed call also compares the argument graph **after the call**.
+After settlement, a host event-loop turn drains queued microtasks before hashing
+the outcome. Existing request/wall deadlines still bound non-settling queues;
+this drain is outside the invocation clock. Checked inputs are retained through
+each check phase and their argument graphs are hashed again after a 75 ms quiet
+period, detecting later mutation of earlier checked inputs. This finite period
+is not an exhaustive background-work guarantee and does not extend deadlines.
+`Atomics.wait`, `Atomics.waitAsync`, `SharedArrayBuffer`, `FinalizationRegistry`
+and `WeakRef` are refused with named errors, including caught access attempts;
+they can schedule or retain work outside the tracked timer model.
+Different argument mutation fails with `mutates its arguments differently`;
+equivalent mutation by both variants is allowed. Pre-call identity anchors detect
+replacement of input nodes by equal-looking copies. The joint argument/result
+graph preserves shared references and return-to-input aliasing: returning an
+input is not equivalent to returning its copy. Input preparation and all graph
+encoding/comparison stay outside the call's clock. Argument graphs are hashed
+in bounded chunks rather than materialized as another input-sized tree. The
+only admitted function arguments are the tool-owned mock spies; their identity,
+slot and own-property state are included.
+
+For argument graphs, own-property order, data descriptors, nonenumerable/extra
+properties, extensibility, Date state and supported prototype kinds are included.
+Return-only values retain sorted enumerable-object-key comparison, but preserve
+sharing. Arbitrary prototype behavior and cross-invocation retained identities
+are not an exhaustive observable-state contract. Except for owned argument
+spies above, function values fail closed, as do cycles, symbols, Map/Set, proxies
+and typed-array/class-instance values. Accessors in compared own properties are
+unsupported.
+Errors still compare class and message, not arbitrary exception-object identity.
+Checks return SHA-256 **digests and bounded previews**, not full trees in a huge
+JSON frame.
 
 `mocks` append named realm-native spies in manifest order. Record canonical
 arguments at call time and compare the global call sequence plus outcome.
