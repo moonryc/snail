@@ -35,7 +35,7 @@ fn inode(meta: &Metadata) -> Inode {
 fn openat(dir: RawFd, name: &CStr, flags: i32, mode: libc::mode_t) -> Result<File, &'static str> {
     // SAFETY: the descriptor and NUL-terminated name remain live for the call;
     // a successful return owns a fresh descriptor converted exactly once.
-    let fd = unsafe { libc::openat(dir, name.as_ptr(), flags, mode) };
+    let fd = unsafe { libc::openat(dir, name.as_ptr(), flags, mode as libc::c_uint) };
     if fd < 0 {
         return Err("cannot open owned SQLite snapshot entry");
     }
