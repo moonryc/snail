@@ -68,3 +68,9 @@ project-relative patch, inspect it and apply from that project directory:
 ```sh
 git apply --unidiff-zero .run/winner.patch
 ```
+
+Patch emission also rechecks the measured module graph, including imported
+relative and package source contents. A changed graph uses the same exit 3
+`file changed since the run` refusal. The report retains measurement evidence
+and records `patch_refusal`; selection is reset to the original and no
+`winner.patch` is left behind.

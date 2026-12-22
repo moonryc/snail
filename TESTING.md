@@ -397,3 +397,9 @@ plus doctests and 20 runner-policy contracts in 385.986 s. The slowest serial
 group was known-fix qualification (69.355 s). Locked offline build, fmt and
 all-target clippy with warnings denied passed. Both disposable PostgreSQL 18
 fixtures were stopped afterward.
+
+Patch source-graph freshness is checked after measurement: changing an imported
+module must return exit 3, retain the refusal report and remove patch output.
+Five patch unit contracts passed in 0.05 s; five integration contracts passed
+in 8.27 s (qualification dominates). The graph guard also preserves successful
+emission with an unchanged transpiled TS module.

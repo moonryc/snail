@@ -135,3 +135,51 @@ fn a_measured_winner_emits_an_applicable_range_only_patch() {
     assert!(after.ends_with("// untouched suffix\n"));
     assert!(after.contains("new Set(xs)"));
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn changed_import_after_measurement_refuses_emission_but_keeps_report() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("value.ts"),
+        "import {double} from './util';\nexport function f(x:number) { return double(x); }\n",
+    )
+    .unwrap();
+    let helper = root.path().join("util.ts");
+    fs::write(
+        &helper,
+        "export function double(x:number) { return x*2; }\n",
+    )
+    .unwrap();
+    let input =
+        manifest(json!({"code_file":{"path":"value.ts","start_line":2,"end_line":2},"entry":"f"}));
+    let mut parsed =
+        snail::manifest::parse_with_base(input.to_string().as_bytes(), root.path()).unwrap();
+    let workspace = snail::report::Workspace::create(&root.path().join("run")).unwrap();
+    let report = snail::execution::evaluate(&mut parsed, snail::Mode::Quick, &workspace).unwrap();
+    assert!(report.original_measurements.post_timing_checks_passed);
+    let document = serde_json::to_vec(&report).unwrap();
+    let winner = report.decision.winner.clone();
+    drop(report);
+    let code = &parsed.manifest.original.code;
+    assert!(snail::patch::render(&parsed, &winner, code).is_ok());
+    fs::write(
+        &helper,
+        "export function double(x:number) { return x*3; }\n",
+    )
+    .unwrap();
+    fs::write(workspace.root().join("winner.patch"), "").unwrap();
+    let error =
+        snail::patch::emit(&parsed, &winner, code, &workspace, None, &document).unwrap_err();
+    assert_eq!(error.code as u8, 3);
+    assert!(!workspace.root().join("winner.patch").exists());
+    let report: Value =
+        serde_json::from_slice(&fs::read(workspace.root().join("report.json")).unwrap()).unwrap();
+    assert!(
+        report["patch_refusal"]
+            .as_str()
+            .unwrap()
+            .contains("file changed since the run")
+    );
+    assert_eq!(report["decision"]["winner"], "original");
+}

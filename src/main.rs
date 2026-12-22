@@ -281,7 +281,7 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
             Some(std::path::Path::new("winner.patch")),
             &parsed.code_files,
         )?;
-        workspace.write_document(Some(std::path::Path::new("winner.patch")), &[])?;
+        snail::patch::clear_output(&workspace)?;
     }
     let context = snail::cache::Context {
         workspace: &workspace,
@@ -329,9 +329,18 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
         .find(|candidate| candidate.id == winner)
         .map(|candidate| candidate.code.as_str())
         .unwrap_or(&parsed.manifest.original.code);
-    if matches!(cli.emit, Emit::Patch) {
-        let patch = snail::patch::render(&parsed, &winner, code)?;
-        workspace.write_document(Some(std::path::Path::new("winner.patch")), &patch)?;
+    if matches!(cli.emit, Emit::Patch)
+        && let Err(error) = snail::patch::emit(
+            &parsed,
+            &winner,
+            code,
+            &workspace,
+            cli.report.as_deref(),
+            &report_document,
+        )
+    {
+        usage.win = false;
+        return Err(error);
     }
     workspace.write_document(cli.report.as_deref(), &report_document)?;
     io::stdout()

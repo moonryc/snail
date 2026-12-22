@@ -1,5 +1,5 @@
 //! Explicit, snapshot-checked output; never edits the measured source file.
-use std::path::Path;
+use std::{io::Read, path::Path};
 
 use sha2::{Digest, Sha256};
 
@@ -19,6 +19,102 @@ pub fn validate(parsed: &ParsedManifest) -> Result<(), Error> {
     original(parsed).map(|_| ())
 }
 
+// Re-read bounded source snapshots, retaining the measured compilation only when
+// its raw input hash is unchanged. Rediscovery also catches retargeted imports.
+fn graph_unchanged(parsed: &ParsedManifest) -> bool {
+    let measured = &parsed.resolved_packages;
+    let Some(expected) = &measured.provenance.module_graph_hash else {
+        return true;
+    };
+    let mut fresh = measured.clone();
+    let Ok(mut context) = crate::relative_imports::Context::discover(parsed) else {
+        return false;
+    };
+    if let (Some(current), Some(old)) = (&mut context, &measured.module_context) {
+        for (id, module) in &mut current.modules {
+            if let Some(previous) = old.modules.get(id)
+                && previous.source_hash == module.source_hash
+            {
+                module.source = previous.source.clone();
+            }
+        }
+    }
+    fresh.module_context = context;
+    if let Some(modules) = fresh.modules.as_object_mut() {
+        for (file, module) in modules {
+            if module
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            {
+                let mut bytes = Vec::new();
+                let Ok(input) = std::fs::File::open(file) else {
+                    return false;
+                };
+                if input
+                    .take(16 * 1024 * 1024 + 1)
+                    .read_to_end(&mut bytes)
+                    .is_err()
+                    || bytes.len() > 16 * 1024 * 1024
+                {
+                    return false;
+                }
+                let Ok(source) = String::from_utf8(bytes) else {
+                    return false;
+                };
+                module["source"] = source.into();
+            }
+        }
+    }
+    fresh.hash_graph();
+    fresh.provenance.module_graph_hash.as_ref() == Some(expected)
+}
+
+pub fn clear_output(workspace: &crate::report::Workspace) -> Result<(), Error> {
+    match std::fs::remove_file(workspace.root().join("winner.patch")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::internal("cannot clear patch output", e)),
+    }
+}
+
+/// Emit after path/collision validation. A refusal retains measurement evidence,
+/// but invalidates winner selection and leaves no patch artifact.
+pub fn emit(
+    parsed: &ParsedManifest,
+    winner: &str,
+    code: &str,
+    workspace: &crate::report::Workspace,
+    report_path: Option<&Path>,
+    report_document: &[u8],
+) -> Result<(), Error> {
+    match render(parsed, winner, code) {
+        Ok(patch) => workspace.write_document(Some(Path::new("winner.patch")), &patch),
+        Err(error) => {
+            clear_output(workspace)?;
+            let mut document: serde_json::Value = serde_json::from_slice(report_document)
+                .map_err(|e| Error::internal("cannot decode emission report", e))?;
+            let reason = error.to_string();
+            document["patch_refusal"] = reason.clone().into();
+            document["decision"] =
+                serde_json::to_value(crate::selection::Decision::original(&reason)).unwrap();
+            if let Some(candidates) = document["candidates"].as_array_mut() {
+                for candidate in candidates {
+                    if candidate["status"] == "winner" {
+                        candidate["status"] = "passed".into();
+                        candidate["not_selected_reason"] = reason.clone().into();
+                    }
+                }
+            }
+            let mut bytes = serde_json::to_vec_pretty(&document)
+                .map_err(|e| Error::internal("cannot encode emission report", e))?;
+            bytes.push(b'\n');
+            workspace.write_document(report_path, &bytes)?;
+            Err(error)
+        }
+    }
+}
+
 /// A zero-context unified diff with provenance for the original inclusive range.
 /// The whole source snapshot is checked, including bytes outside that range.
 pub fn render(parsed: &ParsedManifest, winner: &str, code: &str) -> Result<Vec<u8>, Error> {
@@ -32,7 +128,7 @@ pub fn render(parsed: &ParsedManifest, winner: &str, code: &str) -> Result<Vec<u
     let (before, file_hash) =
         crate::code_file::read(&range, Path::new(""), &parsed.manifest.language)
             .map_err(|_| changed())?;
-    if file_hash != record.file_hash {
+    if file_hash != record.file_hash || !graph_unchanged(parsed) {
         return Err(changed());
     }
     if winner == "original" {
@@ -177,15 +273,21 @@ mod tests {
 
     #[test]
     fn imported_source_changes_refuse_patch_after_snapshot_capture() {
-        let root=tempfile::tempdir().unwrap();
-        let mut parsed=parsed(root.path(),"import {double} from './util';\nexport function f(x:number) { return double(x); }\n",2,2);
-        let helper=root.path().join("src/util.ts");
-        fs::write(&helper,"export const double=(x:number)=>x*2;\n").unwrap();
-        parsed.resolved_packages.module_context=crate::relative_imports::Context::discover(&parsed).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut parsed = parsed(
+            root.path(),
+            "import {double} from './util';\nexport function f(x:number) { return double(x); }\n",
+            2,
+            2,
+        );
+        let helper = root.path().join("src/util.ts");
+        fs::write(&helper, "export const double=(x:number)=>x*2;\n").unwrap();
+        parsed.resolved_packages.module_context =
+            crate::relative_imports::Context::discover(&parsed).unwrap();
         parsed.resolved_packages.hash_graph();
-        fs::write(&helper,"export const double=(x:number)=>x*3;\n").unwrap();
-        let error=render(&parsed,"rewrite","function f(x:number) { return x*2; }").unwrap_err();
-        assert_eq!(error.code as u8,3);
+        fs::write(&helper, "export const double=(x:number)=>x*3;\n").unwrap();
+        let error = render(&parsed, "rewrite", "function f(x:number) { return x*2; }").unwrap_err();
+        assert_eq!(error.code as u8, 3);
         assert!(error.to_string().contains("file changed since the run"));
     }
 

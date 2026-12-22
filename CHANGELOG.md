@@ -4,6 +4,11 @@
 
 ### 1.5.0
 
+- Pin `oxc_allocator`, `oxc_ast`, `oxc_parser` and `oxc_span` to 0.75.0 for
+  conservative TS/JS module admission.
+- Recheck the complete imported source snapshot before emitting a patch. On
+  refusal, retain a report with the reason and remove stale patch output.
+
 - Keep self-contained correctness regression proofs for receiver/class context,
   unresolved bindings, keyset preconditions, distinct arguments and outcome values.
 
