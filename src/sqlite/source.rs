@@ -24,8 +24,8 @@ struct FileIdentity {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn identity(meta: &Metadata) -> Result<FileIdentity, &'static str> {
     use std::os::unix::fs::MetadataExt;
-    if !meta.file_type().is_file() || meta.len() > MAX_TEMPLATE_BYTES {
-        return Err("SQLite template must be a bounded regular file");
+    if !meta.file_type().is_file() || meta.nlink() != 1 || meta.len() > MAX_TEMPLATE_BYTES {
+        return Err("SQLite template must be a bounded regular file with one link");
     }
     Ok(FileIdentity {
         dev: meta.dev(),
