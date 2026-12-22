@@ -45,13 +45,18 @@ if os.path.isdir(dynload):
 site = [os.path.join(root, 'lib', 'python3.12', 'site-packages')]
 configuration = None
 if venv:
-    with open(config, encoding='utf-8') as file:
+    with open(config, encoding='utf-8', newline='') as file:
         configuration = file.read(65537)
-    if len(configuration) > 65536:
+    if len(configuration.encode('utf-8')) > 65536:
         raise ValueError('environment configuration exceeds 64 KiB')
-if configuration and any(row.strip().lower() == 'include-system-site-packages = true' for row in configuration.splitlines()):
+settings = {}
+for row in (configuration or '').splitlines():
+    if '=' in row:
+        key, value = row.split('=', 1)
+        settings[key.strip().lower()] = value.strip().lower()
+if settings.get('include-system-site-packages') == 'true':
     site.append(os.path.join(sys.base_prefix, 'lib', 'python3.12', 'site-packages'))
-json.dump(dict(version='.'.join(map(str, sys.version_info[:3])),
+json.dump(dict(executable=os.path.realpath(sys.executable), version='.'.join(map(str, sys.version_info[:3])),
     implementation=sys.implementation.name, abi=sysconfig.get_config_var('SOABI'),
     shared=bool(sysconfig.get_config_var('Py_ENABLE_SHARED') or sysconfig.get_config_var('PYTHONFRAMEWORK')),
     debug=bool(sysconfig.get_config_var('Py_DEBUG')),
@@ -244,6 +249,16 @@ impl Metadata {
         let resolved = std::fs::canonicalize(&selected)
             .map_err(|_| unavailable("selected Python interpreter does not exist"))?;
         let raw = probe(&selected, METADATA, &[selected.as_os_str()], &Value::Null)?;
+        if raw["executable"]
+            .as_str()
+            .and_then(|path| std::fs::canonicalize(path).ok())
+            .as_ref()
+            != Some(&resolved)
+        {
+            return Err(unavailable(
+                "selected Python launcher is not the CPython binary; select its executable directly",
+            ));
+        }
         if raw["implementation"] != "cpython"
             || raw["version"]
                 .as_str()
@@ -296,10 +311,15 @@ impl Metadata {
             metadata.file_hashes.insert(file.clone(), identity(file)?);
         }
         let config = metadata.environment_root.join("pyvenv.cfg");
-        if metadata.configuration.is_some() {
-            metadata
-                .file_hashes
-                .insert(config.clone(), identity(&config)?);
+        if let Some(configuration) = &metadata.configuration {
+            let observed = identity(&config)?;
+            if observed != format!("{:x}", Sha256::digest(configuration.as_bytes())) {
+                return Err(Error::new(
+                    ExitCode::InvalidManifest,
+                    "Python environment configuration changed during admission",
+                ));
+            }
+            metadata.file_hashes.insert(config, observed);
         }
         Ok(metadata)
     }
@@ -371,6 +391,58 @@ mod tests {
             .unwrap();
         assert_eq!(declaration.entry, "f");
         assert!(declaration.receiver.is_none());
+    }
+    #[test]
+    #[cfg(unix)]
+    fn selected_venv_configuration_spacing_and_last_value_are_observed() {
+        use std::os::unix::fs::symlink;
+        let runtime = runtime();
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let executable = bin.join("python");
+        symlink(&runtime.resolved, &executable).unwrap();
+        let config = root.path().join("pyvenv.cfg");
+        let home = runtime.resolved.parent().unwrap().display().to_string();
+        std::fs::write(
+            &config,
+            format!("home = {home}\ninclude-system-site-packages=true\n"),
+        )
+        .unwrap();
+        let included = Metadata::discover(&executable, root.path()).unwrap();
+        assert_eq!(included.environment_root, root.path());
+        assert_eq!(included.resolved, runtime.resolved);
+        assert_eq!(included.site_packages.len(), 2);
+        std::fs::write(&config,format!("home = {home}\ninclude-system-site-packages = true\ninclude-system-site-packages = false\n")).unwrap();
+        assert_eq!(
+            included.validate_identity().unwrap_err().code,
+            ExitCode::InvalidManifest
+        );
+        let excluded = Metadata::discover(&executable, root.path()).unwrap();
+        assert_eq!(excluded.environment_root, root.path());
+        assert_eq!(excluded.site_packages.len(), 1);
+        excluded.validate_identity().unwrap();
+    }
+    #[test]
+    #[cfg(unix)]
+    fn metadata_requires_the_selected_executable_to_be_the_resolved_interpreter() {
+        use std::os::unix::fs::PermissionsExt;
+        let runtime = runtime();
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let wrapper = bin.join("selected-python");
+        let executable = runtime.resolved.to_str().unwrap().replace('\'', "'\\''");
+        std::fs::write(&wrapper, format!("#!/bin/sh\nexec '{executable}' \"$@\"\n")).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let result = Metadata::discover(&wrapper, root.path());
+        assert!(
+            result.is_err(),
+            "a launcher must not be reported as the CPython binary"
+        );
+        let error = result.unwrap_err();
+        assert_eq!(error.code, ExitCode::RuntimeUnavailable);
+        assert!(error.message.contains("directly"));
     }
     #[test]
     fn python_admission_records_imports_and_the_complete_unused_receiver() {

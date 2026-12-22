@@ -576,3 +576,11 @@ prefix, including inert annotations, immutable defaults and the delimiter.
 The regression requires those facts rather than merely a receiver name.
 Focused1/1,0.23 s (compile3.80 s); related admission7/7,0.32 s
 (compile0.09 s). CLI contract invocations use a shared serial guard.
+
+Selected-environment identity contracts require the chosen executable to resolve
+to the interpreter reported by the metadata probe. Launchers are refused with a
+direct-executable diagnostic. A provisioned venv fixture checks optional spacing,
+last-value-wins configuration, selected-prefix retention and stale configuration
+refusal. Focused1/1,0.66 s and1/1,0.44 s; related metadata/admission9/9,
+0.73 s. Compilation1.74 s,0.09 s,0.10 s. Configuration identity hashes exact
+UTF-8 bytes, including newline spelling; the bound is64 KiB of bytes.
