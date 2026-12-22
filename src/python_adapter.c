@@ -592,9 +592,12 @@ SP_EXPORT int sp_timezone(Sp *s, const char *zone) {
     Py_DECREF(result);
     return s->sealed ? sp_validate(s) : 1;
 }
-SP_EXPORT int sp_invoke(Sp *s, PyObject *args) {
+SP_EXPORT int sp_before_invoke(Sp *s) {
     if (!sp_validate(s)) return 0;
     Py_CLEAR(s->result); Py_CLEAR(s->exception_type); Py_CLEAR(s->exception_value); Py_CLEAR(s->exception_args);
+    return 1;
+}
+SP_EXPORT int sp_invoke(Sp *s, PyObject *args) {
     PyObject *before = PyObject_CallNoArgs(s->perf);
     if (!before) return fail(s, "private invocation clock failed");
     uint64_t start = PyLong_AsUnsignedLongLong(before);
@@ -611,6 +614,9 @@ SP_EXPORT int sp_invoke(Sp *s, PyObject *args) {
     Py_DECREF(after);
     if (PyErr_Occurred() || stop <= start) return fail(s, "invalid invocation clock interval");
     s->elapsed_ns = stop - start;
+    return 1;
+}
+SP_EXPORT int sp_after_invoke(Sp *s) {
     if (!sp_validate(s)) return 0;
     if (!s->result) {
         int pinned = 0;

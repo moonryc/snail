@@ -209,10 +209,10 @@ def analyze(request):
                 visit(node.body, node)
     visit(tree.body)
     if len(matches) != 1:
-        refuse('range must contain exactly one complete function or method')
+        refuse('range must contain exactly one complete function or method; imports/helpers must be inside the function')
     node, parent = matches[0]
     if not request.get('file') and (len(tree.body) != 1 or tree.body[0] is not node):
-        refuse('one declaration, without surrounding module state, is required')
+        refuse('one declaration, without surrounding module state, is required; imports/helpers must be inside the function')
     entry = request.get('entry') or node.name
     if node.name != entry:
         refuse('entry does not match declaration')

@@ -57,7 +57,9 @@ api! {
     seal: unsafe extern "C" fn(Ptr)->c_int,
     validate: unsafe extern "C" fn(Ptr)->c_int,
     timezone: unsafe extern "C" fn(Ptr,*const c_char)->c_int,
+    before_invoke: unsafe extern "C" fn(Ptr)->c_int,
     invoke: unsafe extern "C" fn(Ptr,Ptr)->c_int,
+    after_invoke: unsafe extern "C" fn(Ptr)->c_int,
     collect: unsafe extern "C" fn(Ptr)->c_int,
     elapsed_ns: unsafe extern "C" fn(Ptr)->u64,
     raised: unsafe extern "C" fn(Ptr)->c_int,
@@ -305,7 +307,13 @@ impl Native {
         self.check(unsafe { (self.api.timezone)(self.state.as_ptr(), zone.as_ptr()) })
     }
     pub(crate) fn invoke(&self, args: &Object) -> Result<Invocation, Error> {
+        // Trusted phase accounting never uses the adapter's body-clock value.
+        let before = std::time::Instant::now();
+        self.check(unsafe { (self.api.before_invoke)(self.state.as_ptr()) })?;
+        let before_duration = before.elapsed();
         self.check(unsafe { (self.api.invoke)(self.state.as_ptr(), args.pointer.as_ptr()) })?;
+        let after = std::time::Instant::now();
+        self.check(unsafe { (self.api.after_invoke)(self.state.as_ptr()) })?;
         let elapsed_ns = unsafe { (self.api.elapsed_ns)(self.state.as_ptr()) };
         let raised = unsafe { (self.api.raised)(self.state.as_ptr()) } != 0;
         let exception = if raised {
@@ -321,8 +329,13 @@ impl Native {
             None
         };
         let value = self.object(unsafe { (self.api.result)(self.state.as_ptr()) })?;
+        let guards_ns = (before_duration + after.elapsed())
+            .as_nanos()
+            .try_into()
+            .map_err(|_| unsupported("trusted guard interval overflow"))?;
         Ok(Invocation {
             elapsed_ns,
+            guards_ns,
             exception,
             value,
         })
@@ -393,6 +406,7 @@ impl Native {
 }
 pub(crate) struct Invocation {
     pub elapsed_ns: u64,
+    pub guards_ns: u64,
     pub exception: Option<String>,
     pub value: Object,
 }
@@ -895,6 +909,7 @@ mod tests {
                 let input = Prepared::new(native.tuple(&[]).unwrap()).unwrap();
                 let invocation = Invocation {
                     elapsed_ns: 1,
+                    guards_ns: 0,
                     exception: None,
                     value,
                 };
@@ -942,6 +957,7 @@ mod tests {
                 let copied = numbers(&native);
                 let alternative = Invocation {
                     elapsed_ns: 1,
+                    guards_ns: 0,
                     exception: None,
                     value: copied,
                 };

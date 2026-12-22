@@ -1882,6 +1882,7 @@ pub fn evaluate_cached<'a>(
                     break 'sampling;
                 }
             };
+            let mut observed = vec![None; count];
             for offset in 0..active.len() {
                 let index = active[(round + offset) % active.len()];
                 sampling_location = format!(
@@ -1897,10 +1898,20 @@ pub fn evaluate_cached<'a>(
                     continue;
                 }
                 if let Some(worker) = &mut workers[index] {
-                    match sample_batch(worker, size_index, round, &expected, deadline)
-                        .map_err(|reason| format!("{sampling_location}: {reason}"))
+                    match sample_batch(
+                        worker,
+                        size_index,
+                        round,
+                        &expected,
+                        deadline,
+                        parent_samples.is_some(),
+                    )
+                    .map_err(|reason| format!("{sampling_location}: {reason}"))
                     {
-                        Ok((us, wall_per_call)) => {
+                        Ok(measured) => {
+                            let us = measured.body_us;
+                            let wall_per_call = measured.work_wall_us;
+                            observed[index] = Some(measured);
                             if round < 2 {
                                 fastest_us = fastest_us.min(us);
                                 slowest_wall = slowest_wall.max(wall_per_call);
@@ -1933,9 +1944,6 @@ pub fn evaluate_cached<'a>(
                             }
                             if round >= 2 {
                                 samples[index][size_index].push(us);
-                                if let Some(parent) = &mut parent_samples {
-                                    parent[index][size_index].push(wall_per_call);
-                                }
                             }
                             if index == 0 {
                                 report.original_measurements.timed_calls_checked +=
@@ -1980,18 +1988,29 @@ pub fn evaluate_cached<'a>(
                     }
                 }
                 if workers[index].is_some() && round >= 2 {
-                    if let Some(parent) = &parent_samples {
-                        stable &= summarize(sizes[size_index], &parent[index][size_index])
-                            .is_some_and(|timing| {
-                                (timing.confidence_us.upper - timing.confidence_us.lower)
-                                    / timing.median_us
-                                    <= 0.05
-                            });
-                    }
                     stable &= summarize(sizes[size_index], &samples[index][size_index])
                         .is_some_and(|t| {
                             (t.confidence_us.upper - t.confidence_us.lower) / t.median_us <= 0.05
                         });
+                }
+            }
+            if round >= 2
+                && let Some(parent) = &mut parent_samples
+            {
+                if let Some(original) = observed[0] {
+                    for (index, measured) in observed.iter().enumerate() {
+                        if let Some(measured) = measured {
+                            parent[index][size_index].push(measured.parent_wall_us(&original));
+                            stable &= summarize(sizes[size_index], &parent[index][size_index])
+                                .is_some_and(|timing| {
+                                    (timing.confidence_us.upper - timing.confidence_us.lower)
+                                        / timing.median_us
+                                        <= 0.05
+                                });
+                        }
+                    }
+                } else {
+                    stable = false;
                 }
             }
             if round < 2 && fastest_us.is_finite() {
@@ -2092,16 +2111,18 @@ pub fn evaluate_cached<'a>(
                     [index, 0]
                 };
                 for i in order {
-                    let (time, wall) = sample_batch(
+                    let measured = sample_batch(
                         workers[i].as_mut().unwrap(),
                         size_index,
                         batch,
                         &expected,
                         deadline,
+                        parent_samples.is_some(),
                     )
                     .map_err(|e| (i, e))?;
+                    let time = measured.body_us;
                     pair_times[usize::from(i != 0)] = time;
-                    slowest_wall = slowest_wall.max(wall);
+                    slowest_wall = slowest_wall.max(measured.work_wall_us);
                     if round >= 2 {
                         fresh[usize::from(i != 0)].push(time);
                     }
@@ -2613,23 +2634,88 @@ fn native_wall_qualifies(
         == candidate.id
 }
 
+#[derive(Clone, Copy)]
+struct BatchMeasurement {
+    body_us: f64,
+    // Full physical driver work remains the calibration/budget estimate.
+    work_wall_us: f64,
+    rpc_ns: u64,
+    calls: usize,
+    // Direct Rust monotonic intervals: guards, outcome hashing, GC/retained rehash.
+    phases_ns: [u64; 3],
+}
+impl BatchMeasurement {
+    fn parent_wall_us(&self, original: &Self) -> f64 {
+        // Charge extra candidate work to it, even when performed by a guard.
+        // Neither phase timings nor this subtraction use the adapter body clock.
+        let excluded: u64 = self
+            .phases_ns
+            .iter()
+            .zip(original.phases_ns)
+            .map(|(candidate, baseline)| (*candidate).min(baseline))
+            .sum();
+        (self.rpc_ns - excluded) as f64 / 1000.0 / self.calls as f64
+    }
+}
+fn trusted_phase_intervals(result: &Value, parent_ns: u64) -> Result<[u64; 3], String> {
+    let phases: [u64; 3] = serde_json::from_value(result["phases_ns"].clone())
+        .map_err(|_| "invalid trusted phase intervals".to_owned())?;
+    let excluded = phases
+        .iter()
+        .try_fold(0u64, |sum, value| sum.checked_add(*value))
+        .ok_or("trusted phase interval overflow")?;
+    let worker_ns = result["total_ns"]
+        .as_u64()
+        .ok_or("missing worker wall interval")?;
+    if excluded > worker_ns || worker_ns > parent_ns {
+        return Err("trusted phase intervals exceed observed parent wall".to_owned());
+    }
+    Ok(phases)
+}
 fn sample_batch(
     worker: &mut Worker,
     index: usize,
     batch: usize,
     expected: &[Value],
     deadline: Instant,
-) -> Result<(f64, f64), String> {
-    let start = Instant::now();
+    phased: bool,
+) -> Result<BatchMeasurement, String> {
+    if expected.is_empty() {
+        return Err("empty measured batch".to_owned());
+    }
+    let work_start = Instant::now();
     worker.request(
         json!({"op":"prepare","index":index,"batch":batch,"count":expected.len()}),
         deadline,
     )?;
-    let result = worker.request(json!({"op":"sample","index":index,"batch":batch}), deadline)?;
-    if result["hashes"].as_array().unwrap() != expected {
-        let call = result["hashes"]
-            .as_array()
-            .unwrap()
+    // One RPC covers the whole prepared batch, not one round trip per call.
+    let parent_start = Instant::now();
+    let timing = worker.request(json!({"op":"sample","index":index,"batch":batch}), deadline)?;
+    let rpc_ns = parent_start
+        .elapsed()
+        .as_nanos()
+        .try_into()
+        .map_err(|_| "parent interval overflow")?;
+    let body_us = timing["us"]
+        .as_f64()
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .ok_or("invalid sample body interval")?;
+    let phases_ns = if phased {
+        trusted_phase_intervals(&timing, rpc_ns)?
+    } else {
+        [0; 3]
+    };
+    // Native replies carry timing metadata only. Hash transfer/parsing is untimed.
+    let result = if phased {
+        worker.request(json!({"op":"batch_result"}), deadline)?
+    } else {
+        timing
+    };
+    let hashes = result["hashes"]
+        .as_array()
+        .ok_or("missing measured outcomes")?;
+    if hashes != expected {
+        let call = hashes
             .iter()
             .zip(expected)
             .position(|(a, b)| a != b)
@@ -2643,10 +2729,13 @@ fn sample_batch(
             "timed output/error/mock-call mismatch{mutation} at batch {batch}, size index {index}, call {call}"
         ));
     }
-    Ok((
-        result["us"].as_f64().unwrap(),
-        start.elapsed().as_secs_f64() * 1e6 / expected.len() as f64,
-    ))
+    Ok(BatchMeasurement {
+        body_us,
+        work_wall_us: work_start.elapsed().as_secs_f64() * 1e6 / expected.len() as f64,
+        rpc_ns,
+        calls: expected.len(),
+        phases_ns,
+    })
 }
 
 /// Reject overlap before creating a workdir or copying a repository. Resolve
@@ -3567,6 +3656,62 @@ fn copy_tree(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_parent_walls_charge_extra_candidate_phase_work() {
+        let original = BatchMeasurement {
+            body_us: 60.0,
+            work_wall_us: 100.0,
+            rpc_ns: 100_000,
+            calls: 1,
+            phases_ns: [10_000, 20_000, 10_000],
+        };
+        assert_eq!(original.parent_wall_us(&original), 60.0);
+        for phase in 0..3 {
+            let mut candidate = BatchMeasurement {
+                body_us: 10.0,
+                rpc_ns: 110_000,
+                ..original
+            };
+            candidate.phases_ns[phase] += 60_000;
+            // Subtracting all candidate overhead would falsely report 10us.
+            assert_eq!(candidate.parent_wall_us(&original), 70.0);
+            let timing = |median_us| Timing {
+                samples: 128,
+                size: 1000,
+                median_us,
+                confidence_us: ConfidenceRange {
+                    lower: median_us,
+                    upper: median_us,
+                },
+            };
+            let baseline = [timing(original.parent_wall_us(&original))];
+            let measured = Evaluation {
+                id: "candidate".into(),
+                passed: true,
+                timings: vec![timing(candidate.parent_wall_us(&original))],
+            };
+            assert!(!native_wall_qualifies(
+                &baseline,
+                &measured,
+                crate::manifest::Thresholds::default(),
+                Mode::Precise
+            ));
+        }
+    }
+    #[test]
+    fn native_phase_intervals_are_bounded_by_both_observers() {
+        let valid = json!({"phases_ns":[10,20,30],"total_ns":80});
+        assert_eq!(trusted_phase_intervals(&valid, 100).unwrap(), [10, 20, 30]);
+        for invalid in [
+            json!({"phases_ns":[10,20,30],"total_ns":59}),
+            json!({"phases_ns":[10,20,30],"total_ns":101}),
+            json!({"phases_ns":[10,20],"total_ns":80}),
+            json!({"phases_ns":[u64::MAX,1,0],"total_ns":u64::MAX}),
+        ] {
+            assert!(trusted_phase_intervals(&invalid, 100).is_err());
+        }
+    }
+    // End-to-end positive counterpart: tests/python.rs normal-size precise wins.
     #[test]
     fn native_selection_requires_independent_parent_wall_gain() {
         let timing = |value| Timing {

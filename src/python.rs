@@ -551,6 +551,22 @@ mod tests {
         Metadata::discover(Path::new(&selected), &std::env::current_dir().unwrap()).unwrap()
     }
     #[test]
+    fn surrounding_imports_and_helpers_have_an_actionable_diagnostic() {
+        let metadata = runtime();
+        for source in [
+            "import math\ndef f(xs):\n    return xs\n",
+            "def helper(xs):\n    return xs\ndef f(xs):\n    return helper(xs)\n",
+        ] {
+            let error = metadata.analyze(source, Some("f")).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("imports/helpers must be inside the function"),
+                "{error}"
+            );
+        }
+    }
+    #[test]
     fn selected_shared_python_metadata_and_pure_declaration() {
         let runtime = runtime();
         runtime.validate_identity().unwrap();

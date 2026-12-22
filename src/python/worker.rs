@@ -15,6 +15,13 @@ use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
+fn nanoseconds(start: Instant) -> Result<u64, Error> {
+    start
+        .elapsed()
+        .as_nanos()
+        .try_into()
+        .map_err(|_| unsupported("trusted phase interval overflow"))
+}
 fn unsupported(message: impl Into<String>) -> Error {
     Error::new(ExitCode::Unsupported, message)
 }
@@ -47,6 +54,8 @@ struct Run {
     hash: Hashes,
     retained: Retained,
     ns: u64,
+    guards_ns: u64,
+    encoding_ns: u64,
     kind: &'static str,
 }
 struct Driver {
@@ -57,6 +66,7 @@ struct Driver {
     workload: bool,
     batch: Option<Batch>,
     pending: Option<Pending>,
+    completed: Option<Vec<Hashes>>,
     leaves: Vec<Value>,
     unresolved: bool,
 }
@@ -117,6 +127,7 @@ impl Driver {
             workload: plan.workload,
             batch: None,
             pending: None,
+            completed: None,
             leaves: vec![],
             unresolved: false,
         })
@@ -150,11 +161,15 @@ impl Driver {
         } else {
             "return"
         };
+        let encoding_start = Instant::now();
         let (hash, retained) = prepared.complete(&invocation)?;
+        let encoding_ns = nanoseconds(encoding_start)?;
         Ok(Run {
             hash,
             retained,
             ns,
+            guards_ns: invocation.guards_ns,
+            encoding_ns,
             kind,
         })
     }
@@ -362,6 +377,9 @@ impl Driver {
         let op = request["op"]
             .as_str()
             .ok_or_else(|| unsupported("missing worker operation"))?;
+        if self.completed.is_some() && op != "batch_result" {
+            return Err(unsupported("pending batch result"));
+        }
         let number = |field: &str, maximum: u64| -> Result<usize, Error> {
             request[field]
                 .as_u64()
@@ -425,6 +443,8 @@ impl Driver {
                 let started = Instant::now();
                 let count = batch.inputs.len();
                 let mut ns = 0u64;
+                // Guard, immediate outcome hashing, private GC/retained rehash.
+                let mut phases_ns = [0u64; 3];
                 let mut hashes = Vec::with_capacity(count);
                 for prepared in batch.inputs {
                     let run =
@@ -432,13 +452,29 @@ impl Driver {
                     ns = ns
                         .checked_add(run.ns)
                         .ok_or_else(|| unsupported("invocation interval overflow"))?;
+                    phases_ns[0] = phases_ns[0]
+                        .checked_add(run.guards_ns)
+                        .ok_or_else(|| unsupported("trusted guard interval overflow"))?;
+                    phases_ns[1] = phases_ns[1]
+                        .checked_add(run.encoding_ns)
+                        .ok_or_else(|| unsupported("trusted encoding interval overflow"))?;
                     hashes.push(run.hash);
                     batch.phase.retain(run.retained);
                 }
+                let finalization_start = Instant::now();
                 batch.phase.finish(&self.native)?;
-                Ok(
-                    json!({"us":ns as f64/1000.0/count as f64,"total_us":started.elapsed().as_secs_f64()*1e6,"hashes":hashes}),
-                )
+                phases_ns[2] = nanoseconds(finalization_start)?;
+                self.completed = Some(hashes);
+                // Fixed-size timing reply: hashes are fetched outside the parent clock.
+                Ok(json!({"us":ns as f64/1000.0/count as f64,
+                    "total_ns":nanoseconds(started)?,"phases_ns":phases_ns}))
+            }
+            "batch_result" => {
+                let hashes = self
+                    .completed
+                    .take()
+                    .ok_or_else(|| unsupported("missing completed batch"))?;
+                Ok(json!({"hashes":hashes}))
             }
             "call" => {
                 let call = number("call", 65535)?;

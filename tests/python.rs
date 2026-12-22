@@ -12,6 +12,9 @@ fn run(original: &str, candidate: &str) -> (Output, Value) {
     run_original(json!({"code":original,"entry":"f"}), candidate)
 }
 fn run_original(original: Value, candidate: &str) -> (Output, Value) {
+    run_mode(original, candidate, "quick")
+}
+fn run_mode(original: Value, candidate: &str, mode: &str) -> (Output, Value) {
     let _serial = EXECUTION.lock().unwrap_or_else(|error| error.into_inner());
     let root = tempfile::tempdir().unwrap();
     let manifest = json!({
@@ -25,7 +28,7 @@ fn run_original(original: Value, candidate: &str) -> (Output, Value) {
     let report = root.path().join("run/report.json");
     std::fs::write(&file, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_snail"))
-        .args(["--mode", "quick", "--manifest"])
+        .args(["--mode", mode, "--manifest"])
         .arg(file)
         .arg("--workdir")
         .arg(root.path().join("run"))
@@ -58,6 +61,43 @@ fn refused(output: &Output, report: &Value) {
         );
     } else {
         assert_eq!(report["decision"]["winner"], "original");
+    }
+}
+// Positive counterparts to the independent-clock negative selection contract.
+#[test]
+fn clear_python_body_wins_are_selected_at_normal_sizes() {
+    for (original, candidate) in [
+        (
+            "def f(xs):\n    length = 0\n    for repeat in range(32):\n        length = 0\n        for value in xs:\n            length += 1\n    return length\n",
+            "def f(xs):\n    return len(xs)\n",
+        ),
+        (
+            "def f(xs):\n    return [value + 0 for value in xs[:64]]\n",
+            "def f(xs):\n    return xs[:64]\n",
+        ),
+    ] {
+        let (output, report) = run_mode(json!({"code":original,"entry":"f"}), candidate, "precise");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(report["decision"]["winner"], "alternative", "{report}");
+        assert_eq!(
+            report["original_measurements"]["post_timing_checks_passed"],
+            true
+        );
+        assert_eq!(
+            report["candidates"][0]["measurements"]["post_timing_checks_passed"],
+            true
+        );
+        assert_eq!(
+            report["candidates"][0]["measurements"]["timings_per_size"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
     }
 }
 #[test]
