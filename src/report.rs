@@ -28,6 +28,8 @@ pub struct Report<'a> {
     pub candidates: Vec<CandidateReport<'a>>,
     pub known_fixes: Vec<crate::known_fixes::RuleReport>,
     pub runtime_versions: RuntimeVersions<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub python: Option<serde_json::Value>,
     pub original_measurements: Measurements,
     pub execution: Option<ExecutionDetails>,
     pub packages: crate::packages::Provenance,
@@ -58,6 +60,8 @@ pub struct Measurements {
     pub cache_confirmation: Option<CacheConfirmation>,
     pub check_digest: Option<String>,
     pub timings_per_size: Vec<Timing>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parent_wall_timings_per_size: Vec<Timing>,
     pub confidence_level: Option<f64>,
     pub edge_cases_passed: Option<u64>,
     pub edge_cases_failed: Vec<String>,
@@ -252,6 +256,7 @@ impl<'a> Report<'a> {
             execution: None,
             packages: parsed.resolved_packages.provenance.clone(),
             postgres: None,
+            python: None,
         }
     }
 }
@@ -259,7 +264,7 @@ impl<'a> Report<'a> {
 #[derive(Serialize)]
 pub struct ExecutionDetails {
     pub sandbox: &'static str,
-    pub heap_limit_mib: u64,
+    pub heap_limit_mib: Option<u64>,
     pub request_timeout_ms: u64,
     pub budget_ms: u64,
     pub total_wall_ms: f64,

@@ -138,8 +138,11 @@ impl Session {
         // exploratory results are never promoted to precise measurements.
         let keys = keys(parsed, runtime, data, mode);
         let lookup = keys_for_precise(parsed, runtime, data);
-        let reuse =
-            enabled && (matches!(mode, Mode::Quick) || context.is_some_and(|c| c.options.timings));
+        // Native selection needs independent parent-wall evidence. Stored body
+        // summaries never substitute for fresh paired samples of both clocks.
+        let reuse = enabled
+            && parsed.manifest.language != "python"
+            && (matches!(mode, Mode::Quick) || context.is_some_and(|c| c.options.timings));
         let hits = lookup
             .iter()
             .map(|key| {

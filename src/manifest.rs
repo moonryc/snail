@@ -342,7 +342,14 @@ pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedMan
         && python.interpreter.is_relative()
         && python.interpreter.components().count() > 1
     {
-        python.interpreter = base.join(&python.interpreter);
+        let directory = if base.is_absolute() {
+            base.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| Error::internal("resolve manifest directory", e))?
+                .join(base)
+        };
+        python.interpreter = directory.join(&python.interpreter);
     }
     // Hash explicit fields, not defaults added by deserialization. Configuration
     // is canonical; Python literal dictionary order is part of the input.

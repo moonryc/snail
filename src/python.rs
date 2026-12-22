@@ -126,7 +126,7 @@ pub fn worker_dispatch() -> Option<u8> {
     match result {
         Ok(()) => Some(0),
         Err(error) => {
-            let response = json!({"ready":false,"unsupported":error.code==ExitCode::Unsupported,"unavailable":error.code==ExitCode::RuntimeUnavailable,"error":error.to_string()});
+            let response = json!({"ready":false,"unsupported":error.code==ExitCode::Unsupported,"unavailable":error.code==ExitCode::RuntimeUnavailable,"invalid":error.code==ExitCode::InvalidManifest,"error":error.to_string()});
             let _ = writeln!(std::io::stdout().lock(), "{response}");
             Some(error.code as u8)
         }

@@ -590,3 +590,14 @@ includes them only when present. The independent historical cache/hash reference
 remains unchanged:1/1,0.01 s (compile4.00 s). Related manifest contracts18/18,
 0.05 s (compile0.10 s). Source-based relative interpreter paths are rebased to the
 manifest directory without rewriting its raw identity material.
+
+Native execution preparation shares the existing scheduler and authenticated
+framing. Separate correctness workers use two fixed hash seeds, while timing
+uses one fixed seed. Native function and parent batch-wall measurements have
+independent selection evidence under the same confidence and gain predicates.
+The parent-wall seam was first tested with its guard removed: an adapter-clock
+winner with slower parent walls was incorrectly accepted. The regression now
+passes1/1,<0.01 s (compile2.65 s); cache contracts3/3 and selection24/24,<0.01 s
+(compile0.10/0.08 s). Related JS numeric CLI control1/1,3.64 s (compile6.56 s).
+Native stored body summaries never replace fresh parent-wall evidence. Reports
+leave the native heap cap null rather than promising a hard RSS quota.

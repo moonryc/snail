@@ -13,6 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+#[cfg(snail_python_native)]
+use sha2::Digest;
 
 use crate::Mode;
 use crate::error::{Error, ExitCode};
@@ -791,11 +793,28 @@ enum Backend {
         harness: PathBuf,
         plan: PathBuf,
     },
+    #[cfg(snail_python_native)]
+    Python {
+        plans: Vec<Option<crate::python::worker::Plan>>,
+        info: Value,
+    },
 }
 impl Backend {
     fn node(&self) -> Option<&Path> {
         match self {
             Self::JavaScript { node, .. } => Some(node),
+            #[cfg(snail_python_native)]
+            Self::Python { .. } => None,
+        }
+    }
+    fn heap_limit(&self) -> Option<u64> {
+        self.node().map(|_| 192)
+    }
+    fn second_seed(&self) -> Option<u32> {
+        match self {
+            Self::JavaScript { .. } => None,
+            #[cfg(snail_python_native)]
+            Self::Python { .. } => Some(1),
         }
     }
     fn sandbox(&self) -> &'static str {
@@ -803,11 +822,38 @@ impl Backend {
             Self::JavaScript { .. } => {
                 "macOS Seatbelt deny-default/deny-network + Node --permission"
             }
+            #[cfg(snail_python_native)]
+            Self::Python { .. } => {
+                "macOS Seatbelt deny-default/deny-network + native CPython adapter"
+            }
         }
+    }
+    fn startup_error(&self, ready: &Value) -> Error {
+        let code = if ready["unavailable"] == true {
+            ExitCode::RuntimeUnavailable
+        } else if ready["invalid"] == true {
+            ExitCode::InvalidManifest
+        } else {
+            ExitCode::Unsupported
+        };
+        let reason = ready["error"]
+            .as_str()
+            .unwrap_or("worker initialization failed");
+        let message = if self.node().is_some() {
+            format!("TypeScript syntax not supported (erasable syntax only): {reason}")
+        } else {
+            reason.to_owned()
+        };
+        Error::new(code, message)
     }
     fn record_runtime(&self, report: &mut Report<'_>, version: String) {
         match self {
             Self::JavaScript { .. } => report.runtime_versions.detected_node = Some(version),
+            #[cfg(snail_python_native)]
+            Self::Python { info, .. } => {
+                report.python = Some(info.clone());
+                report.runtime_versions.status = "selected CPython identity verified";
+            }
         }
     }
     fn command(
@@ -817,12 +863,66 @@ impl Backend {
         root: &Path,
         parsed: &ParsedManifest,
     ) -> Result<Command, Error> {
+        self.command_seed(index, code, root, parsed, 0)
+    }
+    fn command_seed(
+        &self,
+        index: usize,
+        code: &str,
+        root: &Path,
+        parsed: &ParsedManifest,
+        seed: u32,
+    ) -> Result<Command, Error> {
         match self {
+            #[cfg(snail_python_native)]
+            Self::Python { plans, .. } => {
+                let mut plan = plans
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| Error::invalid("missing admitted Python declaration"))?
+                    .clone();
+                plan.metadata.validate_identity()?;
+                plan.inventory.validate()?;
+                plan.hash_seed = seed;
+                let file = root.join(format!("variant-{index}-seed-{seed}.json"));
+                let data = serde_json::to_vec(&plan)
+                    .map_err(|e| Error::internal("encode Python plan", e))?;
+                if data.len() > MAX_RESPONSE {
+                    return Err(Error::new(
+                        ExitCode::Unsupported,
+                        "Python worker plan exceeded 8 MiB",
+                    ));
+                }
+                put(&file, data)?;
+                let executable = std::env::current_exe()
+                    .map_err(|e| Error::internal("resolve native worker", e))?;
+                let mut c = Command::new(executable);
+                c.arg("__snail-python-worker")
+                    .arg(file)
+                    .current_dir(root)
+                    .env_clear()
+                    .env("TZ", "UTC")
+                    .env("LANG", "en_US.UTF-8")
+                    .env("HOME", root)
+                    .env("TMPDIR", root)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    c.process_group(0);
+                }
+                Ok(c)
+            }
             Self::JavaScript {
                 node,
                 harness,
                 plan,
             } => {
+                if seed != 0 {
+                    return Err(Error::invalid("unexpected JavaScript hash seed"));
+                }
                 let file = root.join(format!("variant-{index}.{}", parsed.manifest.language));
                 let policy = root.join(format!("variant-{index}.sb"));
                 put(&file, code)?;
@@ -1126,6 +1226,140 @@ fn prepare_javascript(
     }))
 }
 
+#[cfg(not(snail_python_native))]
+fn prepare_python(
+    _parsed: &mut ParsedManifest,
+    _mode: Mode,
+    _workspace: &Workspace,
+    _deadline: Instant,
+) -> Result<Option<PreparedExecution>, Error> {
+    Err(unavailable("this build has no native Python adapter"))
+}
+#[cfg(snail_python_native)]
+fn prepare_python(
+    parsed: &mut ParsedManifest,
+    mode: Mode,
+    workspace: &Workspace,
+    deadline: Instant,
+) -> Result<Option<PreparedExecution>, Error> {
+    use crate::python::{Metadata, isolation::Inventory, native, worker::Plan};
+    let manifest = &parsed.manifest;
+    let options = manifest
+        .python
+        .as_ref()
+        .ok_or_else(|| Error::invalid("language:python requires python.interpreter"))?;
+    if manifest.candidates.len() > 16
+        || manifest.inputs.cases.len() > 256
+        || manifest.original.code.len() > 256 * 1024
+        || manifest
+            .candidates
+            .iter()
+            .any(|c| c.code.len() > 256 * 1024)
+        || manifest
+            .inputs
+            .generated_sizes
+            .as_ref()
+            .is_some_and(|s| s.iter().any(|n| *n > 1_000_000))
+    {
+        return Err(Error::new(
+            ExitCode::Unsupported,
+            "execution limits: 16 candidates, 256 cases, 256 KiB code per variant, generated sizes <=1000000",
+        ));
+    }
+    let metadata = Metadata::discover(&options.interpreter, workspace.root())?;
+    let directory = RunDirectory::create(workspace.root())?;
+    let root = &directory.0;
+    let adapter = native::extract(root)?;
+    let _loaded = native::Loaded::open(&metadata, &adapter)?;
+    let mut inventory = Inventory::runtime(&metadata)?;
+    inventory.add_file(&adapter)?;
+    crate::python::input_policy::Policy::new(
+        manifest.inputs.types.clone().unwrap_or_default(),
+        parsed.generation_seed,
+    )?;
+    let sizes = manifest
+        .inputs
+        .generated_sizes
+        .clone()
+        .unwrap_or_else(|| vec![10, 1000, 100000]);
+    let mut plans = Vec::new();
+    let mut codes = Vec::new();
+    let mut admission_errors = Vec::new();
+    for (index, source) in std::iter::once(&manifest.original.code)
+        .chain(manifest.candidates.iter().map(|candidate| &candidate.code))
+        .enumerate()
+    {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let declaration = metadata
+            .analyze(
+                source,
+                manifest.original.entry.as_deref(),
+                &manifest.packages,
+            )
+            .and_then(|declaration| {
+                if !declaration.imports.is_empty() || !manifest.packages.is_empty() {
+                    return Err(Error::new(
+                        ExitCode::Unsupported,
+                        "Python dependency graph has not been admitted",
+                    ));
+                }
+                Ok(declaration)
+            });
+        match declaration {
+            Ok(declaration) => {
+                codes.push(Ok(declaration.code.clone()));
+                plans.push(Some(Plan {
+                    metadata: metadata.clone(),
+                    inventory: inventory.clone(),
+                    adapter: adapter.clone(),
+                    declaration,
+                    preloads: Vec::new(),
+                    inputs: manifest.inputs.clone(),
+                    sizes: sizes.iter().map(|size| *size as u32).collect(),
+                    generation_seed: parsed.generation_seed,
+                    hash_seed: 0,
+                    workload: parsed.active_workload,
+                    cpu_seconds: if matches!(mode, Mode::Quick) { 8 } else { 60 },
+                }));
+                if index > 0 {
+                    admission_errors.push(None);
+                }
+            }
+            Err(error) => {
+                if index == 0 {
+                    return Err(error);
+                }
+                admission_errors.push(Some(error.to_string()));
+                codes.push(Err(error));
+                plans.push(None);
+            }
+        }
+    }
+    let runtime_files: std::collections::BTreeMap<_, _> = inventory
+        .files
+        .iter()
+        .filter(|(path, _)| **path != adapter)
+        .collect();
+    let info = json!({"runtime":metadata,"adapter_build":native::build_identity(),"runtime_files":runtime_files,"correctness_hash_seeds":[0,1],"timing_hash_seed":0,"gc_policy":"normal enabled; private full collection at check-phase boundaries","hard_rss_limit":null});
+    let version = format!(
+        "{:x}",
+        sha2::Sha256::digest(
+            crate::json_input::canonical(&info, true).expect("serializable Python identity")
+        )
+    );
+    Ok(Some(PreparedExecution {
+        directory,
+        backend: Backend::Python { plans, info },
+        sizes,
+        version,
+        style: None,
+        codes,
+        admission_errors,
+    }))
+}
+
 pub fn evaluate<'a>(
     parsed: &'a mut ParsedManifest,
     mode: Mode,
@@ -1165,7 +1399,11 @@ pub fn evaluate_cached<'a>(
         mut style,
         codes,
         admission_errors,
-    }) = prepare_javascript(parsed, mode, workspace, &links, deadline)?
+    }) = (if parsed.manifest.language == "python" {
+        prepare_python(parsed, mode, workspace, deadline)?
+    } else {
+        prepare_javascript(parsed, mode, workspace, &links, deadline)?
+    })
     else {
         return Ok(Report::budget_reached(parsed, mode, "startup incomplete"));
     };
@@ -1178,7 +1416,7 @@ pub fn evaluate_cached<'a>(
     let mut report = Report::step1(parsed, mode);
     report.execution = Some(ExecutionDetails {
         sandbox: backend.sandbox(),
-        heap_limit_mib: 192,
+        heap_limit_mib: backend.heap_limit(),
         request_timeout_ms: request_cap.as_millis() as u64,
         budget_ms: deadline.duration_since(start).as_millis() as u64,
         total_wall_ms: 0.0,
@@ -1193,8 +1431,8 @@ pub fn evaluate_cached<'a>(
         scaling: json!({"status":"unknown","path":null}),
     });
     let cache = crate::cache::Session::new(context, parsed, &version, None, mode);
-    backend.record_runtime(&mut report, version);
     report.runtime_versions.status = "detected; requested versions are advisory, not constraints";
+    backend.record_runtime(&mut report, version);
     report.decision = selection::Decision::original("no_qualifying_candidate");
     let mut workers: Vec<Option<Worker>> = Vec::new();
     let original_unresolved = Arc::new(AtomicBool::new(false));
@@ -1255,17 +1493,11 @@ pub fn evaluate_cached<'a>(
             }
             worker.request_cap = request_cap;
             let ready = worker.receive(deadline).map_err(startup_reason)?;
-            if ready["unsupported"] == true {
-                return Ok((
-                    None,
-                    None,
-                    Some(
-                        ready["error"]
-                            .as_str()
-                            .unwrap_or("non-erasable TypeScript")
-                            .to_owned(),
-                    ),
-                ));
+            if ready["unsupported"] == true
+                || ready["unavailable"] == true
+                || ready["invalid"] == true
+            {
+                return Ok((None, None, Some(backend.startup_error(&ready))));
             }
             if ready["ready"] != true {
                 return Err(ready["error"]
@@ -1289,6 +1521,39 @@ pub fn evaluate_cached<'a>(
                 details.validation_ms += validation_start.elapsed().as_secs_f64() * 1000.0;
             }
             let result = checked?;
+            if let Some(seed) = backend.second_seed() {
+                let secondary_start = Instant::now();
+                let c = backend
+                    .command_seed(index, code, root, parsed, seed)
+                    .map_err(|error| error.to_string())?;
+                let mut secondary = Worker::spawn(c)?;
+                secondary.request_cap = request_cap;
+                if index == 0 {
+                    secondary.unresolved_name = Arc::clone(&original_unresolved);
+                }
+                let ready = secondary.receive(deadline)?;
+                if ready["unsupported"] == true
+                    || ready["unavailable"] == true
+                    || ready["invalid"] == true
+                {
+                    return Ok((None, None, Some(backend.startup_error(&ready))));
+                }
+                if ready["ready"] != true {
+                    return Err("Python secondary correctness worker not ready".to_owned());
+                }
+                if let Some(details) = &mut report.execution {
+                    details.startup_ms += secondary_start.elapsed().as_secs_f64() * 1000.0;
+                }
+                let seed_start = Instant::now();
+                let repeated = secondary.request(json!({"op":"check"}), deadline)?;
+                if let Some(details) = &mut report.execution {
+                    details.validation_ms += seed_start.elapsed().as_secs_f64() * 1000.0;
+                }
+                secondary.finish()?;
+                if repeated["checks"] != result["checks"] {
+                    return Err("Python outcome depends on hash seed".to_owned());
+                }
+            }
             if index == 0
                 && let Some(details) = &mut report.execution
             {
@@ -1321,16 +1586,16 @@ pub fn evaluate_cached<'a>(
         })();
         match evaluated {
             Ok((worker, values, unsupported)) => {
-                if let Some(reason) = unsupported {
-                    return Err(Error::new(
-                        ExitCode::Unsupported,
-                        format!("TypeScript syntax not supported (erasable syntax only): {reason}"),
-                    ));
+                if let Some(error) = unsupported {
+                    return Err(error);
                 }
                 workers.push(worker);
                 checks.push(values);
             }
             Err(reason) if index == 0 => {
+                if reason.contains("Python outcome depends on hash seed") {
+                    return Err(Error::new(ExitCode::Unsupported, reason));
+                }
                 if reason.contains(" requires built-in ")
                     || reason.contains("package module not supported:")
                     || reason.contains("package dependency not supported:")
@@ -1501,6 +1766,9 @@ pub fn evaluate_cached<'a>(
     let size_count = sizes.len();
     let count = workers.len();
     let mut samples = vec![vec![Vec::<f64>::new(); size_count]; count];
+    let mut parent_samples = backend
+        .second_seed()
+        .map(|_| vec![vec![Vec::<f64>::new(); size_count]; count]);
     let max_rounds = match mode {
         Mode::Quick => 3,
         Mode::Precise => selection::MAX_PRECISE_ROUNDS,
@@ -1634,6 +1902,9 @@ pub fn evaluate_cached<'a>(
                             }
                             if round >= 2 {
                                 samples[index][size_index].push(us);
+                                if let Some(parent) = &mut parent_samples {
+                                    parent[index][size_index].push(wall_per_call);
+                                }
                             }
                             if index == 0 {
                                 report.original_measurements.timed_calls_checked +=
@@ -1678,6 +1949,14 @@ pub fn evaluate_cached<'a>(
                     }
                 }
                 if workers[index].is_some() && round >= 2 {
+                    if let Some(parent) = &parent_samples {
+                        stable &= summarize(sizes[size_index], &parent[index][size_index])
+                            .is_some_and(|timing| {
+                                (timing.confidence_us.upper - timing.confidence_us.lower)
+                                    / timing.median_us
+                                    <= 0.05
+                            });
+                    }
                     stable &= summarize(sizes[size_index], &samples[index][size_index])
                         .is_some_and(|t| {
                             (t.confidence_us.upper - t.confidence_us.lower) / t.median_us <= 0.05
@@ -1710,7 +1989,14 @@ pub fn evaluate_cached<'a>(
             &samples,
             &sizes,
             manifest.thresholds,
-        );
+        ) && parent_samples.as_ref().is_none_or(|parent| {
+            cache.sampling_decided(
+                &workers.iter().map(Option::is_some).collect::<Vec<_>>(),
+                parent,
+                &sizes,
+                manifest.thresholds,
+            )
+        });
         if round > selection::minimum_samples(mode) && (stable || decided) {
             stopped_by_bounds = decided && !stable;
             break;
@@ -1725,6 +2011,13 @@ pub fn evaluate_cached<'a>(
                 .map(|(i, w)| w.is_some() && !cache.hit(i))
                 .collect::<Vec<_>>(),
         );
+    }
+    if let Some(parent) = &mut parent_samples {
+        for (variant, body) in parent.iter_mut().zip(&samples) {
+            for (size, body) in variant.iter_mut().zip(body) {
+                size.truncate(body.len());
+            }
+        }
     }
     report
         .execution
@@ -2017,6 +2310,13 @@ pub fn evaluate_cached<'a>(
     if baseline_eligible {
         cache.apply(0, &mut report.original_measurements);
     }
+    if let Some(parent) = &parent_samples {
+        report.original_measurements.parent_wall_timings_per_size = parent[0]
+            .iter()
+            .zip(&sizes)
+            .filter_map(|(values, size)| summarize(*size, values))
+            .collect();
+    }
     let mut evaluations = Vec::new();
     for index in 1..count {
         let candidate = &mut report.candidates[index - 1];
@@ -2030,10 +2330,35 @@ pub fn evaluate_cached<'a>(
         if candidate.status == "passed" && candidate.measurements.post_timing_checks_passed {
             cache.apply(index, &mut candidate.measurements);
         }
+        let mut parent_passed = true;
+        if let Some(parent) = &parent_samples {
+            candidate.measurements.parent_wall_timings_per_size = parent[index]
+                .iter()
+                .zip(&sizes)
+                .filter_map(|(values, size)| summarize(*size, values))
+                .collect();
+            let measured = Evaluation {
+                id: candidate.id.to_owned(),
+                passed: candidate.status == "passed"
+                    && candidate.measurements.post_timing_checks_passed,
+                timings: candidate.measurements.parent_wall_timings_per_size.clone(),
+            };
+            parent_passed = native_wall_qualifies(
+                &report.original_measurements.parent_wall_timings_per_size,
+                &measured,
+                manifest.thresholds,
+                mode,
+            );
+            if !parent_passed && candidate.status == "passed" {
+                candidate.reason =
+                    Some("parent-measured batch walls do not confirm the required gain".to_owned());
+            }
+        }
         evaluations.push(Evaluation {
             id: candidate.id.to_owned(),
             passed: candidate.status == "passed"
-                && candidate.measurements.post_timing_checks_passed,
+                && candidate.measurements.post_timing_checks_passed
+                && parent_passed,
             timings: candidate.measurements.timings_per_size.clone(),
         });
     }
@@ -2245,6 +2570,16 @@ fn retain_complete_rounds(samples: &mut [Vec<Vec<f64>>], active: &[bool]) {
         }
     }
 }
+fn native_wall_qualifies(
+    original: &[Timing],
+    candidate: &Evaluation,
+    thresholds: crate::manifest::Thresholds,
+    mode: Mode,
+) -> bool {
+    selection::select(original, std::slice::from_ref(candidate), thresholds, mode).winner
+        == candidate.id
+}
+
 fn sample_batch(
     worker: &mut Worker,
     index: usize,
@@ -3199,6 +3534,49 @@ fn copy_tree(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_selection_requires_independent_parent_wall_gain() {
+        let timing = |value| Timing {
+            samples: 128,
+            size: 1000,
+            median_us: value,
+            confidence_us: ConfidenceRange {
+                lower: value,
+                upper: value,
+            },
+        };
+        let baseline = vec![timing(100.0)];
+        let mut candidate = Evaluation {
+            id: "candidate".into(),
+            passed: true,
+            timings: vec![timing(50.0)],
+        };
+        let thresholds = crate::manifest::Thresholds::default();
+        assert_eq!(
+            selection::select(
+                &baseline,
+                std::slice::from_ref(&candidate),
+                thresholds,
+                Mode::Precise
+            )
+            .winner,
+            "candidate"
+        );
+        candidate.timings = vec![timing(125.0)];
+        assert!(!native_wall_qualifies(
+            &[timing(120.0)],
+            &candidate,
+            thresholds,
+            Mode::Precise
+        ));
+        candidate.timings = vec![timing(70.0)];
+        assert!(native_wall_qualifies(
+            &[timing(120.0)],
+            &candidate,
+            thresholds,
+            Mode::Precise
+        ));
+    }
     #[test]
     fn specific_post_timing_failure_precedes_budget_label() {
         let reason =

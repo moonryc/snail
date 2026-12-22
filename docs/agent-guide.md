@@ -33,6 +33,16 @@ Run snail on performance-sensitive TS/JS/SQL you write or change: loops over lar
 
 ## Input limits
 
+Python requires a direct, 64-bit shared release GIL-enabled CPython 3.12
+interpreter on macOS. Symlinks and provisioned virtual environments retain their
+selected environment; forwarding launchers are refused with a diagnostic asking
+for the interpreter executable directly.
+
+Python timings are always freshly sampled. Stored function-body summaries are
+not reused as native selection evidence: the existing gain floors must also be
+confirmed independently by parent-measured batch walls. Both timing sets are
+reported separately.
+
 The object keys `$serde_json::private::Number` and
 `$serde_json::private::RawValue` are reserved JSON representation metadata.
 Inputs containing either key are refused with exit4 and an error naming the
