@@ -778,3 +778,14 @@ SQLite connection or worker policy installation. Genuine pre-feature CLI red:
 0/1, 3.18 s. Related unit controls: 31/31, 40.44 s; routing and worker integration:
 4/4, 50.88 s. Slowest step: integration compilation, 49.46 s. These tests do
 not establish database execution or worker OS-enforcement support.
+
+## SQLite worker policy representation
+
+`src/sqlite/worker_policy.rs` contains pure controls for policy path quoting,
+scoped read-grant representation and inherited resource-bound arithmetic. The
+CPU allowance has the shared precise ceiling. These controls never install an
+OS policy or change test-harness limits. Missing-API red: 5.88 s, no tests ran;
+related SQLite units: 34/34, 53.14 s; routing and malformed-bootstrap integration:
+4/4, 40.53 s. Slowest step: unit compilation, 52.50 s. This does not establish
+owned-child database functionality or runtime containment. Linux worker policy
+installation still refuses; normal SQLite execution remains unavailable.

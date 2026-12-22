@@ -1,7 +1,7 @@
 //! Unwired, capability-gated SQLite connection bootstrap.
 //!
-//! This module has no user-statement execution API. Its readiness token cannot
-//! currently be issued. Future worker integration must separately implement
+//! This module has no user-statement execution API. Its readiness token requires
+//! owned-worker OS enforcement. Statement integration must separately implement
 //! virtual-table/schema admission, prepare-tail/read-only checks, result bounds,
 //! deadline progress/interrupt backstops and the reviewed sampling protocol.
 

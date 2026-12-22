@@ -1,9 +1,8 @@
-//! Unforgeable readiness capability for a future owned SQLite worker.
+//! Worker-only OS readiness, borrowing the launch role and verified copy.
 //!
-//! No supported OS boundary has been implemented here yet. Consequently this
-//! module cannot currently issue a token, and the SQLite connection layer is
-//! unreachable through safe code. A future implementation may construct a token
-//! only after installing and verifying the documented per-worker capabilities.
+//! Owner-only installation always refuses. The owned-worker path installs the
+//! platform policy and verified inherited resource limits before issuing Ready.
+//! Unsupported platform enforcement refuses without a fallback.
 
 use super::snapshot::{OwnedSnapshot, WorkerSnapshot};
 use super::worker::WorkerRole;
@@ -14,6 +13,7 @@ use std::rc::Rc;
 pub struct Ready<'a> {
     snapshot: &'a WorkerSnapshot,
     _role: &'a WorkerRole,
+    _limits: super::worker_policy::ProcessLimits,
     _private: (),
     // A future thread-scoped boundary must not be transferable to another thread.
     _not_send_or_sync: PhantomData<Rc<()>>,
@@ -25,7 +25,7 @@ impl<'a> Ready<'a> {
     }
 }
 
-/// Fail closed until the platform worker boundary is implemented and verified.
+/// An owner is not a worker role; parent-process installation always refuses.
 pub fn install(_snapshot: &OwnedSnapshot) -> Result<Ready<'_>, &'static str> {
     Err("SQLite requires an owned worker launch")
 }
@@ -39,13 +39,14 @@ pub(super) fn install_worker<'a>(
     snapshot
         .validate()
         .map_err(|message| Error::new(ExitCode::Unsupported, message))?;
-    if !(1..=61).contains(&cpu_seconds) {
-        return Err(Error::invalid("invalid SQLite worker CPU allowance"));
-    }
-    Err(Error::new(
-        ExitCode::RuntimeUnavailable,
-        "SQLite worker capability enforcement is unavailable",
-    ))
+    let limits = super::worker_policy::install(role, snapshot, cpu_seconds)?;
+    Ok(Ready {
+        snapshot,
+        _role: role,
+        _limits: limits,
+        _private: (),
+        _not_send_or_sync: PhantomData,
+    })
 }
 
 #[cfg(test)]

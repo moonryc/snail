@@ -4,6 +4,8 @@ pub mod authorization;
 pub(crate) mod input_policy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod worker;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod worker_policy;
 
 /// Handle only the private owned-worker invocation, before ordinary CLI parsing.
 pub fn worker_dispatch() -> Option<u8> {
@@ -46,4 +48,12 @@ pub(crate) fn unavailable() -> crate::error::Error {
         crate::error::ExitCode::Unsupported,
         "SQLite execution is not supported",
     )
+}
+
+#[cfg(test)]
+mod worker_policy_contract {
+    #[test]
+    fn cpu_allowance_has_the_shared_precise_ceiling() {
+        assert_eq!(super::worker_policy::CPU_SECONDS_MAX, 60);
+    }
 }

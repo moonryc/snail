@@ -133,7 +133,7 @@ fn read_bootstrap(input: &mut impl BufRead) -> Result<Bootstrap, Error> {
     }
     let plan: Bootstrap = serde_json::from_slice(&bytes)
         .map_err(|_| Error::invalid("invalid SQLite worker bootstrap record"))?;
-    if !(1..=61).contains(&plan.cpu_seconds) {
+    if !(1..=super::worker_policy::CPU_SECONDS_MAX).contains(&plan.cpu_seconds) {
         return Err(Error::invalid("invalid SQLite worker CPU allowance"));
     }
     Ok(plan)
