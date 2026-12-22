@@ -76,8 +76,10 @@ fn unlinkat(dir: RawFd, name: &CStr, flags: i32) -> Result<(), &'static str> {
 }
 
 fn resolved_reserved(path: &Path) -> Result<PathBuf, &'static str> {
-    if path.exists() {
-        return fs::canonicalize(path).map_err(|_| "cannot resolve reserved path");
+    match fs::symlink_metadata(path) {
+        Ok(_) => return fs::canonicalize(path).map_err(|_| "cannot resolve reserved path"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return Err("cannot inspect reserved path"),
     }
     let name = path.file_name().ok_or("invalid reserved path")?;
     let parent = path
