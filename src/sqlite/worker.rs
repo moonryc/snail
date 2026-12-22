@@ -165,6 +165,9 @@ struct Inspection {
     library_version: String,
     snapshot_digest: [u8; 32],
     snapshot_bytes: u64,
+    page_size: u64,
+    page_count: u64,
+    logical_bytes: u64,
     table: String,
     ordered: bool,
     total_order: bool,
@@ -184,8 +187,9 @@ fn inspect<'a>(
     let connection = super::connection::Connection::open(ready).map_err(unavailable)?;
     let result = (|| {
         role.recheck()?;
-        let schema = super::admission::verified_schema(connection.catalog().map_err(unavailable)?)
-            .map_err(unsupported)?;
+        let catalog = connection.catalog().map_err(unavailable)?;
+        let (page_size, page_count, logical_bytes) = catalog.page_layout().map_err(unavailable)?;
+        let schema = super::admission::verified_schema(catalog).map_err(unsupported)?;
         let stamp = ready.snapshot().revalidated_stamp().map_err(unsupported)?;
         if !schema.matches_image(&stamp) {
             return Err(unsupported("SQLite schema image changed"));
@@ -202,6 +206,9 @@ fn inspect<'a>(
             library_version: setup.runtime.version.clone(),
             snapshot_digest: stamp.digest,
             snapshot_bytes: stamp.bytes,
+            page_size,
+            page_count,
+            logical_bytes,
             table: facts.table_name().to_owned(),
             ordered: facts.ordered(),
             total_order: facts.total_order(),
@@ -542,6 +549,43 @@ mod owned_inspection_contracts {
             wrong["outcomes"][0]["fingerprint"],
             serde_json::json!(fewer.fingerprint(false).unwrap())
         );
+        source.validate().unwrap();
+        snapshot.validate().unwrap();
+        snapshot.cleanup().unwrap();
+    }
+
+    #[test]
+    fn owned_worker_reports_fixed_template_page_layout_and_cache_budget() {
+        let (_directory, source, snapshot) = owned_fixture();
+        let mut header = [0u8; 18];
+        std::fs::File::open(snapshot.path())
+            .unwrap()
+            .read_exact(&mut header)
+            .unwrap();
+        let encoded = u16::from_be_bytes([header[16], header[17]]);
+        let page_size = if encoded == 1 {
+            65_536
+        } else {
+            u64::from(encoded)
+        };
+        assert!((512..=65_536).contains(&page_size) && page_size.is_power_of_two());
+        let physical = std::fs::metadata(snapshot.path()).unwrap().len();
+        assert_eq!(physical % page_size, 0);
+        let output = inspect(&snapshot, "SELECT id FROM records ORDER BY id");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["page_size"], page_size);
+        assert_eq!(reply["page_count"], physical / page_size);
+        assert_eq!(reply["logical_bytes"], physical);
+        assert_eq!(reply["snapshot_bytes"], physical);
+        assert_eq!(reply["cache_kib"], 1024);
+        assert_eq!(reply["mmap_bytes"], 0);
         source.validate().unwrap();
         snapshot.validate().unwrap();
         snapshot.cleanup().unwrap();

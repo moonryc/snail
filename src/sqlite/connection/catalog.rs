@@ -82,6 +82,31 @@ impl Catalog<'_, '_> {
             .map_err(|_| "invalid SQLite catalog name")?;
         self.read(&sql, CATALOG_ROWS)
     }
+    /// Fixed-template layout facts, never a user PRAGMA or setter. The caller
+    /// must retain the ordinary catalog/image revalidation before publishing.
+    pub(crate) fn page_layout(&self) -> Result<(u64, u64, u64), &'static str> {
+        let scalar = |sql| -> Result<u64, &'static str> {
+            let set = self.read(sql, 1)?;
+            match set.rows.as_slice() {
+                [row] if set.columns.len() == 1 => match row.as_slice() {
+                    [Value::Integer(value)] if *value > 0 => Ok(*value as u64),
+                    _ => Err("invalid SQLite page-layout value"),
+                },
+                _ => Err("invalid SQLite page-layout shape"),
+            }
+        };
+        let page_size = scalar(c"PRAGMA main.page_size")?;
+        let page_count = scalar(c"PRAGMA main.page_count")?;
+        let logical_bytes = page_size
+            .checked_mul(page_count)
+            .filter(|bytes| *bytes <= self.stamp.bytes)
+            .ok_or("SQLite logical size exceeds its verified image")?;
+        if !(512..=65_536).contains(&page_size) || !page_size.is_power_of_two() {
+            return Err("invalid SQLite page size");
+        }
+        self.check_time()?;
+        Ok((page_size, page_count, logical_bytes))
+    }
     pub(crate) fn tables(&self) -> Result<ResultSet, &'static str> {
         self.read(c"PRAGMA main.table_list", CATALOG_ROWS)
     }
