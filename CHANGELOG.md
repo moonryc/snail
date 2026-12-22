@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.7.0
 
 SQLite support on macOS. snail now checks and times read-only SQLite queries over one caller-supplied template database. See the [SQLite guide](docs/sqlite.md).
 
