@@ -407,9 +407,15 @@ emission with an unchanged transpiled TS module.
 ## Post-call arguments and sharing
 
 `tests/review_regressions/mutation.json` is a copy/reverse correctness case: an
-in-place reverse must fail even when return values match. The six contracts in
+in-place reverse must fail even when return values match. The seven contracts in
 `mutation.rs` also cover return/input aliasing, shared return nodes, equal-looking
-input-node replacement, equivalent allowed mutation and timed-only mutation.
-All 15 regression proofs passed in 21.56 s; CLI checks and quick-mode timing
+input-node replacement, equivalent allowed mutation, timed-only mutation and
+owned mock-spy state. Initial 15 regression proofs passed in 21.56 s; CLI checks and quick-mode timing
 dominate. The strict signature-shape unit passed in under 0.01 s. Identity anchors
 are prepared before calls; post-call graph encoding is outside the timed region.
+
+Streaming argument snapshots retain the 100,000-row quick-mode completion
+contract without another input-sized canonical tree (7.00 s). The related mock
+contracts passed 3/3 in 6.34 s; package closure/cache invalidation passed in
+43.92 s, async known-fix qualification in 26.25 s and the unverified-winner budget
+contract in 9.31 s.
