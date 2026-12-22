@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### 1.5.0
+
+- Pin `oxc_allocator`, `oxc_ast`, `oxc_parser` and `oxc_span` to 0.75.0 for
+  conservative TS/JS module admission.
+- Recheck the complete imported source snapshot before emitting a patch. On
+  refusal, retain a report with the reason and remove stale patch output.
+
+- Keep self-contained correctness regression proofs for receiver/class context,
+  unresolved bindings, keyset preconditions, distinct arguments and outcome values.
+
+- Load bounded, read-only relative TS/JS source modules in the existing isolated
+  realm, preserving native namespaces and live bindings. Refuse cycles and
+  side-effecting module initialization; resolve allowlisted packages per importer.
+- Name missing packages and lookup directories in doctor/init. Scaffold direct
+  runtime package imports without executing installed initializers.
+
+- Add named supplemental workloads with independent correctness, timing and
+  confidence results. Require a shared qualifying candidate across generated
+  inputs and every real input set, using fresh measurements.
+- Add `--emit patch` for a provenance-labelled unified diff of the winning
+  source range. Preserve export/class context and refuse changed source files.
+
 - Inspect nested template interpolation code for unsupported method receiver
   and enclosing-class references. Refuse selection when any checked original
   call, including sampling checks, produces a ReferenceError.

@@ -3,7 +3,7 @@ use super::{identifier, query};
 use crate::manifest::Manifest;
 use sqlparser::ast::{BinaryOperator as Op, Expr, OrderByKind, SetExpr, Value};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Preconditions {
     pub table: String,
     pub columns: Vec<String>,

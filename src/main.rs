@@ -7,6 +7,12 @@ use snail::error::{Error, ExitCode};
 use snail::manifest;
 use snail::report::Workspace;
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Emit {
+    Code,
+    Patch,
+}
+
 #[derive(Parser)]
 #[command(
     version,
@@ -39,6 +45,9 @@ struct Cli {
     /// Quick exploratory sampling or adaptive precise sampling
     #[arg(long, value_enum, default_value = "precise")]
     mode: Mode,
+    /// Additionally write a snapshot-checked winner.patch for original.code_file
+    #[arg(long, value_enum, default_value = "code")]
+    emit: Emit,
     /// Enable deterministic, untrusted built-in candidate proposals
     #[arg(long, value_enum, default_value = "on")]
     known_fixes: snail::known_fixes::Switch,
@@ -110,7 +119,12 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
                 usage.protect_path(source);
             }
             usage.language = Some(lang.name());
-            let scaffold = snail::init::skeleton(*lang, code_file.as_deref(), lines.as_deref())?;
+            let scaffold = snail::init::skeleton_with_repo(
+                *lang,
+                code_file.as_deref(),
+                lines.as_deref(),
+                cli.repo.as_deref(),
+            )?;
             let mut bytes = serde_json::to_vec_pretty(&scaffold)
                 .map_err(|e| Error::internal("serialize scaffold", e))?;
             bytes.push(b'\n');
@@ -132,12 +146,13 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
             return Ok(());
         }
         Some(Commands::Doctor { json }) => {
-            return snail::doctor::run(
+            return snail::doctor::run_with_repo(
                 cli.workdir.as_deref(),
                 cli.pg_url.as_deref(),
                 cli.pg_allow_remote_plaintext,
                 *json,
                 cli.no_usage_log,
+                cli.repo.as_deref(),
             );
         }
         Some(Commands::DoctorPg) => {
@@ -256,6 +271,18 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
     usage.candidate_count = parsed.manifest.candidates.len();
     workspace.validate_report_path(cli.report.as_deref())?;
     workspace.protect_code_files(cli.report.as_deref(), &parsed.code_files)?;
+    if !parsed.manifest.workload.is_empty() {
+        workspace.protect_workload_outputs(cli.report.as_deref(), &parsed.code_files)?;
+    }
+    if matches!(cli.emit, Emit::Patch) {
+        snail::patch::validate(&parsed)?;
+        workspace.validate_patch_path(cli.report.as_deref())?;
+        workspace.protect_code_files(
+            Some(std::path::Path::new("winner.patch")),
+            &parsed.code_files,
+        )?;
+        snail::patch::clear_output(&workspace)?;
+    }
     let context = snail::cache::Context {
         workspace: &workspace,
         options: snail::cache::Options {
@@ -268,17 +295,13 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
     if cli.clear_cache {
         snail::cache::clear(&workspace);
     }
-    let mut report = if parsed.manifest.language == "sql" {
-        snail::sql::evaluate_cached(
-            &parsed,
-            cli.mode,
-            cli.pg_url.as_deref(),
-            pg_options,
-            Some(&context),
-        )?
-    } else {
-        snail::execution::evaluate_cached(&mut parsed, cli.mode, &workspace, Some(&context))?
-    };
+    let mut report = snail::workload::evaluate_cached(
+        &mut parsed,
+        cli.mode,
+        cli.pg_url.as_deref(),
+        pg_options,
+        &context,
+    )?;
     snail::sql::check_interrupted()?;
     report.total_wall_ms = start.elapsed().as_secs_f64() * 1000.;
     if matches!(cli.mode, Mode::Quick)
@@ -291,7 +314,9 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
             );
         }
     }
-    workspace.write_report(cli.report.as_deref(), &report)?;
+    let mut report_document = serde_json::to_vec_pretty(&report)
+        .map_err(|e| Error::internal("cannot serialize report", e))?;
+    report_document.push(b'\n');
     usage.win = report.decision.winner != "original";
     let winner = report.decision.winner.clone();
     let summary = report.summary_text();
@@ -304,6 +329,20 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
         .find(|candidate| candidate.id == winner)
         .map(|candidate| candidate.code.as_str())
         .unwrap_or(&parsed.manifest.original.code);
+    if matches!(cli.emit, Emit::Patch)
+        && let Err(error) = snail::patch::emit(
+            &parsed,
+            &winner,
+            code,
+            &workspace,
+            cli.report.as_deref(),
+            &report_document,
+        )
+    {
+        usage.win = false;
+        return Err(error);
+    }
+    workspace.write_document(cli.report.as_deref(), &report_document)?;
     io::stdout()
         .lock()
         .write_all(snail::stdout_code(code).as_bytes())

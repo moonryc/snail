@@ -23,6 +23,14 @@ pub fn skeleton(
     file: Option<&Path>,
     lines: Option<&str>,
 ) -> Result<Value, Error> {
+    skeleton_with_repo(language, file, lines, None)
+}
+pub fn skeleton_with_repo(
+    language: Language,
+    file: Option<&Path>,
+    lines: Option<&str>,
+    repo: Option<&Path>,
+) -> Result<Value, Error> {
     if file.is_some() != lines.is_some() {
         return Err(Error::new(
             ExitCode::Usage,
@@ -30,6 +38,7 @@ pub fn skeleton(
         ));
     }
     let mut original = json!({"code": match language { Language::Ts => "function f(x: number): number { return x; }", Language::Sql => "SELECT 1 AS value;" }});
+    let mut source_file = None;
     let code = if let (Some(file), Some(lines)) = (file, lines) {
         let (start, end) = lines.split_once('-').ok_or_else(|| {
             Error::new(ExitCode::Usage, "--lines must be a-b (1-based inclusive)")
@@ -49,6 +58,7 @@ pub fn skeleton(
         // Absolute reference stays correct whether stdout is redirected or --out is used.
         let path: PathBuf = std::fs::canonicalize(base.join(file))
             .map_err(|_| Error::invalid("cannot resolve code_file"))?;
+        source_file = Some(path.clone());
         original = json!({"code_file":{"path":path,"start_line":range.start_line,"end_line":range.end_line}});
         code
     } else {
@@ -57,6 +67,23 @@ pub fn skeleton(
     let mut manifest = json!({"version":1,"language":language.name(),"original":original,"candidates":[],"inputs":{"cases":[]}});
     match language {
         Language::Ts => {
+            if let Some(file) = &source_file {
+                let (_inferred, names) = crate::relative_imports::imported_packages(file, true)?;
+                crate::packages::validate_names(&names, "ts")?;
+                let missing = crate::packages::presence(file.parent().unwrap(), &names)?;
+                if let Some(message) = missing.first() {
+                    return Err(Error::new(ExitCode::RuntimeUnavailable, message));
+                }
+                if !names.is_empty() {
+                    manifest["packages"] = json!(names);
+                }
+            }
+            if let Some(repo) = repo {
+                manifest["repo"] = json!(
+                    std::fs::canonicalize(repo)
+                        .map_err(|_| Error::invalid("cannot resolve repo"))?
+                );
+            }
             let (entry, types) = ts_signature(&code);
             manifest["original"]["entry"] = json!(entry);
             if let Some(types) = types {

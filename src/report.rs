@@ -11,6 +11,8 @@ use crate::selection::{Decision, Timing};
 
 #[derive(Serialize)]
 pub struct Report<'a> {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub input_sets: Vec<crate::workload::InputSetReport>,
     pub tool_version: &'static str,
     #[serde(skip_serializing_if = "<[crate::code_file::Record]>::is_empty")]
     pub code_files: &'a [crate::code_file::Record],
@@ -35,6 +37,8 @@ pub struct Report<'a> {
 
 #[derive(Serialize)]
 pub struct CandidateReport<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workload_qualified: Option<bool>,
     pub id: &'a str,
     pub source: &'a crate::manifest::Source,
     pub parameter_binding: Option<&'static str>,
@@ -48,7 +52,7 @@ pub struct CandidateReport<'a> {
     pub formatting: Option<&'a crate::execution::Formatting>,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct Measurements {
     pub from_cache: bool,
     pub cache_confirmation: Option<CacheConfirmation>,
@@ -64,7 +68,7 @@ pub struct Measurements {
 }
 
 /// Fresh, alternating measurements, separate from the imported summaries.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct CacheConfirmation {
     pub original: Option<Timing>,
     pub candidate: Option<Timing>,
@@ -204,6 +208,7 @@ impl<'a> Report<'a> {
     pub fn step1(parsed: &'a ParsedManifest, mode: Mode) -> Self {
         Self {
             known_fixes: parsed.known_fix_rules.clone(),
+            input_sets: Vec::new(),
             tool_version: env!("CARGO_PKG_VERSION"),
             manifest_hash: &parsed.hash,
             code_files: &parsed.code_files,
@@ -224,6 +229,7 @@ impl<'a> Report<'a> {
                 .candidates
                 .iter()
                 .map(|candidate| CandidateReport {
+                    workload_qualified: None,
                     id: &candidate.id,
                     source: &candidate.source,
                     parameter_binding: candidate.sql_pack.then_some("pack all original parameters into one array at $1, preserving order and NULL elements"),
@@ -309,6 +315,46 @@ impl Workspace {
             return Err(Error::new(
                 ExitCode::Usage,
                 "code_file must not overlap the report or reserved cache directory",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn workload_workspace(&self, index: usize) -> Result<Self, Error> {
+        let relative = PathBuf::from(format!("workloads/{index}/report.json"));
+        let marker = self.report_path(Some(&relative))?;
+        let child = Self::create(marker.parent().unwrap())?;
+        if child.root != self.root.join(format!("workloads/{index}")) {
+            return Err(Error::new(
+                ExitCode::Usage,
+                "workload output directory must not be an alias",
+            ));
+        }
+        Ok(child)
+    }
+
+    pub fn protect_workload_outputs(
+        &self,
+        requested: Option<&Path>,
+        records: &[crate::code_file::Record],
+    ) -> Result<(), Error> {
+        let reserved = self.root.join("workloads");
+        if self.report_path(requested)?.starts_with(&reserved)
+            || records.iter().any(|r| r.path.starts_with(&reserved))
+        {
+            return Err(Error::new(
+                ExitCode::Usage,
+                "report and code_file must not overlap reserved workload outputs",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_patch_path(&self, report: Option<&Path>) -> Result<(), Error> {
+        if self.report_path(report)? == self.report_path(Some(Path::new("winner.patch")))? {
+            return Err(Error::new(
+                ExitCode::Usage,
+                "report must differ from winner.patch",
             ));
         }
         Ok(())

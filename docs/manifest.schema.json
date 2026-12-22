@@ -189,6 +189,51 @@
         ]
       }
     },
+    "workload": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "not": {
+              "const": "generated"
+            }
+          },
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 128,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "args": {
+                  "type": "array",
+                  "maxItems": 64
+                }
+              },
+              "required": [
+                "args"
+              ]
+            }
+          }
+        },
+        "required": [
+          "name",
+          "cases"
+        ]
+      }
+    },
     "inputs": {
       "type": "object",
       "additionalProperties": false,

@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Error, ExitCode};
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     /// Additive opt-out and narrow rule preconditions.
@@ -20,6 +20,8 @@ pub struct Manifest {
     pub candidates: Vec<Candidate>,
     pub inputs: Inputs,
     #[serde(default)]
+    pub workload: Vec<Workload>,
+    #[serde(default)]
     pub thresholds: Thresholds,
     pub repo: Option<std::path::PathBuf>,
     #[serde(default)]
@@ -32,21 +34,21 @@ pub struct Manifest {
     pub imports: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Value>>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Runtime {
     pub node: Option<String>,
     pub postgres: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Original {
     pub code: String,
     pub entry: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Candidate {
     pub id: String,
@@ -58,14 +60,14 @@ pub struct Candidate {
     pub(crate) sql_keyset: Option<crate::known_fixes::KeysetPreconditions>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Source {
     Agent,
     KnownFix,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Inputs {
     pub cases: Vec<TestCase>,
@@ -74,15 +76,22 @@ pub struct Inputs {
     pub seed: Option<u32>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestCase {
     pub name: Option<String>,
     pub args: Vec<Value>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Workload {
+    pub name: String,
+    pub cases: Vec<TestCase>,
+}
+
 /// A deliberately small recursive, strict generator schema (v1 additive extension).
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum TypeDescription {
     Number {
@@ -137,7 +146,7 @@ fn scale_marker<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, 
 }
 
 /// A caller-claimed generator precondition, not a guarantee about real inputs.
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NumberDomain {
     #[default]
@@ -263,7 +272,7 @@ impl TypeDescription {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mock {
     pub batch_of: Option<String>,
@@ -304,7 +313,9 @@ impl Thresholds {
     }
 }
 
+#[derive(Clone)]
 pub struct ParsedManifest {
+    pub(crate) active_workload: bool,
     pub manifest: Manifest,
     pub code_files: Vec<crate::code_file::Record>,
     pub formatting: Vec<crate::execution::Formatting>,
@@ -346,6 +357,7 @@ pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedMan
         .seed
         .unwrap_or(u32::from_be_bytes(generator_hash[..4].try_into().unwrap()));
     Ok(ParsedManifest {
+        active_workload: false,
         manifest,
         code_files,
         formatting: Vec::new(),
@@ -358,6 +370,7 @@ pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedMan
 
 impl Manifest {
     pub fn validate(&self) -> Result<(), Error> {
+        crate::workload::validate(&self.workload)?;
         crate::readonly_links::validate_paths(&self.link_readonly)?;
         if self.language == "sql" && !self.link_readonly.is_empty() {
             return Err(Error::invalid(
@@ -413,6 +426,11 @@ impl Manifest {
                 return Err(Error::invalid("postgres is only valid for SQL"));
             }
             pg.validate(&self.inputs)?;
+            for set in &self.workload {
+                let mut real = self.inputs.clone();
+                real.cases = set.cases.clone();
+                pg.validate(&real)?;
+            }
         }
         if self.repo.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
             return Err(Error::invalid("repo path must not be empty"));

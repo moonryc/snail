@@ -8,11 +8,13 @@ pub mod init;
 pub mod known_fixes;
 pub mod manifest;
 pub mod packages;
+pub mod patch;
 pub mod query_count;
 pub mod report;
 pub mod selection;
 pub mod sql;
 pub mod usage;
+pub mod workload;
 
 use clap::ValueEnum;
 use serde::Serialize;
@@ -54,3 +56,5 @@ mod source_lex;
 mod string_pattern;
 
 mod readonly_links;
+
+pub mod relative_imports;

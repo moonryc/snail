@@ -1,6 +1,6 @@
 [package]
 name = "snail"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 description = "Select correct, faster TS/JS functions and PostgreSQL queries with verified local measurements"
 
@@ -9,6 +9,10 @@ bytes = "1"
 chrono = { version = "0.4.43", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 fallible-iterator = "0.2"
+oxc_allocator = "=0.75.0"
+oxc_ast = "=0.75.0"
+oxc_parser = "=0.75.0"
+oxc_span = "=0.75.0"
 postgres = "0.19"
 postgres-protocol = "0.6"
 serde = { version = "1", features = ["derive"] }

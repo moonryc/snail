@@ -17,7 +17,7 @@ pub struct Range {
     pub start_line: usize,
     pub end_line: usize,
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Record {
     #[serde(skip)]
     pub(crate) path: PathBuf,

@@ -20,7 +20,7 @@ function packageRoot(file) {
 function resolve(name, from) {
   if (isBuiltin(name)) fail('built-in modules are not packages: ' + name);
   try { return fs.realpathSync(createRequire(path.join(from, '__snail_resolve.cjs')).resolve(name)); }
-  catch { fail('missing package: ' + name); }
+  catch { fail('package ' + name + ' not found (looked in: ' + from + ')'); }
 }
 function inspectTree(dir, root) {
   for (const item of fs.readdirSync(dir, {withFileTypes:true})) {
@@ -58,6 +58,11 @@ try {
     const explicit = packages.find(p => p.name === name && p.root === root);
     if (explicit) explicit.dependency = false;
     else packages.push({name, version:roots.get(root).version, root, dependency:false});
+  }
+  for (const request of JSON.parse(process.argv[3] || '[]')) {
+    const file=resolve(request.name,request.from);
+    visit(request.name,file,false);
+    entries[request.key]=file;
   }
   function moduleFile(file) {
     if (Object.hasOwn(modules, file)) return;

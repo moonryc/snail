@@ -98,6 +98,8 @@ and passes afterward. The original correctness failure reason remains intact.
 
 | Date | Type / file | Wall time | Slowest step | Lesson |
 |---|---|---|---|---|
+| 2026-12-21 | Additive workload sets, `src/workload.rs`, `tests/workload.rs` | schema + TS/JS 5/5 in 32.21 s; SQL 1/1 in 2.04 s; library 129/129 in 1.34 s | Independent precise TS/JS sets | Require one shared qualifier across generated inputs and all real sets; cover every real case equally in timed batches, preserve fresh inputs and typed SQL binds, and report each set independently. |
+| 2026-12-21 | Snapshot-checked unified patch contracts, `src/patch.rs`, `tests/patch.rs` | unit 4/4 in 0.06 s; CLI 4/4 in 8.06 s | Precise positive winner and apply check | Apply the emitted zero-context diff with ordinary Git, verify export/class context and unchanged surrounding lines, and refuse any changed file snapshot, even outside the measured range. |
 | 2026-12-21 | Method context in nested template expressions and unresolved original names, `src/source_lex.rs`, `tests/code_file.rs`, `tests/execution.rs`, `tests/fixtures/method-context/` | units 0.39 s; source suite 5.81 s; execution suite 68.81 s; focused unresolved-name checks 1.24 s and 0.94 s | Existing execution timeout contracts | Literal text stays protected; interpolation identifiers, escaped names and Unicode whitespace are inspected. ReferenceError metadata persists across checked sampling calls and worker disposal. |
 | 2026-12-21 | Receiver/error-only original admission, workspace-link refusal and platform contracts, `tests/code_file.rs`, `tests/execution.rs`, `src/readonly_links.rs`, `tests/readonly_links_platform.rs`, `tests/packages.rs` | focused error-only check 1.23 s; source suite 5.40 s; execution suite 68.66 s; query-count suite 39.72 s; package suite 32.64 s | Execution timeout contracts and fresh-server test repeats | Error-only return kinds remain explicit even when large diagnostic detail is omitted. Dependency checks inspect symlink metadata, not file contents; non-macOS CLI coverage checks refusal without running a repository test. CI supplies owned PostgreSQL fixtures on macOS so dependency-link tests execute on their supported platform. |
 | 2026-12-21 | Contextual source ranges and dependency-copy contracts, `src/code_file/fragment.rs`, `src/readonly_links.rs`, `tests/code_file.rs`, `tests/query_count.rs` | units 0.39 s; source-range suite 4.55 s; real query-count suite 39.79 s; full strict suite 324.693 s (319/319) | Repeated real-server original/candidate runs | Sparse dependency files test the copy cap without allocating a large payload. Validate symlink identity and reads through ordinary tooling; compile normalized export/method forms and verify copied replacement context with the real test oracle. |
@@ -369,3 +371,35 @@ shared database-fixture mutex and a missing-URL diagnostic. It could overlap the
 publication fixture and silently count as passing on macOS. It now shares the
 mutex and reports an exact covered exemption. A failing-before runner contract
 checks PostgreSQL environment guards for captured skip diagnostics.
+
+## Relative source contracts
+
+`tests/relative_imports.rs` checks recursive TS/JS imports, default exports,
+native namespaces/live bindings, importer-local package versions, initialization
+refusals and metadata-only doctor/init diagnostics. Use quick mode for execution
+correctness, not precise timing qualification. Seven contracts took 9.30 s warm;
+the first parser-dependency build took 14.43 s (the slowest phase).
+`src/relative_imports.rs` has two parser/purity contracts (under 0.01 s, 5.93 s
+cold test linking). All fixtures are self-contained; no containment probes are
+part of this test class.
+
+## Correctness regression proofs
+
+`tests/review_regressions.rs` loads the small self-contained modules in
+`tests/review_regressions/`: receiver/template/class context, unresolved original
+bindings, keyset preconditions, distinct arguments, return/throw and
+null/undefined. Nine proofs passed in 2.28 s; the slowest phase is CLI startup
+and correctness checking. Execution proofs use quick mode. No private fixtures,
+installed packages, containment probes or precise performance runs are needed.
+
+The complete 1.5.0 strict gate passed 360/360 tests, zero failures/ignored/skips,
+plus doctests and 20 runner-policy contracts in 385.986 s. The slowest serial
+group was known-fix qualification (69.355 s). Locked offline build, fmt and
+all-target clippy with warnings denied passed. Both disposable PostgreSQL 18
+fixtures were stopped afterward.
+
+Patch source-graph freshness is checked after measurement: changing an imported
+module must return exit 3, retain the refusal report and remove patch output.
+Five patch unit contracts passed in 0.05 s; five integration contracts passed
+in 8.27 s (qualification dominates). The graph guard also preserves successful
+emission with an unchanged transpiled TS module.

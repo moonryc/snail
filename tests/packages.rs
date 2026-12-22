@@ -204,7 +204,7 @@ fn unlisted_import_missing_package_and_native_addon_are_refused() {
     assert_eq!(out.status.code(), Some(6));
     assert!(
         String::from_utf8_lossy(&out.stderr)
-            .contains("missing package: snail-missing-package-fixture")
+            .contains("package snail-missing-package-fixture not found (looked in:")
     );
     let repo = local(
         dir.path(),

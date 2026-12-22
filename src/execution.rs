@@ -105,6 +105,7 @@ fn command(node: &Path, profile_path: &Path, cwd: &Path) -> Command {
         .args([
             "--permission",
             "--no-warnings",
+            "--experimental-vm-modules",
             "--max-old-space-size=192",
             "--disable-proto=throw",
         ])
@@ -601,6 +602,42 @@ fn validate_code_files(
 
 // Strip without executing source, before module admission. This preserves the
 // established unsupported-TS diagnostic even when a namespace contains export.
+// Trusted metadata only: resolution never loads installed package code.
+pub(crate) fn package_presence(repo: &Path, names: &[String]) -> Result<Vec<String>, Error> {
+    let node = find_node()?;
+    let mut c = Command::new(node);
+    c.env_clear().env("PATH",std::env::var_os("PATH").unwrap_or_default())
+        .args(["--no-warnings","--max-old-space-size=192","-e",r#"
+const path=require('node:path'),fs=require('node:fs'),{createRequire}=require('node:module');
+const from=process.argv[1],names=JSON.parse(process.argv[2]),req=createRequire(path.join(from,'__package_presence.cjs'));
+const missing=[];
+for(const name of names){
+  let found=false;
+  try{req.resolve(name);found=true;}catch{}
+  const parts=name.split('/'),rootName=name.startsWith('@')?parts.slice(0,2).join('/'):parts[0];
+  if(!found && name===rootName){
+    for(let dir=from;;dir=path.dirname(dir)){
+      try{if(fs.statSync(path.join(dir,'node_modules',name,'package.json')).isFile()){found=true;break;}}catch{}
+      if(path.dirname(dir)===dir)break;
+    }
+  }
+  if(!found)missing.push('package '+name+' not found (looked in: '+from+')');
+}
+console.log(JSON.stringify({missing}));
+"#]).arg(repo).arg(json!(names).to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    let mut worker = Worker::spawn(c).map_err(unavailable)?;
+    let result = worker
+        .receive(Instant::now() + Duration::from_secs(5))
+        .map_err(unavailable)?;
+    serde_json::from_value(result["missing"].clone())
+        .map_err(|e| Error::internal("invalid package presence response", e))
+}
+
 fn strip_variant_types(
     phase: &str,
     parsed: &ParsedManifest,
@@ -608,12 +645,35 @@ fn strip_variant_types(
     root: &Path,
     deadline: Instant,
 ) -> Result<Vec<String>, Error> {
-    let codes: Vec<_> = std::iter::once(parsed.manifest.original.code.clone())
+    let mut codes: Vec<_> = std::iter::once(parsed.manifest.original.code.clone())
         .chain(parsed.manifest.candidates.iter().map(|c| c.code.clone()))
         .collect();
+    if let Some(context) = &parsed.resolved_packages.module_context {
+        for code in &mut codes {
+            *code = format!(
+                "{}{}{}",
+                if context.strict && !context.module {
+                    "\"use strict\";\n"
+                } else {
+                    ""
+                },
+                context.prelude,
+                code
+            );
+        }
+    }
     if parsed.manifest.language != "ts" {
         return Ok(codes);
     }
+    strip_types(phase, codes, node, root, deadline)
+}
+fn strip_types(
+    phase: &str,
+    codes: Vec<String>,
+    node: &Path,
+    root: &Path,
+    deadline: Instant,
+) -> Result<Vec<String>, Error> {
     let input = root.join(format!("typescript-{phase}.json"));
     put(
         &input,
@@ -762,6 +822,15 @@ pub fn evaluate_cached<'a>(
     }
     let directory = RunDirectory::create(workspace.root())?;
     let root = &directory.0;
+    parsed.resolved_packages.module_context = crate::relative_imports::Context::discover(parsed)?;
+    if let Some(context) = &mut parsed.resolved_packages.module_context {
+        let codes = context.modules.values().map(|m| m.source.clone()).collect();
+        let stripped = strip_types("modules", codes, &node, root, deadline)?;
+        for (module, source) in context.modules.values_mut().zip(stripped) {
+            module.source = source;
+        }
+        context.validate()?;
+    }
     let stripped = strip_variant_types("admission", parsed, &node, root, deadline)?;
     let allowed: Vec<_> = parsed
         .manifest
@@ -769,22 +838,84 @@ pub fn evaluate_cached<'a>(
         .iter()
         .cloned()
         .chain(parsed.manifest.imports.keys().cloned())
+        .chain(
+            parsed
+                .resolved_packages
+                .module_context
+                .iter()
+                .flat_map(|c| c.imports.values().flat_map(|m| m.keys().cloned())),
+        )
         .collect();
-    crate::packages::prepare_code(&stripped[0], &allowed)?;
+    let native = parsed
+        .resolved_packages
+        .module_context
+        .as_ref()
+        .is_some_and(|c| c.module);
+    let root_targets = parsed
+        .resolved_packages
+        .module_context
+        .as_ref()
+        .and_then(|c| c.imports.get(&c.root))
+        .cloned()
+        .unwrap_or_default();
+    let prepare = |code: &str, allowed: &[String]| {
+        if native {
+            crate::packages::prepare_module_code(code, allowed, &root_targets)
+        } else {
+            crate::packages::prepare_code(code, allowed)
+        }
+    };
+    prepare(&stripped[0], &allowed)?;
+    if let Some(context) = &mut parsed.resolved_packages.module_context {
+        for (id, module) in &mut context.modules {
+            let uses = crate::source_lex::identifier_uses(
+                &module.source,
+                &["require", "globalThis", "process"],
+            )
+            .ok_or_else(|| {
+                Error::new(ExitCode::Unsupported, "ambiguous relative module context")
+            })?;
+            if uses.iter().any(|used| *used) {
+                return Err(Error::new(
+                    ExitCode::Unsupported,
+                    "pure relative modules use static imports, not ambient loaders or globals",
+                ));
+            }
+            module.source = crate::packages::prepare_module_code(
+                &module.source,
+                &allowed,
+                &context.imports[id],
+            )?;
+        }
+    }
+    let original_fragment = parsed
+        .code_files
+        .iter()
+        .find(|r| r.variant == "original")
+        .and_then(|r| r.fragment.as_ref());
     let admission_errors: Vec<_> = stripped
         .iter()
         .skip(1)
-        .map(|code| {
-            crate::packages::prepare_code(code, &allowed)
-                .err()
+        .enumerate()
+        .map(|(index, code)| {
+            original_fragment
+                .and_then(|f| f.replacement(&parsed.manifest.candidates[index].code).err())
+                .or_else(|| prepare(code, &allowed).err())
                 .map(|e| e.to_string())
         })
         .collect();
     if !parsed.manifest.packages.is_empty() {
-        let repo = parsed.manifest.repo.clone().unwrap_or(
-            std::env::current_dir()
-                .map_err(|e| Error::internal("cannot resolve target repo", e))?,
-        );
+        let repo = parsed
+            .code_files
+            .iter()
+            .find(|r| r.variant == "original")
+            .and_then(|r| r.path.parent())
+            .map(Path::to_owned)
+            .or_else(|| parsed.manifest.repo.clone())
+            .unwrap_or(
+                std::env::current_dir()
+                    .map_err(|e| Error::internal("cannot resolve target repo", e))?,
+            );
         let mut c = Command::new(&node);
         c.env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -796,6 +927,17 @@ pub fn evaluate_cached<'a>(
             ])
             .arg(repo)
             .arg(json!(parsed.manifest.packages).to_string())
+            .arg(
+                serde_json::to_string(
+                    &parsed
+                        .resolved_packages
+                        .module_context
+                        .as_ref()
+                        .map(|c| c.package_requests.values().collect::<Vec<_>>())
+                        .unwrap_or_default(),
+                )
+                .map_err(|e| Error::internal("encode scoped packages", e))?,
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -809,8 +951,10 @@ pub fn evaluate_cached<'a>(
         if let Some(reason) = result["error"].as_str() {
             return Err(unavailable(reason));
         }
+        let module_context = parsed.resolved_packages.module_context.take();
         parsed.resolved_packages = serde_json::from_value(result)
             .map_err(|e| Error::internal("invalid package resolution", e))?;
+        parsed.resolved_packages.module_context = module_context;
         parsed.resolved_packages.hash_graph();
         if parsed
             .resolved_packages
@@ -828,6 +972,9 @@ pub fn evaluate_cached<'a>(
             ));
         }
     }
+    if parsed.resolved_packages.module_context.is_some() {
+        parsed.resolved_packages.hash_graph();
+    }
     let harness = root.join("harness.cjs");
     let plan = root.join("plan.json");
     let sizes = parsed
@@ -844,8 +991,10 @@ pub fn evaluate_cached<'a>(
             "language": parsed.manifest.language, "entry": parsed.manifest.original.entry,
             "inputs": parsed.manifest.inputs, "mocks": parsed.manifest.mocks,
             "sizes": sizes, "seed": parsed.generation_seed,
+            "workload": parsed.active_workload,
             "imports": parsed.manifest.imports, "patterns": crate::string_pattern::plans(&parsed.manifest.inputs.types),
             "package_entries": parsed.resolved_packages.entries, "package_modules": parsed.resolved_packages.modules,
+            "module_context": parsed.resolved_packages.module_context,
         }))
         .map_err(|e| Error::internal("cannot encode plan", e))?,
     )?;
@@ -926,7 +1075,7 @@ pub fn evaluate_cached<'a>(
     // Formatting is trusted but admission is repeated on the measured bytes.
     let codes = stripped
         .iter()
-        .map(|code| crate::packages::prepare_code(code, &allowed))
+        .map(|code| prepare(code, &allowed))
         .collect::<Vec<_>>();
     for (index, code) in codes.iter().enumerate() {
         let error = if index > 0 {
@@ -1243,6 +1392,9 @@ pub fn evaluate_cached<'a>(
     let sampling_deadline = deadline
         .checked_sub(validation_reserve + Duration::from_millis(200))
         .unwrap_or(deadline);
+    let workload_batch = parsed
+        .active_workload
+        .then(|| crate::workload::Batch::new(&parsed.manifest.inputs.cases));
     let mut previous_round = Duration::ZERO;
     let mut budget_capped = Instant::now() >= sampling_deadline;
     let all_cached = workers
@@ -1272,6 +1424,9 @@ pub fn evaluate_cached<'a>(
             break;
         }
         for size_index in 0..size_count {
+            if let Some(batch) = workload_batch {
+                iterations[size_index] = batch.iterations(iterations[size_index]);
+            }
             let mut fastest_us = f64::INFINITY;
             let mut slowest_wall = 0.0_f64;
             sampling_location = format!(
@@ -2016,7 +2171,7 @@ pub fn reject_repo_overlap(workdir: &Path, repo: &Path) -> Result<(), Error> {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub struct Formatting {
     pub candidate: String,
     pub status: &'static str,

@@ -23,9 +23,11 @@ pub struct Package {
     pub dependency: bool,
     pub lockfile_hash: Option<String>,
 }
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct Resolution {
     pub provenance: Provenance,
+    #[serde(default)]
+    pub module_context: Option<crate::relative_imports::Context>,
     #[serde(default)]
     pub entries: Value,
     #[serde(default)]
@@ -152,6 +154,30 @@ fn specifier<'a>(token: &'a Token<'_>, allowed: &[String]) -> Result<&'a str, Er
 /// Validate every module operation before starting any submitted code. Lower
 /// static default/named/namespace/side-effect imports to the realm-local loader.
 pub fn prepare_code(code: &str, allowed: &[String]) -> Result<String, Error> {
+    prepare(code, allowed, None)
+}
+pub fn prepare_module_code(
+    code: &str,
+    allowed: &[String],
+    targets: &std::collections::BTreeMap<String, crate::relative_imports::Target>,
+) -> Result<String, Error> {
+    prepare(code, allowed, Some(targets))
+}
+fn runtime_name<'a>(
+    name: &'a str,
+    targets: Option<&'a std::collections::BTreeMap<String, crate::relative_imports::Target>>,
+) -> (bool, &'a str) {
+    match targets.and_then(|m| m.get(name)) {
+        Some(crate::relative_imports::Target::Relative { .. }) => (true, name),
+        Some(crate::relative_imports::Target::Package { entry }) => (false, entry),
+        _ => (false, name),
+    }
+}
+fn prepare(
+    code: &str,
+    allowed: &[String],
+    targets: Option<&std::collections::BTreeMap<String, crate::relative_imports::Target>>,
+) -> Result<String, Error> {
     if !["require", "import", "export", "\\"]
         .iter()
         .any(|word| code.contains(word))
@@ -187,6 +213,9 @@ pub fn prepare_code(code: &str, allowed: &[String]) -> Result<String, Error> {
         let statement_start = i == 0
             || matches!(previous, Some(";" | "{" | "}"))
             || i > 0 && code[ts[i - 1].end..t.start].contains(['\n', '\r']);
+        if !member && !property && t.text == "import" && next == Some(".") {
+            return Err(refused("import.meta is unsupported in measured code"));
+        }
         if member || property {
             i += 1;
             continue;
@@ -203,8 +232,12 @@ pub fn prepare_code(code: &str, allowed: &[String]) -> Result<String, Error> {
             i += 4;
         } else if t.text == "import" && (statement_start || next == Some("(")) {
             let first = ts.get(i + 1).ok_or_else(|| refused("incomplete import"))?;
+            let keep;
             let (end, replacement) = if first.text.starts_with(['\'', '"']) {
                 let name = specifier(first, allowed)?;
+                let (preserve, resolved) = runtime_name(name, targets);
+                keep = preserve;
+                let name = resolved;
                 (
                     i + 1,
                     format!("require({});", serde_json::to_string(name).unwrap()),
@@ -220,6 +253,9 @@ pub fn prepare_code(code: &str, allowed: &[String]) -> Result<String, Error> {
                     .get(from + 1)
                     .ok_or_else(|| refused("incomplete import"))?;
                 let name = specifier(literal, allowed)?;
+                let (preserve, resolved) = runtime_name(name, targets);
+                keep = preserve;
+                let name = resolved;
                 let binding = &ts[i + 1..from];
                 let binding =
                     if binding.len() == 1 && crate::manifest::is_identifier(binding[0].text) {
@@ -262,9 +298,11 @@ pub fn prepare_code(code: &str, allowed: &[String]) -> Result<String, Error> {
             } else {
                 end
             };
-            edits.push((t.start, ts[end].end, replacement));
+            if !keep {
+                edits.push((t.start, ts[end].end, replacement));
+            }
             i = end + 1;
-        } else if t.text == "export" && statement_start {
+        } else if t.text == "export" && statement_start && targets.is_none() {
             return Err(refused(
                 "package admission: exports are unsupported in function snippets",
             ));
@@ -286,7 +324,57 @@ impl Resolution {
         use sha2::{Digest, Sha256};
         self.provenance.module_graph_hash = Some(format!(
             "{:x}",
-            Sha256::digest(serde_json::to_vec(&self.modules).expect("serializable graph"))
+            Sha256::digest(
+                serde_json::to_vec(
+                    &serde_json::json!({"packages":self.modules,"context":self.module_context})
+                )
+                .expect("serializable graph")
+            )
         ));
     }
+}
+
+/// Resolve presence without requiring or importing installed source.
+pub fn presence(repo: &std::path::Path, names: &[String]) -> Result<Vec<String>, Error> {
+    if names.len() > 256 {
+        return Err(refused("package presence limit exceeded (256 names)"));
+    }
+    for name in names {
+        validate_names(std::slice::from_ref(name), "ts")?;
+    }
+    let repo = std::fs::canonicalize(repo)
+        .map_err(|_| Error::invalid("cannot resolve package lookup directory"))?;
+    if !repo.is_dir() {
+        return Err(Error::invalid(
+            "package lookup directory must be a directory",
+        ));
+    }
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    crate::execution::package_presence(&repo, names)
+}
+
+pub fn declared(repo: &std::path::Path) -> Result<Vec<String>, Error> {
+    let path = repo.join("package.json");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    if std::fs::metadata(&path)
+        .map_err(|_| refused("cannot read package.json"))?
+        .len()
+        > 1024 * 1024
+    {
+        return Err(refused("package.json exceeds 1 MiB"));
+    }
+    let value: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(path).map_err(|_| refused("cannot read package.json"))?,
+    )
+    .map_err(|_| refused("cannot parse package.json"))?;
+    let names: std::collections::BTreeSet<_> = ["dependencies", "devDependencies"]
+        .iter()
+        .filter_map(|key| value[*key].as_object())
+        .flat_map(|o| o.keys().cloned())
+        .collect();
+    Ok(names.into_iter().collect())
 }

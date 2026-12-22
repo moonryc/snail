@@ -36,9 +36,11 @@ const MARKER: &str = "snail tool-only template v1";
 const MAX_ROWS: usize = 200_000;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PostgresOptions {
+    #[serde(skip)]
+    pub(crate) active_workload: Option<Vec<Vec<Value>>>,
     pub template: String,
     #[serde(default)]
     pub writing: bool,
@@ -57,7 +59,7 @@ fn default_timeout() -> u64 {
 }
 
 /// SQL extends the ordinary scalar/array type grammar, with explicit nullability.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ParameterType {
     Int {},
@@ -72,7 +74,7 @@ pub enum ParameterType {
     Array { items: Box<ParameterType> },
     Nullable { items: Box<ParameterType> },
 }
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scale {
     pub size: u64,
@@ -2353,6 +2355,10 @@ fn batch_args(
     call: usize,
     seed: u32,
 ) -> SqlResult<Vec<Parameter>> {
+    if let Some(cases) = &pg.active_workload {
+        let index = ((batch % cases.len() as u64) as usize + call % cases.len()) % cases.len();
+        return encode_args(&pg.parameters, &cases[index]);
+    }
     let s = &pg.scales[scale];
     let mut args = s.args.clone();
     for (i, (value, jitter)) in args.iter_mut().zip(&s.jitter).enumerate() {
@@ -2537,7 +2543,7 @@ pub fn evaluate_cached<'a>(
             lock_timeout_ms: 100,
             idle_in_transaction_session_timeout_ms: 2000,
             seed: parsed.generation_seed,
-            calibrated_iterations_per_size: vec![1; 3],
+            calibrated_iterations_per_size: vec![1; pg.scales.len()],
             target_sample_us: if matches!(mode, Mode::Quick) {
                 2_000
             } else {
@@ -2752,7 +2758,7 @@ fn evaluate_queries(
             .map_err(Error::invalid)?,
         );
     }
-    for scale in 0..3 {
+    for scale in 0..pg.scales.len() {
         cases.push(batch_args(pg, scale, 0, 0, parsed.generation_seed).map_err(Error::invalid)?);
     }
     for (index, t) in pg.parameters.iter().enumerate() {
@@ -2856,8 +2862,8 @@ fn evaluate_queries(
             c.status = "passed";
         }
     }
-    let mut iterations = vec![1usize; 3];
-    let mut samples = vec![vec![Vec::new(); 3]; codes.len()];
+    let mut iterations = vec![1usize; pg.scales.len()];
+    let mut samples = vec![vec![Vec::new(); pg.scales.len()]; codes.len()];
     let mut batch = 1u64;
     // Warm up every variant and calibrate on the original. Every calibration
     // output is checked too; oracle fingerprints are computed outside timers.
@@ -2916,7 +2922,7 @@ fn evaluate_queries(
             .as_secs_f64()
             * 0.5
             / (rounds
-                * 3.
+                * pg.scales.len() as f64
                 * (active.iter().filter(|v| **v).count() + 1) as f64
                 * wall_per_call.max(0.000001)))
         .floor()
@@ -2960,6 +2966,12 @@ fn evaluate_queries(
             }
         }
     }
+    if parsed.active_workload {
+        let batch = crate::workload::Batch::new(&parsed.manifest.inputs.cases);
+        for count in &mut iterations {
+            *count = batch.iterations(*count);
+        }
+    }
     report
         .postgres
         .as_mut()
@@ -2981,7 +2993,7 @@ fn evaluate_queries(
             break;
         }
         let round_start = Instant::now();
-        let mut round_samples = vec![vec![0.; 3]; codes.len()];
+        let mut round_samples = vec![vec![0.; pg.scales.len()]; codes.len()];
         'scales: for (scale, count) in iterations.iter().enumerate() {
             let args: Vec<_> = (0..*count)
                 .map(|call| batch_args(pg, scale, batch, call, parsed.generation_seed))
@@ -3068,7 +3080,7 @@ fn evaluate_queries(
         previous_round = round_start.elapsed();
         for i in 0..codes.len() {
             if active[i] {
-                for scale in 0..3 {
+                for scale in 0..pg.scales.len() {
                     samples[i][scale].push(round_samples[i][scale]);
                 }
             }
@@ -3103,7 +3115,7 @@ fn evaluate_queries(
             break;
         }
         let result = (|| -> Result<crate::report::CacheConfirmation, (usize, String)> {
-            let count = iterations[2];
+            let count = iterations[pg.scales.len() - 1];
             let mut fresh = [Vec::new(), Vec::new()];
             let mut previous_pair = Duration::ZERO;
             let mut confirmation_budget = false;
@@ -3122,8 +3134,9 @@ fn evaluate_queries(
                 let mut args = Vec::new();
                 let mut oracle = Vec::new();
                 for call in 0..count {
-                    let a = batch_args(pg, 2, batch, call, parsed.generation_seed)
-                        .map_err(|e| (0, e))?;
+                    let a =
+                        batch_args(pg, pg.scales.len() - 1, batch, call, parsed.generation_seed)
+                            .map_err(|e| (0, e))?;
                     let output = run_call(
                         client,
                         statements[0].as_ref().unwrap(),
@@ -3165,8 +3178,8 @@ fn evaluate_queries(
                 }
                 previous_pair = pair_start.elapsed();
                 if fresh[0].len() >= selection::minimum_samples(mode)
-                    && sql_timing(sizes[2], &fresh[0])
-                        .zip(sql_timing(sizes[2], &fresh[1]))
+                    && sql_timing(sizes[pg.scales.len() - 1], &fresh[0])
+                        .zip(sql_timing(sizes[pg.scales.len() - 1], &fresh[1]))
                         .is_some_and(|(b, c)| {
                             selection::bounds_decided(&b, &c, parsed.manifest.thresholds, mode)
                         })
@@ -3175,7 +3188,7 @@ fn evaluate_queries(
                 }
             }
             let mut confirmation = crate::report::CacheConfirmation::measured(
-                sizes[2],
+                sizes[pg.scales.len() - 1],
                 &fresh[0],
                 &fresh[1],
                 parsed.manifest.thresholds,
@@ -3265,13 +3278,13 @@ fn evaluate_queries(
         .enumerate()
         .map(|(i, c)| Evaluation {
             id: c.id.into(),
-            passed: active[i + 1] && c.measurements.timings_per_size.len() == 3,
+            passed: active[i + 1] && c.measurements.timings_per_size.len() == pg.scales.len(),
             timings: c.measurements.timings_per_size.clone(),
         })
         .collect();
     report.decision = if !active[0] {
         selection::Decision::original("baseline_execution_failed")
-    } else if report.original_measurements.timings_per_size.len() != 3 {
+    } else if report.original_measurements.timings_per_size.len() != pg.scales.len() {
         selection::Decision::original("baseline_timing_incomplete")
     } else {
         cache.select(
@@ -3291,8 +3304,8 @@ fn evaluate_queries(
     for (offset, (c, e)) in report.candidates.iter_mut().zip(&evaluations).enumerate() {
         c.not_selected_reason = c.reason.clone().or_else(|| {
             if capped
-                && (e.timings.len() != 3
-                    || report.original_measurements.timings_per_size.len() != 3)
+                && (e.timings.len() != pg.scales.len()
+                    || report.original_measurements.timings_per_size.len() != pg.scales.len())
             {
                 return Some("budget reached".into());
             }
@@ -3324,7 +3337,8 @@ fn evaluate_queries(
         && deadline.saturating_duration_since(Instant::now())
             > Duration::from_millis(pg.statement_timeout_ms * 2 + 100)
     {
-        let args = encode_args(&pg.parameters, &pg.scales[2].args).map_err(Error::invalid)?;
+        let args = encode_args(&pg.parameters, &pg.scales[pg.scales.len() - 1].args)
+            .map_err(Error::invalid)?;
         let winner = report
             .candidates
             .iter()
