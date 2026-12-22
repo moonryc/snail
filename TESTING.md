@@ -601,3 +601,13 @@ passes1/1,<0.01 s (compile2.65 s); cache contracts3/3 and selection24/24,<0.01 s
 (compile0.10/0.08 s). Related JS numeric CLI control1/1,3.64 s (compile6.56 s).
 Native stored body summaries never replace fresh parent-wall evidence. Reports
 leave the native heap cap null rather than promising a hard RSS quota.
+
+Python CLI contracts6/6,63.17 s (compile0.10 s); related native bridge1/1,
+6.38 s covering12 isolated fixtures; manifest18/18,0.05 s. The CLI report
+fixture stays inside its workdir. The timezone contract checks both the process
+TZ value and CPython's effective UTC offset before/after sealing, rather than
+merely accepting a successful API return. It first failed0/1,0.50 s; after the
+private timezone-import and C success-convention fix it passed1/1,0.49 s
+(compile1.83 s). Only the pinned C timezone operation can resolve its existing
+private time module; this does not admit an extra candidate import. The first
+post-call mutation CLI proof passed1/1,6.39 s (compile2.15 s).

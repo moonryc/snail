@@ -19,7 +19,7 @@ fn run(original: &str, candidate: &str) -> (Output, Value) {
             "types":[{"type":"array","items":{"type":"number","domain":"integer"}}],"seed":7}
     });
     let file = root.path().join("manifest.json");
-    let report = root.path().join("report.json");
+    let report = root.path().join("run/report.json");
     std::fs::write(&file, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_snail"))
         .args(["--mode", "quick", "--manifest"])

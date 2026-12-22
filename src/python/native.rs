@@ -494,6 +494,7 @@ mod tests {
                 "trace_state",
                 "profile_state",
                 "isolation",
+                "timezone",
             ] {
                 let directory = tempfile::tempdir().unwrap();
                 let result = Command::new(std::env::current_exe().unwrap())
@@ -546,7 +547,7 @@ mod tests {
                 "def f(xs):\n    return (True,1,1.0,-0.0,float('nan'),float('inf'),10**200,'\\ud800',{'a':xs,1:2},set([3,1,2]),frozenset([2,1]))\n"
             }
             "mutation" => "def f(xs):\n    xs.reverse()\n    return xs\n",
-            "alias" | "trace_state" | "profile_state" => "def f(xs):\n    return xs\n",
+            "alias" | "trace_state" | "profile_state" | "timezone" => "def f(xs):\n    return xs\n",
             "isolation" => {
                 "def f(xs):\n    import math\n    import unicodedata\n    return (sorted(xs),math.sqrt(4),unicodedata.normalize('NFC','e\\u0301'))\n"
             }
@@ -580,8 +581,51 @@ mod tests {
             native.allow("sys").unwrap();
             native.preload("sys").unwrap();
         }
+        if mode == "timezone" {
+            native.timezone("UTC").unwrap();
+        }
         native.compile(source, "f").unwrap();
         native.seal().unwrap();
+        if mode == "timezone" {
+            let library = path_string(&metadata.library).unwrap();
+            let library = unsafe { dlopen(library.as_ptr(), 2 | 8) };
+            let modules = unsafe {
+                std::mem::transmute::<Ptr, unsafe extern "C" fn() -> Ptr>(dlsym(
+                    library,
+                    c"PyImport_GetModuleDict".as_ptr(),
+                ))
+            };
+            let item = unsafe {
+                std::mem::transmute::<Ptr, unsafe extern "C" fn(Ptr, *const c_char) -> Ptr>(dlsym(
+                    library,
+                    c"PyDict_GetItemString".as_ptr(),
+                ))
+            };
+            let attribute = unsafe {
+                std::mem::transmute::<Ptr, unsafe extern "C" fn(Ptr, *const c_char) -> Ptr>(dlsym(
+                    library,
+                    c"PyObject_GetAttrString".as_ptr(),
+                ))
+            };
+            let integer = unsafe {
+                std::mem::transmute::<Ptr, unsafe extern "C" fn(Ptr) -> i64>(dlsym(
+                    library,
+                    c"PyLong_AsLong".as_ptr(),
+                ))
+            };
+            let module = unsafe { item(modules(), c"time".as_ptr()) };
+            assert!(!module.is_null());
+            for (zone, expected) in [("America/New_York", 18000), ("UTC", 0)] {
+                native.timezone(zone).unwrap();
+                assert_eq!(std::env::var("TZ").unwrap(), zone);
+                let value = unsafe { attribute(module, c"timezone".as_ptr()) };
+                assert!(!value.is_null());
+                assert_eq!(unsafe { integer(value) }, expected);
+                unsafe { (native.api.dec)(value) };
+                native.validate().unwrap();
+            }
+            return;
+        }
         if matches!(mode.as_str(), "trace_state" | "profile_state") {
             unsafe extern "C" fn callback(_: Ptr, _: Ptr, _: c_int, _: Ptr) -> c_int {
                 0

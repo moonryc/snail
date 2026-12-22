@@ -474,11 +474,28 @@ impl Manifest {
         if self.version != 1 {
             return Err(Error::invalid("manifest version must be 1"));
         }
-        if !matches!(self.language.as_str(), "ts" | "js" | "sql") {
+        if !matches!(self.language.as_str(), "ts" | "js" | "sql" | "python") {
             return Err(Error::new(
                 ExitCode::Unsupported,
-                "language not supported in v1 (expected ts, js, or sql)",
+                "language not supported in v1 (expected ts, js, sql, or python)",
             ));
+        }
+        if self.language == "python" {
+            if self.python.is_none() {
+                return Err(Error::invalid(
+                    "language:python requires python.interpreter",
+                ));
+            }
+            if self.postgres.is_some() {
+                return Err(Error::invalid("postgres options require language:sql"));
+            }
+            if !self.mocks.is_empty() || !self.imports.is_empty() || !self.link_readonly.is_empty()
+            {
+                return Err(Error::new(
+                    ExitCode::Unsupported,
+                    "Python does not support JS mocks, virtual imports, or dependency links",
+                ));
+            }
         }
         if !self.thresholds.is_valid() {
             return Err(Error::invalid(
@@ -496,9 +513,11 @@ impl Manifest {
                 return Err(Error::invalid("SQL original must not specify entry"));
             }
         } else if !self.original.entry.as_deref().is_some_and(is_identifier) {
-            return Err(Error::invalid(
-                "ts/js original.entry must be a simple function identifier",
-            ));
+            return Err(Error::invalid(if self.language == "python" {
+                "Python original.entry must be a simple function identifier"
+            } else {
+                "ts/js original.entry must be a simple function identifier"
+            }));
         }
         if let Some(runtime) = &self.runtime {
             if runtime.node.as_ref().is_some_and(|s| s.trim().is_empty())
@@ -509,7 +528,8 @@ impl Manifest {
             {
                 return Err(Error::invalid("runtime version must not be empty"));
             }
-            if (self.language == "sql" && runtime.node.is_some())
+            if (self.language == "python" && runtime.node.is_some())
+                || (self.language == "sql" && runtime.node.is_some())
                 || (self.language != "sql" && runtime.postgres.is_some())
             {
                 return Err(Error::invalid("runtime does not match language"));
@@ -573,7 +593,7 @@ impl Manifest {
         if code.trim().is_empty() {
             return Err(Error::invalid("code must not be empty"));
         }
-        if self.language != "sql" && looks_like_ui(code) {
+        if matches!(self.language.as_str(), "ts" | "js") && looks_like_ui(code) {
             return Err(Error::new(
                 ExitCode::Unsupported,
                 "React/JSX/TSX UI code is not supported in v1",

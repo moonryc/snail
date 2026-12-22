@@ -12,7 +12,7 @@
 typedef struct {
     PyObject *sys, *builtins, *modules, *original_import;
     PyObject *public_builtins, *sys_facade, *sys_calls, *allowed, *loaded;
-    PyObject *gc_enabled, *gc_threshold, *gc_frozen, *perf, *tzset;
+    PyObject *gc_enabled, *gc_threshold, *gc_frozen, *perf, *tzset, *time_module;
     PyObject *get_switch, *get_trace, *get_profile;
     PyObject *scope, *function, *result, *exception_type, *exception_value, *exception_args;
     PyObject *builtins_base, *public_base, *modules_base, *scope_base, *facade_base;
@@ -23,7 +23,7 @@ typedef struct {
     PyObject *trace_object_base, *profile_object_base;
     long threshold_base[3];
     Py_ssize_t frozen_base;
-    int enabled_base, recursion_base, sealed, closed, violation;
+    int enabled_base, recursion_base, sealed, closed, violation, timezone_import;
     double switch_base;
     mach_msg_type_number_t threads_base;
     uint64_t elapsed_ns;
@@ -114,6 +114,11 @@ static PyObject *guard_import(PyObject *self, PyObject *args) {
         if (*text) { strcat(resolved, "."); strcat(resolved, text); }
         text = resolved;
     }
+    /* tzset is a pinned C builtin that internally requests the existing time
+     * module. This private scope neither imports code nor admits time to the
+     * submitted function's import surface. */
+    if (current->timezone_import && !strcmp(text, "time"))
+        return Py_NewRef(current->time_module);
     if (banned_module(text)) return deny("not supported: prohibited dependency");
     if (!strcmp(text, "sys")) return Py_NewRef(current->sys_facade);
     PyObject *key = PyUnicode_FromString(text);
@@ -232,6 +237,7 @@ SP_EXPORT Sp *sp_create(const char *program, const char *home, const char *stdli
     s->gc_enabled = attribute(gc, "isenabled"); s->gc_threshold = attribute(gc, "get_threshold");
     s->gc_frozen = attribute(gc, "get_freeze_count"); s->perf = attribute(time, "perf_counter_ns");
     s->tzset = attribute(time, "tzset");
+    s->time_module = Py_XNewRef(time);
     s->get_switch = attribute(s->sys, "getswitchinterval");
     s->get_trace = attribute(s->sys, "gettrace"); s->get_profile = attribute(s->sys, "getprofile");
     s->modules = Py_NewRef(PyImport_GetModuleDict());
@@ -239,7 +245,7 @@ SP_EXPORT Sp *sp_create(const char *program, const char *home, const char *stdli
     s->sys_calls = PyDict_New(); s->allowed = PySet_New(NULL); s->loaded = PyDict_New();
     s->exception_types = PyList_New(0);
     if (!s->sys || !s->builtins || !s->gc_enabled || !s->gc_threshold || !s->gc_frozen || !s->perf
-        || !s->get_switch || !s->get_trace || !s->get_profile || !s->tzset || !s->public_builtins || !s->sys_facade
+        || !s->get_switch || !s->get_trace || !s->get_profile || !s->tzset || !s->time_module || !s->public_builtins || !s->sys_facade
         || !s->sys_calls || !s->allowed || !s->loaded || !s->exception_types)
         { fail(s, "cannot initialize private runtime controls"); return s; }
     PyObject *builtins = PyModule_GetDict(s->builtins);
@@ -386,12 +392,15 @@ SP_EXPORT int sp_validate(Sp *s) {
 }
 SP_EXPORT int sp_timezone(Sp *s, const char *zone) {
     if (strcmp(zone, "UTC") && strcmp(zone, "America/New_York")) return fail(s, "unsupported correctness timezone");
-    if (s->sealed && sp_validate(s)) return -1;
+    if (s->error[0] || s->violation) return fail(s, "interpreter policy violation");
+    if (s->sealed && !sp_validate(s)) return 0;
     if (setenv("TZ", zone, 1)) return fail(s, "cannot fix correctness timezone");
+    s->timezone_import = 1;
     PyObject *result = PyObject_CallNoArgs(s->tzset);
+    s->timezone_import = 0;
     if (!result) return fail(s, "cannot initialize correctness timezone");
     Py_DECREF(result);
-    return s->sealed ? sp_validate(s) : 0;
+    return s->sealed ? sp_validate(s) : 1;
 }
 SP_EXPORT int sp_invoke(Sp *s, PyObject *args) {
     if (!sp_validate(s)) return 0;
