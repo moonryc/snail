@@ -499,3 +499,13 @@ fixes it. The expanded native contract passes all ten isolated fixtures in
 36.38 s (compile 3.05 s), including private trace/profile function/object state
 changes that do not alter the public getter's `None` result. No state is reset
 and no timing is retained after a violation.
+
+The positive isolated-function contract installs deny-default Seatbelt and an
+inherited-or-lower CPU limit before Python source initialization. It runs normal
+container/numeric/Unicode work, loads the six pinned standard-library native
+extensions, and completes private GC/argument checks. The eleven-fixture native
+set passes in 5.62 s (compile 10.49 s); the focused isolated import control passes
+in 0.73 s (compile 1.50 s). Runtime reads are exact files and directory entries,
+not an environment/site-packages prefix grant. SHA-256 is optimized in the
+development profile so unchanged worker deadlines include identity validation;
+no request, shared wall, test timeout, sampling or calibration limit changed.

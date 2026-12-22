@@ -14,6 +14,8 @@ use std::time::Duration;
 #[cfg(snail_python_native)]
 pub(crate) mod canonical;
 #[cfg(snail_python_native)]
+pub(crate) mod isolation;
+#[cfg(snail_python_native)]
 pub(crate) mod native;
 
 const ANALYSIS: &str = include_str!("python_analysis.py");

@@ -485,7 +485,9 @@ mod tests {
                 "exception_identity",
                 "trace_state",
                 "profile_state",
+                "isolation",
             ] {
+                let directory = tempfile::tempdir().unwrap();
                 let result = Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
@@ -493,6 +495,7 @@ mod tests {
                         "--nocapture",
                     ])
                     .env("SNAIL_NATIVE_TEST_CASE", case)
+                    .env("SNAIL_NATIVE_TEST_DIRECTORY", directory.path())
                     .output()
                     .unwrap();
                 assert!(
@@ -509,18 +512,36 @@ mod tests {
             .map(PathBuf::from)
             .unwrap_or_else(|| "python3.12".into());
         let metadata = Metadata::discover(&interpreter, Path::new(".")).unwrap();
-        let directory = tempfile::tempdir().unwrap();
-        let path = extract(directory.path()).unwrap();
-        let native = Loaded::open(&metadata, &path)
-            .unwrap()
-            .initialize(&metadata, 7)
-            .unwrap();
+        let directory = std::env::var_os("SNAIL_NATIVE_TEST_DIRECTORY").map(PathBuf::from);
+        let owned = if directory.is_none() {
+            Some(tempfile::tempdir().unwrap())
+        } else {
+            None
+        };
+        let directory = directory
+            .as_deref()
+            .unwrap_or_else(|| owned.as_ref().unwrap().path());
+        assert!(
+            mode != "isolation" || owned.is_none(),
+            "isolated fixture needs a parent-owned directory"
+        );
+        let path = extract(directory).unwrap();
+        let loaded = Loaded::open(&metadata, &path).unwrap();
+        if mode == "isolation" {
+            let inventory = crate::python::isolation::Inventory::runtime(&metadata).unwrap();
+            inventory.validate().unwrap();
+            crate::python::isolation::install(&inventory.profile(&path), 8).unwrap();
+        }
+        let native = loaded.initialize(&metadata, 7).unwrap();
         let source = match mode.as_str() {
             "values" => {
                 "def f(xs):\n    return (True,1,1.0,-0.0,float('nan'),float('inf'),10**200,'\\ud800',{'a':xs,1:2},set([3,1,2]),frozenset([2,1]))\n"
             }
             "mutation" => "def f(xs):\n    xs.reverse()\n    return xs\n",
             "alias" | "trace_state" | "profile_state" => "def f(xs):\n    return xs\n",
+            "isolation" => {
+                "def f(xs):\n    import math\n    import unicodedata\n    return (sorted(xs),math.sqrt(4),unicodedata.normalize('NFC','e\\u0301'))\n"
+            }
             "deferred" => {
                 "def f(xs,old=[1,3,2]):\n    if xs is None:\n        return old\n    if xs == ['trigger']:\n        class Cleanup:\n            def __del__(self):\n                old.reverse()\n        item=Cleanup()\n        item.cycle=item\n    return sorted(xs)\n"
             }
@@ -534,6 +555,19 @@ mod tests {
             }
             _ => unreachable!(),
         };
+        if mode == "isolation" {
+            for name in [
+                "math",
+                "_bisect",
+                "_heapq",
+                "_struct",
+                "_json",
+                "unicodedata",
+            ] {
+                native.allow(name).unwrap();
+                native.preload(name).unwrap();
+            }
+        }
         if matches!(mode.as_str(), "state" | "hooks") {
             native.allow("sys").unwrap();
             native.preload("sys").unwrap();
