@@ -853,3 +853,8 @@ API, 14.81 s; exact changed control: 1/1, 56.06 s; related units including owned
 macOS catalog children: 47/47, 0.97 s; routing/bootstrap: 4/4, 2.59 s. Slowest step:
 fresh CLI compilation, 68.41 s. These controls also passed after rebasing onto
 version 1.6.0. Normal query execution remains unavailable.
+
+The catalog and future query path share checked native statement ownership and
+typed materialization. Refactor controls: 47/47, 42.72 s; routing/bootstrap: 4/4,
+2.04 s; fresh CLI: 40.40 s. Slowest step: unit compilation, 41.39 s. These are
+unchanged catalog controls, not evidence that user statements are enabled.

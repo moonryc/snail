@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use libsqlite3_sys as ffi;
 
 mod catalog;
+mod statement;
 pub(crate) use catalog::Catalog;
 
 use super::{authorization, boundary, resources, runtime, uri};
@@ -47,6 +48,7 @@ pub struct Connection<'a> {
 
 struct AuthorizerState {
     scope: Cell<authorization::Scope>,
+    poisoned: Cell<bool>,
     ordinary_tables: RefCell<Vec<String>>,
 }
 
@@ -59,13 +61,23 @@ impl AuthorizerState {
     fn new() -> Self {
         Self {
             scope: Cell::new(authorization::Scope::Candidate),
+            poisoned: Cell::new(false),
             ordinary_tables: RefCell::new(Vec::new()),
         }
     }
 
     fn enter(&self, scope: authorization::Scope) -> Result<AuthorizationScope<'_>, &'static str> {
-        if self.scope.get() != authorization::Scope::Candidate {
+        if self.poisoned.get() || self.scope.get() != authorization::Scope::Candidate {
             return Err("overlapping SQLite authorizer scopes");
+        }
+        if scope == authorization::Scope::Catalog
+            && !self
+                .ordinary_tables
+                .try_borrow()
+                .map_err(|_| "busy SQLite authorizer")?
+                .is_empty()
+        {
+            return Err("SQLite catalog overlaps a prepared candidate");
         }
         let previous = self.scope.replace(scope);
         Ok(AuthorizationScope {
@@ -94,6 +106,9 @@ unsafe extern "C" fn authorizer(
     }
     // The connection owns this stable allocation until its handle is closed.
     let state = unsafe { &*context.cast::<AuthorizerState>() };
+    if state.poisoned.get() {
+        return ffi::SQLITE_DENY;
+    }
     let Ok(tables) = state.ordinary_tables.try_borrow() else {
         return ffi::SQLITE_DENY;
     };

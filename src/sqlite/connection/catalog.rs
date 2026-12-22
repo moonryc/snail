@@ -58,46 +58,8 @@ impl<'ready> Connection<'ready> {
     }
 }
 
-struct Statement(*mut ffi::sqlite3_stmt);
-impl Statement {
-    fn finish(mut self) -> Result<(), &'static str> {
-        let raw = std::mem::replace(&mut self.0, ptr::null_mut());
-        if unsafe { ffi::sqlite3_finalize(raw) } != ffi::SQLITE_OK {
-            return Err("cannot finalize SQLite catalog statement");
-        }
-        Ok(())
-    }
-}
-impl Drop for Statement {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                ffi::sqlite3_finalize(self.0);
-            }
-        }
-    }
-}
-
-struct AllocationBudget(usize);
-impl AllocationBudget {
-    fn charge(&mut self, bytes: usize) -> Result<(), &'static str> {
-        self.0 = self
-            .0
-            .checked_add(bytes)
-            .filter(|total| *total <= resources::MAX_RESULT_BYTES)
-            .ok_or("SQLite catalog allocation limit exceeded")?;
-        Ok(())
-    }
-    fn copy(&mut self, bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
-        self.charge(bytes.len())?;
-        let mut result = Vec::new();
-        result
-            .try_reserve_exact(bytes.len())
-            .map_err(|_| "SQLite catalog allocation failed")?;
-        result.extend_from_slice(bytes);
-        Ok(result)
-    }
-}
+#[cfg(test)]
+use super::statement::AllocationBudget;
 
 impl Catalog<'_, '_> {
     pub(crate) fn check_time(&self) -> Result<(), &'static str> {
@@ -108,123 +70,11 @@ impl Catalog<'_, '_> {
         }
     }
     fn read(&self, sql: &CStr, row_limit: usize) -> Result<ResultSet, &'static str> {
-        if self.deadline.expired() || sql.to_bytes().len() > resources::MAX_SQL_BYTES as usize {
-            return Err("SQLite catalog deadline or SQL limit exceeded");
-        }
-        let mut statement = ptr::null_mut();
-        let mut tail = ptr::null();
-        let rc = unsafe {
-            ffi::sqlite3_prepare_v3(
-                self.connection.db,
-                sql.as_ptr(),
-                -1,
-                0,
-                &mut statement,
-                &mut tail,
-            )
-        };
-        let statement = Statement(statement);
-        if rc != ffi::SQLITE_OK
-            || statement.0.is_null()
-            || tail.is_null()
-            || unsafe { *tail } != 0
-            || unsafe { ffi::sqlite3_stmt_readonly(statement.0) } != 1
-        {
-            return Err("cannot prepare read-only SQLite catalog statement");
-        }
-        let count = usize::try_from(unsafe { ffi::sqlite3_column_count(statement.0) })
-            .ok()
-            .filter(|count| (1..=CATALOG_COLUMNS).contains(count))
-            .ok_or("invalid SQLite catalog column count")?;
-        let mut budget = AllocationBudget(0);
-        budget.charge(std::mem::size_of::<ResultSet>() + count * std::mem::size_of::<String>())?;
-        let mut columns = Vec::with_capacity(count);
-        for index in 0..count {
-            let name = unsafe { ffi::sqlite3_column_name(statement.0, index as i32) };
-            if name.is_null() {
-                return Err("missing SQLite catalog column name");
-            }
-            let bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
-            let text =
-                std::str::from_utf8(bytes).map_err(|_| "invalid SQLite catalog column name")?;
-            budget.charge(bytes.len())?;
-            columns.push(text.to_owned());
-        }
-        let mut rows: Vec<Vec<Value>> = Vec::new();
-        loop {
-            if self.deadline.expired() {
-                return Err("SQLite catalog deadline exceeded");
-            }
-            match unsafe { ffi::sqlite3_step(statement.0) } {
-                ffi::SQLITE_DONE => break,
-                ffi::SQLITE_ROW => (),
-                _ => return Err("SQLite catalog statement failed"),
-            }
-            if rows.len() >= row_limit {
-                return Err("SQLite catalog row limit exceeded");
-            }
-            if rows.len() == rows.capacity() {
-                let capacity = rows.capacity().max(4).saturating_mul(2).min(row_limit);
-                budget.charge((capacity - rows.capacity()) * std::mem::size_of::<Vec<Value>>())?;
-                rows.try_reserve_exact(capacity - rows.capacity())
-                    .map_err(|_| "SQLite catalog allocation failed")?;
-            }
-            budget.charge(count * std::mem::size_of::<Value>())?;
-            let mut row = Vec::with_capacity(count);
-            for index in 0..count {
-                let index = index as i32;
-                let value = match unsafe { ffi::sqlite3_column_type(statement.0, index) } {
-                    ffi::SQLITE_NULL => Value::Null,
-                    ffi::SQLITE_INTEGER => {
-                        Value::Integer(unsafe { ffi::sqlite3_column_int64(statement.0, index) })
-                    }
-                    ffi::SQLITE_FLOAT => {
-                        let value = unsafe { ffi::sqlite3_column_double(statement.0, index) };
-                        if !value.is_finite() {
-                            return Err("non-finite SQLite catalog result");
-                        }
-                        Value::Real(value)
-                    }
-                    kind @ (ffi::SQLITE_TEXT | ffi::SQLITE_BLOB) => {
-                        let pointer = if kind == ffi::SQLITE_TEXT {
-                            unsafe { ffi::sqlite3_column_text(statement.0, index) }.cast::<u8>()
-                        } else {
-                            unsafe { ffi::sqlite3_column_blob(statement.0, index) }.cast::<u8>()
-                        };
-                        let size = usize::try_from(unsafe {
-                            ffi::sqlite3_column_bytes(statement.0, index)
-                        })
-                        .map_err(|_| "invalid SQLite catalog value length")?;
-                        if size > resources::MAX_RESULT_BYTES
-                            || (pointer.is_null() && (size != 0 || kind == ffi::SQLITE_TEXT))
-                            || unsafe { ffi::sqlite3_errcode(self.connection.db) }
-                                == ffi::SQLITE_NOMEM
-                        {
-                            return Err("invalid SQLite catalog value");
-                        }
-                        let bytes = if size == 0 {
-                            &[][..]
-                        } else {
-                            unsafe { std::slice::from_raw_parts(pointer, size) }
-                        };
-                        let bytes = budget.copy(bytes)?;
-                        if kind == ffi::SQLITE_TEXT {
-                            Value::Text(bytes)
-                        } else {
-                            Value::Blob(bytes)
-                        }
-                    }
-                    _ => return Err("unknown SQLite catalog storage class"),
-                };
-                row.push(value);
-            }
-            rows.push(row);
-        }
-        if self.deadline.expired() {
-            return Err("SQLite catalog deadline exceeded");
-        }
+        self.check_time()?;
+        let mut statement = self.connection.prepare_native(sql)?;
+        let result = statement.materialize(&self.deadline, row_limit, CATALOG_COLUMNS)?;
         statement.finish()?;
-        Ok(ResultSet { columns, rows })
+        Ok(result)
     }
 
     fn named(&self, pragma: &str, name: &str) -> Result<ResultSet, &'static str> {
