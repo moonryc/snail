@@ -422,7 +422,7 @@ mod tests {
             ("    @staticmethod\n", ""),
         ] {
             let selected = format!(
-                "{decorator}    def f({receiver}xs):\n        text = \"\"\"start\n  literal\n      end\"\"\"\n        return (text, sorted(xs))\n"
+                "{decorator}    def f({receiver}xs):\n        text = \"\"\"start\u{2028}continuation\n  literal\n      end\"\"\"\n        return (text, sorted(xs))\n"
             );
             let source = format!("class Rows:\n{selected}");
             let (value, records) =

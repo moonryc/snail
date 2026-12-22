@@ -692,3 +692,14 @@ bounded parent, and the isolated child reads a bounded owned plan without a
 metadata grandchild. Related tools4/4,3.44 s; patch6/6,0.59 s; init signature1/1;
 metadata10/10,3.36 s; all-target warnings-denied clippy passed. Python patch
 restoration passed1/1,0.47 s; bypassing method context failed0/1,0.31 s.
+
+UTF-8 source declarations: red0/1,0.18 s; green1/1,0.36 s. A conflicting
+encoding cookie is refused for selected source and dependencies; UTF-8 cookies
+and BOMs retain literal values. Related metadata11/11,3.52 s, source ranges5/5,
+2.76 s, dependency4/4,25.54 s, tools4/4,2.84 s and patch6/6,0.51 s passed;
+clippy was corrected to use expect_err in the new contract and passed1.30 s.
+A Unicode line separator inside a string is not a physical source line:
+method round-trip red0/1,0.31 s; green1/1,1.33 s (compile1.35 s).
+Clean-checkout offline portability checks exposed worker-only dead code when the
+native adapter is absent; capability-gating fixed it without suppressing warnings.
+All-target no-SDK clippy passed3.03 s; selected-SDK offline build passed18.57 s.

@@ -164,7 +164,12 @@ def dedent_tokens(source, indent):
         elif token.type == tokenize.FSTRING_END:
             protected.update(range(fstrings.pop() + 1, token.end[0] + 1))
     return ''.join(line[len(indent):] if index not in protected and line.startswith(indent) else line
-                   for index, line in enumerate(source.splitlines(keepends=True), 1))
+                   for index, line in enumerate(physical_lines(source), 1))
+
+
+def physical_lines(text):
+    # Source positions count physical LF/CRLF lines, not Unicode string separators.
+    return list(io.StringIO(text))
 
 
 def utf8_source(text):
@@ -182,7 +187,7 @@ def analyze(request):
     # string literal or by executing the surrounding module/class body.
     full = utf8_source(request.get('file', source))
     tree = ast.parse(full, filename='<source>')
-    start, end = request.get('start', 1), request.get('end', len(full.splitlines()))
+    start, end = request.get('start', 1), request.get('end', len(physical_lines(full)))
     matches = []
     def visit(body, parent=None):
         for node in body:
@@ -214,7 +219,7 @@ def analyze(request):
         decorators.append(decorator.id)
     if len(decorators) > 1 or (decorators and parent is None):
         refuse('decorator context')
-    lines = full.splitlines(keepends=True)
+    lines = physical_lines(full)
     selected = ''.join(lines[node.lineno - 1:node.end_lineno])
     indent = lines[node.lineno - 1][:node.col_offset]
     measured = dedent_tokens(selected, indent)
@@ -251,7 +256,7 @@ def analyze(request):
             elif tokens[right].string == '/':
                 stop = tokens[right].end
         def offset(position):
-            rows = measured.splitlines(keepends=True)
+            rows = physical_lines(measured)
             return sum(map(len, rows[:position[0] - 1])) + position[1]
         receiver_prefix = measured[offset(tokens[left].end):offset(stop)]
         receiver_comma = any(token.string == ',' and token.end == stop for token in tokens)
@@ -374,7 +379,7 @@ def restore(request):
     if original['receiver'] is not None:
         tokens = list(tokenize.generate_tokens(io.StringIO(emitted).readline))
         left = next(token for token in tokens if token.string == '(')
-        rows = emitted.splitlines(keepends=True)
+        rows = physical_lines(emitted)
         offset = sum(map(len, rows[:left.end[0] - 1])) + left.end[1]
         emitted = emitted[:offset] + original['receiver_prefix'] + emitted[offset:]
     indent = original['indent']
@@ -387,11 +392,11 @@ def restore(request):
         elif token.type == tokenize.FSTRING_END:
             protected.update(range(fstrings.pop() + 1, token.end[0] + 1))
     emitted = ''.join(line if index in protected else indent + line
-                      for index, line in enumerate(emitted.splitlines(keepends=True), 1))
+                      for index, line in enumerate(physical_lines(emitted), 1))
     emitted = ''.join(indent + '@' + name + '\n' for name in original['decorators']) + emitted
     context = 'class SourceContext:\n' + emitted if indent else emitted
     proven = analyze({'source': emitted, 'file': context, 'start': 2 if indent else 1,
-                      'end': len(context.splitlines()), 'entry': original['entry'], 'range_only': True})
+                      'end': len(physical_lines(context)), 'entry': original['entry'], 'range_only': True})
     if proven['ast'] != candidate['ast']:
         refuse('source adapter changed executable nodes or string constants')
     return {'source': emitted}
