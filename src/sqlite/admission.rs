@@ -8,9 +8,9 @@
 //! This analysis never replaces SQLite prepare-tail, readonly, authorizer,
 //! resource or OS-boundary checks and never grants a worker readiness token.
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 mod catalog;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub(crate) use catalog::verified_schema;
 
 use sqlparser::ast::{
@@ -71,7 +71,7 @@ pub(crate) struct VerifiedSchema {
     tables: Vec<Table>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 impl VerifiedSchema {
     pub(super) fn matches_image(&self, image: &super::snapshot::ImageStamp) -> bool {
         self.binding.source_digest == image.digest

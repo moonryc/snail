@@ -24,6 +24,7 @@ pub struct ResultSet {
 
 /// Compact typed outcome identity for the private worker protocol. Floating
 /// values enter the canonical encoding as bits, never lossy JSON numbers.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Fingerprint {
@@ -107,6 +108,7 @@ impl ResultSet {
 }
 
 impl ResultSet {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn fingerprint(&self, ordered: bool) -> Result<Fingerprint, &'static str> {
         self.validate()?;
         let mut hash = Sha256::new();

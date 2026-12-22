@@ -1,5 +1,5 @@
 //! Internal worker launch/input contracts; no database or policy is installed.
-#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![cfg(target_os = "macos")]
 use std::io::Write;
 use std::process::{Command, Stdio};
 

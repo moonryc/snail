@@ -127,9 +127,11 @@ impl SqlitePolicy {
     }
     /// Generator types and scaling metadata as reported by the shared policy.
     /// SQLite measures one fixed template, so the status is always unscaled.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn types(&self) -> serde_json::Value {
         serde_json::json!(self.shared.types())
     }
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn scaling(&self) -> serde_json::Value {
         let mut scaling = self.shared.scaling();
         scaling["status"] = "unscaled".into();

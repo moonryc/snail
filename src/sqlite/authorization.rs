@@ -79,6 +79,7 @@ pub fn action(
 }
 
 /// Private driver scopes never come from query text or a manifest.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Scope {
     Candidate,
@@ -87,6 +88,7 @@ pub(super) enum Scope {
     Rollback,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) struct Event<'a> {
     pub action: i32,
     pub first: Option<&'a str>,
@@ -95,6 +97,7 @@ pub(super) struct Event<'a> {
     pub view: Option<&'a str>,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn scoped_action(scope: Scope, event: Event<'_>, ordinary_read: bool) -> Decision {
     let Event {
         action: code,
