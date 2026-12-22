@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Compare post-call arguments during correctness checks and every timed call.
+  Refuse candidates that mutate arguments differently, including equal-looking
+  node replacements; preserve shared references and return/input aliasing.
+
 ## 1.5.0
 
 ### 1.5.0

@@ -8,7 +8,9 @@ const apply = Reflect.apply, create = O.create, keys = O.keys, entries = O.entri
 const fromEntries = O.fromEntries, getProto = O.getPrototypeOf, symbols = O.getOwnPropertySymbols;
 const descriptor = O.getOwnPropertyDescriptor, is = O.is, hasOwn = O.hasOwn;
 const isArray = A.isArray, from = A.from;
-const hostObjectPrototype=O.prototype;
+const hostObjectPrototype=O.prototype, hostArrayPrototype=A.prototype, hostDatePrototype=D.prototype;
+const ownNames=O.getOwnPropertyNames, extensible=O.isExtensible, WeakMapCtor=WeakMap;
+const weakHas=Function.prototype.call.bind(WeakMapCtor.prototype.has), weakGet=Function.prototype.call.bind(WeakMapCtor.prototype.get), weakSet=Function.prototype.call.bind(WeakMapCtor.prototype.set);
 const arraySlice=Function.prototype.call.bind(A.prototype.slice);
 const stringSlice=Function.prototype.call.bind(S.prototype.slice);
 const repeat = Function.prototype.call.bind(S.prototype.repeat);
@@ -34,6 +36,7 @@ const PromiseCtor = Promise;
 const promiseThen = Function.prototype.call.bind(PromiseCtor.prototype.then);
 const promiseResolve = bind(PromiseCtor.resolve, PromiseCtor);
 const fsRead = require('node:fs').readFileSync;
+const isProxy = require('node:util').types.isProxy;
 const vm = require('node:vm'), Script = vm.Script;
 const createContext = bind(vm.createContext, vm), runInContext = bind(vm.runInContext, vm);
 const runScript = Function.prototype.call.bind(Script.prototype.runInContext);
@@ -198,6 +201,7 @@ const bootstrap = `((bridge, info, factories) => {
 })`;
 const context = createContext(create(null), {codeGeneration:{strings:false,wasm:false}});
 const realmObjectPrototype=runInContext('Object.prototype',context);
+const realmArrayPrototype=runInContext('Array.prototype',context), realmDatePrototype=runInContext('Date.prototype',context);
 const timers = create(null);
 function bridge(op, ...args) {
   try {
@@ -462,33 +466,77 @@ function generate(t,index,size,edge,benchmark=false,coverage=null) {
     default: throw new E('unknown type');
   }
 }
-function canonical(v,seen=new SetCtor()) {
+// Stable pre-call identities distinguish replacement by equal-looking copies.
+// The private identity walk is input preparation, never timed work.
+function inputIdentities(args) {
+  const graph={ids:new WeakMapCtor(),next:0,visited:null,arguments:false};
+  function visit(v) {
+    if(v===null || typeof v!=='object' || weakHas(graph.ids,v)) return;
+    weakSet(graph.ids,v,graph.next++);
+    for(const key of ownNames(v)) {
+      const d=descriptor(v,key);
+      if(!hasOwn(d,'value')) throw new E('accessor inputs are not supported');
+      visit(d.value);
+    }
+  }
+  visit(args);return graph;
+}
+function graphId(v,graph) {
+  if(!weakHas(graph.ids,v)) weakSet(graph.ids,v,graph.next++);
+  return weakGet(graph.ids,v);
+}
+function canonical(v,seen=new SetCtor(),graph=null) {
   if(v === undefined) return ['undefined'];
   if(v === null) return ['null'];
   if(typeof v === 'number') return ['number',isNaN(v)?'NaN':is(v,-0)?'-0':S(v)];
   if(typeof v === 'string') return ['string:utf16le',bufferString(bufferFrom(v,'utf16le'),'hex')];
   if(typeof v === 'boolean' || typeof v === 'bigint') return [typeof v,S(v)];
   if(typeof v !== 'object') throw new E('unsupported output: '+typeof v);
+  if(graph && isProxy(v)) throw new E('proxy arguments/outputs are not supported');
   if(setHas(seen,v)) throw new E('cyclic output is not supported');
+  const id=graph?graphId(v,graph):null;
+  if(graph && setHas(graph.visited,v)) return ['ref',id];
+  if(graph) setAdd(graph.visited,v);
   setAdd(seen,v);
-  let result, epoch, date=false;
+  const strict=graph?.arguments===true;
+  if(strict && symbols(v).length) throw new E('symbol argument keys are not supported');
+  let result, epoch, date=false, proto=getProto(v), shape;
   try { epoch=dateTime(v);date=true; } catch(_) {}
-  if(date) result=['date',canonical(epoch)];
-  else if(isArray(v)) result=['array',from({length:v.length},(_,i)=> {
-    const d=descriptor(v,S(i));
-    if(!d) return ['hole'];
-    if(!hasOwn(d,'value')) throw new E('accessor outputs are not supported');
-    return canonical(d.value,seen);
-  })];
-  else {
-    const proto=getProto(v);
+  if(date) {result=['date',canonical(epoch)];shape=proto===realmDatePrototype || proto===hostDatePrototype?'date':null;}
+  else if(isArray(v)) {
+    shape=proto===realmArrayPrototype || proto===hostArrayPrototype?'array':null;
+    result=['array',from({length:v.length},(_,i)=> {
+      const d=descriptor(v,S(i));
+      if(!d) return ['hole'];
+      if(!hasOwn(d,'value')) throw new E('accessor outputs are not supported');
+      return canonical(d.value,seen,graph);
+    })];
+  } else {
     if(objectTag(v)!=='[object Object]' || (proto!==null && proto!==hostObjectPrototype && proto!==realmObjectPrototype)) throw new E('only plain objects, arrays and Date outputs are supported');
     if(symbols(v).length) throw new E('symbol keys are not supported');
-    result=['object',arrayMap(sort(keys(v)), k=> {
+    shape=proto===null?'null-prototype':'object';
+    result=['object',arrayMap(strict?ownNames(v):sort(keys(v)), k=> {
       const d=descriptor(v,k);
       if(!hasOwn(d,'value')) throw new E('accessor outputs are not supported');
-      return [canonical(k),canonical(d.value,seen)];
+      const pair=[canonical(k),canonical(d.value,seen,graph)];
+      if(strict) push(pair,[d.enumerable,d.configurable,d.writable]);
+      return pair;
     })];
+  }
+  if(graph) push(result,id);
+  if(strict) {
+    if(shape===null) throw new E('unsupported argument prototype');
+    // Indexed values are already present: record flags/extras without copying
+    // those indexed values twice. Date own properties matter as well.
+    if(date || isArray(v)) push(result,arrayMap(ownNames(v), k=> {
+      const d=descriptor(v,k);
+      if(!hasOwn(d,'value')) throw new E('accessor arguments are not supported');
+      const property=[canonical(k),d.enumerable,d.configurable,d.writable];
+      const i=N(k),indexed=isArray(v) && (k==='length' || (safeInteger(i)&&i>=0&&i<v.length&&S(i)===k));
+      if(!indexed) push(property,canonical(d.value,seen,graph));
+      return property;
+    }));
+    push(result,extensible(v),shape);
   }
   setDelete(seen,v);return result;
 }
@@ -503,10 +551,10 @@ function encodeInput(args) {
     return v;
   });
 }
-function makeInput(args,plain=false) {const token=++sequence;return {token,args:api.args(plain?stringify(args):encodeInput(args),encodedMocks,token,plain)};}
+function makeInput(args,plain=false) {const token=++sequence;const values=api.args(plain?stringify(args):encodeInput(args),encodedMocks,token,plain);return {token,args:values,graph:inputIdentities(values)};}
 async function invoke(args, preparedInput) {
   const input=preparedInput ?? makeInput(args);
-  const run={token:input.token,calls:[],completed:false};
+  const run={token:input.token,args:input.args,graph:input.graph,calls:[],completed:false};
   const done=new PromiseCtor(resolve=>{run.resolve=resolve;});
   current=run;run.start=clock();
   api.invoke(fn,input.args,run.token);
@@ -516,14 +564,17 @@ async function invoke(args, preparedInput) {
 }
 let unresolvedName = false;
 function outcome(run) {
+  const graph=run.graph;graph.visited=new SetCtor();graph.arguments=true;
+  const args=canonical(run.args,new SetCtor(),graph);graph.arguments=false;
   let result;
   if(run.kind==='throw'||run.kind==='reject') {
     const errorClass=S(run.value?.constructor?.name ?? typeof run.value);
     unresolvedName ||= errorClass==='ReferenceError';
     result=[run.kind,canonical(errorClass),canonical(S(run.value?.message ?? run.value))];
-  } else result=[run.kind,canonical(run.value)];
-  return {result,calls:arraySlice(run.calls)};
+  } else result=[run.kind,canonical(run.value,new SetCtor(),graph)];
+  return {result,arguments:args,calls:arraySlice(run.calls)};
 }
+function outcomeHash(value) {return {outcome:digest(value),arguments:digest(value.arguments)};}
 let diagnosticName=null, diagnosticLeaves=[];
 function readable(t) {
   if(t[0]==='string:utf16le') return stringify(bufferString(bufferFrom(t[1],'hex'),'utf16le'));
@@ -532,9 +583,11 @@ function readable(t) {
   if(t[0]==='array') return '[array length '+t[1].length+']';
   if(t[0]==='object') return '{object}';
   if(t[0]==='date') return 'Date('+readable(t[1])+')';
+  if(t[0]==='ref') return 'reference #'+S(t[1]);
   return t[0];
 }
 function leaves(t,path,out) {
+  if(t[2]!==undefined && ['array','object','date'].includes(t[0])) push(out,{path:path+'.<identity>',value:S(t[2])});
   if(t[0]==='array') {
     push(out,{path,value:'<array>'});
     push(out,{path:path+'.length',value:S(t[1].length)});
@@ -550,7 +603,7 @@ function leaves(t,path,out) {
   } else push(out,{path,value:stringSlice(readable(t),0,200),hash:digest(t)});
 }
 function checked(name,run) {
-  if(run===null) return {name,kind:'skipped',hash:digest(null),preview:"skipped diagnostic",detail:null};
+  if(run===null) return {name,kind:'skipped',hash:outcomeHash({arguments:null}),preview:"skipped diagnostic",detail:null};
   const value=outcome(run);
   const text=stringify(value);
   const detail=diagnosticName===name || text.length<=4096;
@@ -558,6 +611,7 @@ function checked(name,run) {
     diagnosticLeaves=[];
     push(diagnosticLeaves,{path:'$.outcome',value:value.result[0]});
     leaves(value.result[1],'$',diagnosticLeaves);
+    leaves(value.arguments,'$.arguments',diagnosticLeaves);
     if(value.result.length>2) leaves(value.result[2],'$.error',diagnosticLeaves);
     for(let i=0;i<value.calls.length;i++) {
       push(diagnosticLeaves,{path:'$.calls['+i+'].name',value:stringify(value.calls[i][0])});
@@ -565,7 +619,7 @@ function checked(name,run) {
     }
     push(diagnosticLeaves,{path:'$.calls.length',value:S(value.calls.length)});
   }
-  return {name,kind:run.kind,hash:digestText(text),preview:stringSlice(readable(value.result[1]),0,160),detail:detail && !diagnosticName ? diagnosticLeaves : null};
+  return {name,kind:run.kind,hash:outcomeHash(value),preview:stringSlice(readable(value.result[1]),0,160),detail:detail && !diagnosticName ? diagnosticLeaves : null};
 }
 let activeRequest=null;
 let currentCase=null;
@@ -621,14 +675,14 @@ async function dispatch(request) {
   else if(request.op==='prepare') {prepared={index:request.index,batch:request.batch,next:0,inputs:from({length:request.count},(_,i)=>makeInput(batchArgs(request.index,request.batch,i),plainBatches))};result={prepared:true};}
   else if(request.op==='oracle') {
     const hashes=[];
-    for(let i=0;i<request.count;i++) push(hashes,digest(outcome(await invoke(null,makeInput(batchArgs(request.index,request.batch,i),plainBatches)))));
+    for(let i=0;i<request.count;i++) push(hashes,outcomeHash(outcome(await invoke(null,makeInput(batchArgs(request.index,request.batch,i),plainBatches)))));
     result={hashes};
   } else if(request.op==='sample') {
     if(!prepared || prepared.next!==0) throw new E('sample not prepared');
     const started=clock(),hashes=[];let ns=0n;
     for(let i=0;i<prepared.inputs.length;i++) {
       const run=await invoke(null,prepared.inputs[i]);ns+=run.ns;
-      push(hashes,digest(outcome(run))); // Outside each call's clock, before the next call.
+      push(hashes,outcomeHash(outcome(run))); // Outside each call's clock, before the next call.
     }
     result={us:N(ns)/1000/prepared.inputs.length,total_us:N(clock()-started)/1000,hashes};prepared=null;
   } else if(request.op==='call') {
@@ -638,7 +692,7 @@ async function dispatch(request) {
     result={us:N(pending.ns)/1000};
   } else if(request.op==='result') {
     if(!pending || !prepared || prepared.next!==request.call) throw new E('invalid result order');
-    result={hash:digest(outcome(pending))};pending=null;prepared.next++;
+    result={hash:outcomeHash(outcome(pending))};pending=null;prepared.next++;
   } else throw new E('unknown request');
   return {...result,nonce:request.nonce,op:request.op,violation,unresolved_name:unresolvedName};
 }

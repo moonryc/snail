@@ -124,9 +124,8 @@ result is checked outside its timer**, using fresh deterministic batch/call
 content shared across variants. Inputs are cloned into the context realm;
 mutation cannot contaminate a later input. Content-addressed caches do not get
 repeated retained benchmark arguments, but generation is finite and not an
-exhaustive freshness/memoization guarantee. Memoization-sensitive workloads,
-input-mutation equivalence, external side effects and nondeterminism are outside
-this contract. Repeat the full checks **after timing in the same contexts** to
+exhaustive freshness/memoization guarantee. Memoization-sensitive workloads, external side effects and nondeterminism
+remain outside this finite-check contract. Repeat the full checks **after timing in the same contexts** to
 catch state changes. Sharing contexts intentionally preserves these checks;
 V8 feedback from edge cases is not reset before benchmarking.
 
@@ -140,10 +139,23 @@ throw / reject**; sync→async is not equivalent. Errors compare class name and
 exact message, ignoring stack/location. Thenables are settled inside the realm;
 no host resolver is exposed. A throwing `then` accessor is unsupported.
 
-Cycles, functions, symbols, Map/Set, typed-array/class-instance outputs fail
-closed. Enumerable getters may execute; descriptors, nonenumerable properties,
-aliasing and arbitrary prototypes are not compared. Checks return SHA-256
-**digests and bounded previews**, not full trees in a huge JSON frame.
+Every checked and timed call also compares the argument graph **after the call**.
+Different argument mutation fails with `mutates its arguments differently`;
+equivalent mutation by both variants is allowed. Pre-call identity anchors detect
+replacement of input nodes by equal-looking copies. The joint argument/result
+graph preserves shared references and return-to-input aliasing: returning an
+input is not equivalent to returning its copy. Input preparation and all graph
+encoding/comparison stay outside the call's clock.
+
+For argument graphs, own-property order, data descriptors, nonenumerable/extra
+properties, extensibility, Date state and supported prototype kinds are included.
+Return-only values retain sorted enumerable-object-key comparison, but preserve
+sharing. Arbitrary prototype behavior and cross-invocation retained identities
+are not an exhaustive observable-state contract. Cycles, functions, symbols,
+Map/Set, proxies, accessors and typed-array/class-instance values fail closed.
+Errors still compare class and message, not arbitrary exception-object identity.
+Checks return SHA-256 **digests and bounded previews**, not full trees in a huge
+JSON frame.
 
 `mocks` append named realm-native spies in manifest order. Record canonical
 arguments at call time and compare the global call sequence plus outcome.

@@ -396,7 +396,7 @@ impl Worker {
                                 Some("return" | "resolve" | "throw" | "reject" | "skipped")
                             )
                             && v["name"].is_string()
-                            && valid_hash(&v["hash"])
+                            && valid_outcome_hash(&v["hash"])
                             && v["preview"]
                                 .as_str()
                                 .is_some_and(|s| s.chars().count() <= 160)
@@ -412,13 +412,14 @@ impl Worker {
             }
             "prepare" => response["prepared"] == true,
             "oracle" => response["hashes"].as_array().is_some_and(|xs| {
-                Some(xs.len() as u64) == request["count"].as_u64() && xs.iter().all(valid_hash)
+                Some(xs.len() as u64) == request["count"].as_u64()
+                    && xs.iter().all(valid_outcome_hash)
             }),
-            "result" => valid_hash(&response["hash"]),
+            "result" => valid_outcome_hash(&response["hash"]),
             "sample" => {
                 response["hashes"]
                     .as_array()
-                    .is_some_and(|xs| !xs.is_empty() && xs.iter().all(valid_hash))
+                    .is_some_and(|xs| !xs.is_empty() && xs.iter().all(valid_outcome_hash))
                     && response["us"]
                         .as_f64()
                         .is_some_and(|us| us.is_finite() && us > 0.0)
@@ -468,6 +469,11 @@ impl Drop for Worker {
     }
 }
 
+fn valid_outcome_hash(value: &Value) -> bool {
+    value.as_object().is_some_and(|object| {
+        object.len() == 2 && valid_hash(&value["outcome"]) && valid_hash(&value["arguments"])
+    })
+}
 fn valid_hash(value: &Value) -> bool {
     value.as_str().is_some_and(|s| {
         s.len() == 64
@@ -1330,7 +1336,16 @@ pub fn evaluate_cached<'a>(
                 || results.len() != baseline.len()
             {
                 candidate.status = "failed";
-                candidate.reason = Some("output/error/mock-call mismatch".to_owned());
+                candidate.reason = Some(
+                    if baseline.iter().zip(results).any(|(base, actual)| {
+                        base["hash"]["arguments"] != actual["hash"]["arguments"]
+                    }) {
+                        "mutates its arguments differently"
+                    } else {
+                        "output/error/mock-call mismatch (including aliasing)"
+                    }
+                    .to_owned(),
+                );
                 workers[index] = None;
             } else {
                 candidate.status = "passed";
@@ -1761,7 +1776,14 @@ pub fn evaluate_cached<'a>(
                     } else {
                         mismatch_preview(&baseline[i], actual.and_then(|a| a.get(i)))
                     };
-                    Err(preview)
+                    let mutation = actual.and_then(|a| a.get(i)).is_some_and(|v| {
+                        v["hash"]["arguments"] != baseline[i]["hash"]["arguments"]
+                    });
+                    Err(if mutation {
+                        format!("mutates its arguments differently; {preview}")
+                    } else {
+                        preview
+                    })
                 }
             });
             if let Err(reason) = repeated {
@@ -2123,8 +2145,13 @@ fn sample_batch(
             .zip(expected)
             .position(|(a, b)| a != b)
             .unwrap_or(0);
+        let mutation = if result["hashes"][call]["arguments"] != expected[call]["arguments"] {
+            " (mutates its arguments differently)"
+        } else {
+            " (including aliasing)"
+        };
         return Err(format!(
-            "timed output/error/mock-call mismatch at batch {batch}, size index {index}, call {call}"
+            "timed output/error/mock-call mismatch{mutation} at batch {batch}, size index {index}, call {call}"
         ));
     }
     Ok((
@@ -3051,6 +3078,22 @@ fn copy_tree(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn outcome_signature_requires_both_exact_digests() {
+        let hash = "a".repeat(64);
+        let valid = serde_json::json!({"outcome":hash,"arguments":hash});
+        assert!(super::valid_outcome_hash(&valid));
+        assert!(!super::valid_outcome_hash(&serde_json::json!(hash)));
+        assert!(!super::valid_outcome_hash(
+            &serde_json::json!({"outcome":hash})
+        ));
+        assert!(!super::valid_outcome_hash(
+            &serde_json::json!({"outcome":hash,"arguments":"bad"})
+        ));
+        assert!(!super::valid_outcome_hash(
+            &serde_json::json!({"outcome":hash,"arguments":hash,"extra":true})
+        ));
+    }
     use super::*;
     #[test]
     fn formatter_failure_diagnostics_are_single_line_bounded_and_path_sanitized() {
