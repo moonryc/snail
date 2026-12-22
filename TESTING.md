@@ -462,3 +462,12 @@ contracts. Setup/build took 17.254 s and parallel isolated groups 31.415 s.
 The slowest group was execution (45 tests, 157.956 s); all 22 review regressions
 passed in 76.103 s. Formatting, warning-denying all-target clippy and
 locked/offline build passed; disposable PostgreSQL fixtures were stopped.
+
+## Python correctness and admission contracts
+
+`tests/python.rs` covers post-call arguments, return/input aliasing, equivalent
+mutation controls, deferred finalizers and trace/profile registration. These are
+functional contracts, not containment probes. Set `SNAIL_TEST_PYTHON` to an
+explicit user-provisioned shared CPython 3.12 interpreter. The first argument
+contract fails against the pre-Python schema: 0.70 s test body after 43.95 s cold
+compilation, with the expected unrecognized `python` field.

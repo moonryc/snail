@@ -1,0 +1,105 @@
+//! Python contracts exercise values, admission and state, not containment.
+use serde_json::{Value, json};
+use std::process::{Command, Output};
+
+fn interpreter() -> String {
+    std::env::var("SNAIL_TEST_PYTHON").unwrap_or_else(|_| "python3.12".into())
+}
+fn run(original: &str, candidate: &str) -> (Output, Value) {
+    let root = tempfile::tempdir().unwrap();
+    let manifest = json!({
+        "version":1,"language":"python","python":{"interpreter":interpreter()},
+        "original":{"code":original,"entry":"f"},
+        "candidates":[{"id":"alternative","code":candidate,"source":"agent"}],
+        "inputs":{"cases":[{"args":[[1,3,2]]}],"generated_sizes":[10,100,1000],
+            "types":[{"type":"array","items":{"type":"number","domain":"integer"}}],"seed":7}
+    });
+    let file = root.path().join("manifest.json");
+    let report = root.path().join("report.json");
+    std::fs::write(&file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_snail"))
+        .args(["--mode", "quick", "--manifest"])
+        .arg(file)
+        .arg("--workdir")
+        .arg(root.path().join("run"))
+        .arg("--report")
+        .arg(&report)
+        .env("SNAIL_USAGE_LOG", "off")
+        .output()
+        .unwrap();
+    let value = std::fs::read(&report)
+        .ok()
+        .and_then(|v| serde_json::from_slice(&v).ok())
+        .unwrap_or(Value::Null);
+    (output, value)
+}
+fn refused(output: &Output, report: &Value) {
+    assert!(
+        output.status.code() == Some(4)
+            || matches!(report["candidates"][0]["status"].as_str(), Some("failed" | "unsupported" | "skipped")),
+        "status {:?}, report {report}, stderr {}",
+        output.status.code(), String::from_utf8_lossy(&output.stderr)
+    );
+    if report.is_null() {
+        assert!(output.stdout.is_empty(), "unsupported input must not emit code");
+    } else {
+        assert_eq!(report["decision"]["winner"], "original");
+    }
+}
+#[test]
+fn post_call_arguments_are_part_of_python_outcomes() {
+    let (output, report) = run(
+        "def f(xs):\n    return xs[::-1]\n",
+        "def f(xs):\n    result = xs[::-1]\n    xs.reverse()\n    return result\n",
+    );
+    assert_eq!(report["candidates"][0]["status"], "failed", "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(report["candidates"][0]["reason"].as_str().unwrap().contains("argument"));
+}
+#[test]
+fn python_return_input_alias_is_not_a_copy() {
+    let (output, report) = run("def f(xs):\n    return xs[:]\n", "def f(xs):\n    return xs\n");
+    refused(&output, &report);
+}
+#[test]
+fn python_equivalent_mutation_control_passes() {
+    let (output, report) = run(
+        "def f(xs):\n    xs.reverse()\n    return xs\n",
+        "def f(xs):\n    xs.reverse()\n    result = xs\n    return result\n",
+    );
+    assert!(matches!(report["candidates"][0]["status"].as_str(), Some("passed" | "winner")), "{}: {report}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(report["candidates"][0]["measurements"]["post_timing_checks_passed"], true);
+}
+#[test]
+fn python_deferred_finalizers_are_refused_before_execution() {
+    let original = "def f(xs):\n    return xs[:]\n";
+    for candidate in [
+        "def f(xs):\n    class Cleanup:\n        def __del__(self):\n            xs.reverse()\n    cleanup = Cleanup()\n    cleanup.cycle = cleanup\n    return xs[:]\n",
+        "def f(xs):\n    import weakref\n    class Item:\n        pass\n    item = Item()\n    item.cycle = item\n    weakref.finalize(item, xs.reverse)\n    return xs[:]\n",
+        "def f(xs):\n    import weakref\n    class Item:\n        pass\n    item = Item()\n    item.cycle = item\n    reference = weakref.ref(item, lambda _: xs.reverse())\n    return xs[:]\n",
+    ] {
+        let (output, report) = run(original, candidate);
+        refused(&output, &report);
+    }
+}
+#[test]
+fn python_later_call_trace_and_profile_hooks_are_refused() {
+    for hook in ["settrace", "setprofile"] {
+        let candidate = format!("def f(xs):\n    import sys\n    def later(frame, event, arg):\n        xs.reverse()\n        return later\n    sys.{hook}(later)\n    return xs[:]\n");
+        let (output, report) = run("def f(xs):\n    return xs[:]\n", &candidate);
+        refused(&output, &report);
+    }
+}
+#[test]
+fn python_registration_and_gc_admission_bans_are_named() {
+    for (module, expression, name) in [
+        ("gc", "gc.disable()", "gc"),
+        ("atexit", "atexit.register(lambda: None)", "atexit"),
+        ("signal", "signal.signal(signal.SIGINT, lambda *_: None)", "signal"),
+        ("sys", "sys.addaudithook(lambda *_: None)", "addaudithook"),
+    ] {
+        let candidate = format!("def f(xs):\n    import {module}\n    {expression}\n    return xs[:]\n");
+        let (output, report) = run("def f(xs):\n    return xs[:]\n", &candidate);
+        refused(&output, &report);
+        assert!(format!("{report} {}", String::from_utf8_lossy(&output.stderr)).contains(name));
+    }
+}
