@@ -75,7 +75,7 @@ api! {
     new_bool: unsafe extern "C" fn(c_int)->Ptr,
     new_float: unsafe extern "C" fn(f64)->Ptr,
     new_int: unsafe extern "C" fn(*const c_char)->Ptr,
-    new_string: unsafe extern "C" fn(*const c_char,isize)->Ptr,
+    new_text16: unsafe extern "C" fn(*const u16,isize)->Ptr,
     new_list: unsafe extern "C" fn(isize)->Ptr,
     new_tuple: unsafe extern "C" fn(isize)->Ptr,
     new_dict: unsafe extern "C" fn()->Ptr,
@@ -281,9 +281,12 @@ impl Native {
         self.object(unsafe { (self.api.new_int)(value.as_ptr()) })
     }
     pub(crate) fn string(&self, value: &str) -> Result<Object, Error> {
+        self.text16(&value.encode_utf16().collect::<Vec<_>>())
+    }
+    pub(crate) fn text16(&self, value: &[u16]) -> Result<Object, Error> {
         let length =
             isize::try_from(value.len()).map_err(|_| unsupported("Python string limit"))?;
-        self.object(unsafe { (self.api.new_string)(value.as_ptr().cast(), length) })
+        self.object(unsafe { (self.api.new_text16)(value.as_ptr(), length) })
     }
     pub(crate) fn list(&self, values: &[Object]) -> Result<Object, Error> {
         self.sequence(values, false)
@@ -669,6 +672,34 @@ mod tests {
             return;
         }
         if mode == "values" {
+            use crate::python::inputs::Literal;
+            let literal = Literal::Object(vec![
+                ("z".into(), Literal::Integer("1".into())),
+                ("a".into(), Literal::Float(1.0_f64.to_bits())),
+                ("absent".into(), Literal::Undefined),
+                ("nil".into(), Literal::Null),
+            ]);
+            let value = literal.materialize(&native).unwrap();
+            let fields = value.entries().unwrap();
+            assert_eq!(
+                fields
+                    .iter()
+                    .map(|(key, _)| String::from_utf8(key.scalar_bytes().unwrap()).unwrap())
+                    .collect::<Vec<_>>(),
+                ["z", "a", "nil"]
+            );
+            assert_eq!(
+                fields
+                    .iter()
+                    .map(|(_, value)| value.kind().unwrap())
+                    .collect::<Vec<_>>(),
+                [Kind::Int, Kind::Float, Kind::None]
+            );
+            let text = native.text16(&[0xd800, 0x61, 0xd83d, 0xde00]).unwrap();
+            assert_eq!(
+                text.scalar_bytes().unwrap(),
+                vec![0xed, 0xa0, 0x80, 0x61, 0xf0, 0x9f, 0x98, 0x80]
+            );
             let hash = |value| {
                 let input = Prepared::new(native.tuple(&[]).unwrap()).unwrap();
                 let invocation = Invocation {

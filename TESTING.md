@@ -517,3 +517,11 @@ metadata fields. Changed tests: 3/3, <0.01 s (compile10.31 s). Related library
 contracts:145/145,6.14 s (compile0.31 s). Python literals are preserved while
 configuration keys remain canonical. Builds/tests remain locked and offline;
 ordering support requires the dependencies recorded in the lockfile to be cached.
+
+Native literal materialization (`src/python/inputs.rs`, `src/python/native.rs`)
+keeps integer/float kinds, dictionary order, null versus absent optional fields,
+and UTF-16 surrogate data. Exact Unicode storage is converted directly in the
+native adapter without registered codec callbacks. Literal contracts:2/2 in
+<0.01 s (compile4.67 s); related Python library contracts:9/9 in5.65 s.
+The extended native value control passed1/1 in0.59 s (compile2.75 s), including
+lone-surrogate/astral string bytes and typed ordered-dictionary materialization.

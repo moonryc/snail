@@ -444,7 +444,31 @@ SP_EXPORT int sp_kind(PyObject *value) {
 }
 SP_EXPORT int sp_boolean(PyObject *value) { return value == Py_True; }
 SP_EXPORT double sp_float(PyObject *value) { return PyFloat_AS_DOUBLE(value); }
-SP_EXPORT PyObject *sp_string_bytes(PyObject *value) { return PyUnicode_AsEncodedString(value, "utf-8", "surrogatepass"); }
+/* Encode exact Unicode storage directly; registered codec callbacks are not
+ * part of value validation. Lone surrogates retain their three-byte form. */
+static size_t utf8_width(Py_UCS4 c) { return c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4; }
+SP_EXPORT PyObject *sp_string_bytes(PyObject *value) {
+    if (!PyUnicode_CheckExact(value)) return NULL;
+    int kind = PyUnicode_KIND(value);
+    void *data = PyUnicode_DATA(value);
+    Py_ssize_t length = PyUnicode_GET_LENGTH(value);
+    size_t bytes = 0;
+    for (Py_ssize_t i = 0; i < length; i++) {
+        bytes += utf8_width(PyUnicode_READ(kind, data, i));
+        if (bytes > 8 * 1024 * 1024) { PyErr_SetString(PyExc_ValueError, "Python string byte limit"); return NULL; }
+    }
+    PyObject *result = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)bytes);
+    if (!result) return NULL;
+    unsigned char *out = (unsigned char *)PyBytes_AS_STRING(result);
+    for (Py_ssize_t i = 0; i < length; i++) {
+        Py_UCS4 c = PyUnicode_READ(kind, data, i);
+        if (c < 0x80) *out++ = (unsigned char)c;
+        else if (c < 0x800) { *out++ = 0xc0 | (c >> 6); *out++ = 0x80 | (c & 0x3f); }
+        else if (c < 0x10000) { *out++ = 0xe0 | (c >> 12); *out++ = 0x80 | ((c >> 6) & 0x3f); *out++ = 0x80 | (c & 0x3f); }
+        else { *out++ = 0xf0 | (c >> 18); *out++ = 0x80 | ((c >> 12) & 0x3f); *out++ = 0x80 | ((c >> 6) & 0x3f); *out++ = 0x80 | (c & 0x3f); }
+    }
+    return result;
+}
 SP_EXPORT PyObject *sp_integer_bytes(PyObject *value) {
     size_t bits = _PyLong_NumBits(value);
     if (bits == (size_t)-1 && PyErr_Occurred()) return NULL;
@@ -482,7 +506,29 @@ SP_EXPORT PyObject *sp_none(void) { return Py_NewRef(Py_None); }
 SP_EXPORT PyObject *sp_new_bool(int value) { return PyBool_FromLong(value); }
 SP_EXPORT PyObject *sp_new_float(double value) { return PyFloat_FromDouble(value); }
 SP_EXPORT PyObject *sp_new_int(const char *value) { return PyLong_FromString(value, NULL, 10); }
-SP_EXPORT PyObject *sp_new_string(const char *value, Py_ssize_t length) { return PyUnicode_DecodeUTF8(value, length, "surrogatepass"); }
+SP_EXPORT PyObject *sp_new_text16(const uint16_t *units, Py_ssize_t length) {
+    if (length < 0 || length > 8 * 1024 * 1024) { PyErr_SetString(PyExc_ValueError, "Python string unit limit"); return NULL; }
+    if (!length) return PyUnicode_New(0, 0);
+    size_t bytes = 0;
+    Py_ssize_t count = 0;
+    for (Py_ssize_t i = 0; i < length; i++) {
+        Py_UCS4 c = units[i];
+        if (c >= 0xd800 && c <= 0xdbff && i + 1 < length && units[i + 1] >= 0xdc00 && units[i + 1] <= 0xdfff) c = 0x10000 + ((c - 0xd800) << 10) + (units[++i] - 0xdc00);
+        bytes += utf8_width(c); count++;
+        if (bytes > 8 * 1024 * 1024) { PyErr_SetString(PyExc_ValueError, "Python string byte limit"); return NULL; }
+    }
+    Py_UCS4 *data = PyMem_Malloc((size_t)count * sizeof(Py_UCS4));
+    if (!data) return PyErr_NoMemory();
+    Py_ssize_t next = 0;
+    for (Py_ssize_t i = 0; i < length; i++) {
+        Py_UCS4 c = units[i];
+        if (c >= 0xd800 && c <= 0xdbff && i + 1 < length && units[i + 1] >= 0xdc00 && units[i + 1] <= 0xdfff) c = 0x10000 + ((c - 0xd800) << 10) + (units[++i] - 0xdc00);
+        data[next++] = c;
+    }
+    PyObject *result = PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, data, count);
+    PyMem_Free(data);
+    return result;
+}
 SP_EXPORT PyObject *sp_new_list(Py_ssize_t length) { return PyList_New(length); }
 SP_EXPORT PyObject *sp_new_tuple(Py_ssize_t length) { return PyTuple_New(length); }
 SP_EXPORT PyObject *sp_new_dict(void) { return PyDict_New(); }

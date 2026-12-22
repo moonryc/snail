@@ -13,6 +13,7 @@ use std::time::Duration;
 
 #[cfg(snail_python_native)]
 pub(crate) mod canonical;
+pub(crate) mod inputs;
 #[cfg(snail_python_native)]
 pub(crate) mod isolation;
 #[cfg(snail_python_native)]
