@@ -79,11 +79,71 @@ impl SqlitePolicy {
                 ParameterType::Nullable { .. } => return Err(unsupported("nested SQLite nullable type")),
             };
             for value in values {
+                // Charge each additional witness conservatively, including its
+                // replacement storage; no shared input budget is increased.
+                let extra = match &value { Parameter::Text(v) => v.len().saturating_mul(2), Parameter::Blob(v) => v.len(), _ => 8 };
+                budget.charge(32usize.saturating_add(extra))?;
                 let mut row = self.generated(Generation { index: out.len() as u32, size: 4, ..Generation::default() }, budget)?;
                 row[i] = value;
                 out.push(row);
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn kinds() -> Vec<ParameterType> {
+        vec![ParameterType::Integer {}, ParameterType::Real {}, ParameterType::Text {}, ParameterType::Blob {}, ParameterType::Nullable { items: Box::new(ParameterType::Text {}) }]
+    }
+
+    #[test]
+    fn declared_scalar_and_byte_domains_keep_shared_schedule() {
+        let a = SqlitePolicy::new(kinds(), 17).unwrap();
+        let b = SqlitePolicy::new(kinds(), 17).unwrap();
+        let mut a_budget = Budget::default();
+        let mut b_budget = Budget::default();
+        let mut bytes = BTreeSet::new();
+        let mut nulls = false;
+        for i in 0..96 {
+            let request = Generation { index: i, size: 7, edge: i % 2 == 0, ordinal: i, ..Generation::default() };
+            let row = a.generated(request, &mut a_budget).unwrap();
+            let same = b.generated(request, &mut b_budget).unwrap();
+            assert_eq!(row, same);
+            assert!(matches!(row[0], Parameter::Integer(_)));
+            assert!(matches!(row[1], Parameter::Real(v) if v.is_finite()));
+            assert!(matches!(row[2], Parameter::Text(_)));
+            if let Parameter::Blob(blob) = &row[3] { bytes.extend(blob.iter().copied()); } else { panic!("wrong blob type"); }
+            nulls |= matches!(row[4], Parameter::Null);
+        }
+        assert!(bytes.len() >= 16, "seeded byte coverage is too narrow");
+        assert!(nulls);
+        for i in 0..a.coverage_len() {
+            a.generated(Generation { coverage: Some(i), size: 4, ..Generation::default() }, &mut a_budget).unwrap();
+        }
+        assert!(a.generated(Generation { coverage: Some(a.coverage_len()), ..Generation::default() }, &mut a_budget).is_err());
+        assert_eq!(a.seeded(4, &mut a_budget).unwrap(), b.seeded(4, &mut b_budget).unwrap());
+        assert_eq!(a.batch(0, 4, 3, 7, &mut a_budget).unwrap(), b.batch(0, 4, 3, 7, &mut b_budget).unwrap());
+    }
+
+    #[test]
+    fn boundary_witnesses_are_additive_and_exact() {
+        let policy = SqlitePolicy::new(kinds(), 123).unwrap();
+        let mut budget = Budget::default();
+        let rows = policy.boundary_witnesses(&mut budget).unwrap();
+        assert!(rows.iter().any(|r| r[0] == Parameter::Integer(i64::MIN)));
+        assert!(rows.iter().any(|r| r[0] == Parameter::Integer(i64::MAX)));
+        assert!(rows.iter().any(|r| r[3] == Parameter::Blob(vec![])));
+        assert!(rows.iter().any(|r| r[3] == Parameter::Blob(vec![0])));
+        assert!(rows.iter().any(|r| r[3] == Parameter::Blob(vec![255])));
+        assert!(rows.iter().any(|r| r[2] == Parameter::Text("\u{10ffff}".into())));
+        assert!(materialize(&ParameterType::Real {}, Literal::Float(f64::NAN.to_bits())).is_err());
+        assert!(materialize(&ParameterType::Text {}, Literal::Text(vec![0xd800])).is_err());
+        assert!(materialize(&ParameterType::Blob {}, Literal::Array(vec![Literal::Integer("256".into())])).is_err());
+        assert!(matches!(materialize(&ParameterType::Real {}, Literal::Float((-0.0f64).to_bits())), Ok(Parameter::Real(v)) if v.to_bits() == (-0.0f64).to_bits()));
     }
 }
