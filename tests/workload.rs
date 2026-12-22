@@ -152,6 +152,7 @@ fn sql_real_cases_have_their_own_fixed_measurement_point() {
     use std::process::{Command, Stdio};
     use std::str::FromStr;
     let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!("SKIP: SNAIL_TEST_PG_URL missing (SQL workload contract)");
         assert!(
             std::env::var_os("SNAIL_CI").is_none(),
             "SNAIL_TEST_PG_URL is required"
