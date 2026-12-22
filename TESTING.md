@@ -426,3 +426,13 @@ The 1.5.1 strict suite passed **371/371**, zero failed/ignored/skipped, in
 (45 tests, 97.170 s); all 16 review regressions passed in 16.172 s. Formatting,
 all-target warning-denying clippy and locked/offline build passed. PostgreSQL
 contracts used disposable primary/secondary servers, stopped after the suite.
+
+## Microtask quiescence
+
+The deferred-mutation fixtures `tests/review_regressions/late3.json` and
+`lateasync.json` require refusal after nested promise callbacks mutate arguments.
+Sync depths 3/50 and async depth 200 are covered; both non-mutating controls must
+pass. Both mutation contracts reported `passed` before the host event-loop drain.
+The expanded mutation set passes 10/10 in 34.05 s; CLI checks/quick-mode timing
+are the slowest step. The captured host turn is outside the invocation clock;
+existing deadlines still bound an endless microtask queue.
