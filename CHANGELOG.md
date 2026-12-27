@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.8.0
+
+Clearer slow-baseline handling. When the original is too slow for the per-request limit, snail now says so and explains the fix, and the limit can be raised with `limits.request_timeout_ms`.
 
 - Report a distinct `baseline_timeout` when a request to the original exceeds the per-request sandbox timeout, instead of the generic `baseline_execution_failed` (correctness pass) or `baseline_timing_incomplete: ...` (calibration, timing, post-timing checks). The original is retained with exit 0 as before. `decision.guidance` and a `snail: baseline_timeout: ...` stderr line name the timeout, the phase and case, and how to proceed. Candidate timeouts still fail only that candidate.
 - Add the optional manifest field `limits.request_timeout_ms` (1000..=60000; default 2000 quick / 5000 precise). It applies to the original and every candidate in TS/JS, Python and SQLite. Quick mode clamps it to the 8 s quick budget and prints a note. PostgreSQL SQL refuses it (exit 3) and keeps `postgres.statement_timeout_ms`. A configured value is part of the cache key and the manifest hash.
