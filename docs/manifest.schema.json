@@ -320,6 +320,25 @@
       },
       "required": []
     },
+    "limits": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "request_timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1000,
+          "maximum": 60000,
+          "description": "Per-request sandbox timeout for the original and every candidate (TS/JS, Python, SQLite). Omitted: 2000 quick / 5000 precise. Quick clamps to its 8000 ms budget. Not accepted for PostgreSQL SQL."
+        }
+      },
+      "required": []
+    },
     "repo": {
       "type": [
         "string",

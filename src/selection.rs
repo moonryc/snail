@@ -29,6 +29,9 @@ pub struct Evaluation {
 pub struct Decision {
     pub winner: String,
     pub reason: String,
+    /// Actionable next step for a retained original (e.g. `baseline_timeout`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
 }
 
 impl Decision {
@@ -36,6 +39,7 @@ impl Decision {
         Self {
             winner: "original".to_owned(),
             reason: reason.to_owned(),
+            guidance: None,
         }
     }
 }
@@ -303,6 +307,7 @@ pub fn select(
         Some(winner) => Decision {
             winner,
             reason: "gain_thresholds_met_at_largest_size".to_owned(),
+            guidance: None,
         },
         None => Decision::original("no_qualifying_candidate"),
     }

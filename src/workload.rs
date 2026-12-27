@@ -336,7 +336,14 @@ pub fn evaluate_cached<'a>(
             .iter()
             .find(|s| !s.original_measurements.post_timing_checks_passed)
         {
-            Decision::original(&format!("input set {}: {}", set.name, set.decision.reason))
+            let mut decision =
+                Decision::original(&format!("input set {}: {}", set.name, set.decision.reason));
+            decision.guidance = set
+                .decision
+                .guidance
+                .as_ref()
+                .map(|g| format!("input set {}: {g}", set.name));
+            decision
         } else {
             Decision::original(if same_context {
                 "no candidate wins generated inputs and every workload set"

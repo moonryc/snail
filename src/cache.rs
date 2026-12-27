@@ -94,6 +94,12 @@ pub fn keys(parsed: &ParsedManifest, runtime: &str, data: Option<&str>, mode: Mo
         "repo":m.repo, "known_fixes":m.known_fixes,
         "imports":m.imports, "packages":m.packages, "resolved_packages":parsed.resolved_packages.provenance
     });
+    // A configured per-request timeout is part of the key (effective value for
+    // this key's mode), so entries never mix timeout settings. Omitting it
+    // keeps the legacy key.
+    if m.configured_request_timeout_ms().is_some() {
+        context["request_timeout_ms"] = json!(m.request_timeout_ms(mode));
+    }
     if let Some(python) = &m.python {
         context["python"] = serde_json::to_value(python).expect("serializable Python options");
     }
@@ -334,6 +340,7 @@ impl Session {
             Some(winner) => selection::Decision {
                 winner,
                 reason: "gain_thresholds_met_at_largest_size".into(),
+                guidance: None,
             },
             None => selection::Decision::original("no_qualifying_candidate"),
         }
@@ -605,5 +612,43 @@ mod tests {
             report.candidates[0].reason.as_deref(),
             Some("post-checks incomplete")
         );
+    }
+    #[test]
+    fn configured_request_timeout_is_part_of_the_cache_key() {
+        let parse = |limits: Option<serde_json::Value>| {
+            let mut manifest = json!({"version":1,"language":"js","original":{"entry":"f","code":"function f(x){return x;}"},"candidates":[{"id":"copy","source":"agent","code":"function f(x){return x;}"}],"inputs":{"seed":42,"cases":[{"args":[1]}],"generated_sizes":[2,8,24]}});
+            if let Some(limits) = limits {
+                manifest["limits"] = limits;
+            }
+            crate::manifest::parse(&serde_json::to_vec(&manifest).unwrap()).unwrap()
+        };
+        let omitted = parse(None);
+        let empty = parse(Some(json!({})));
+        let five = parse(Some(json!({"request_timeout_ms":5000})));
+        let twelve = parse(Some(json!({"request_timeout_ms":12000})));
+        let twenty = parse(Some(json!({"request_timeout_ms":20000})));
+        for mode in [Mode::Quick, Mode::Precise] {
+            let key = |parsed: &ParsedManifest| keys(parsed, "runtime", None, mode);
+            // No configured timeout keeps the legacy key.
+            assert_eq!(key(&omitted), key(&empty));
+            assert_ne!(key(&omitted), key(&five));
+            assert_ne!(key(&five), key(&twelve));
+            assert_ne!(omitted.hash, five.hash);
+            assert_ne!(five.hash, twelve.hash);
+        }
+        // Precise uses the configured value; quick clamps both to the 8 s
+        // budget, so their quick keys describe the same effective timeout.
+        assert_ne!(
+            keys(&twelve, "runtime", None, Mode::Precise),
+            keys(&twenty, "runtime", None, Mode::Precise)
+        );
+        assert_eq!(
+            keys(&twelve, "runtime", None, Mode::Quick),
+            keys(&twenty, "runtime", None, Mode::Quick)
+        );
+        assert_eq!(twelve.manifest.request_timeout_ms(Mode::Quick), 8000);
+        assert_eq!(twelve.manifest.request_timeout_ms(Mode::Precise), 12000);
+        assert_eq!(omitted.manifest.request_timeout_ms(Mode::Quick), 2000);
+        assert_eq!(omitted.manifest.request_timeout_ms(Mode::Precise), 5000);
     }
 }

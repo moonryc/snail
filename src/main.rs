@@ -330,6 +330,7 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
     usage.win = report.decision.winner != "original";
     let winner = report.decision.winner.clone();
     let summary = report.summary_text();
+    let guidance = report.guidance_text();
     drop(report);
     snail::sql::check_interrupted()?;
     let code = parsed
@@ -357,6 +358,20 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
         .lock()
         .write_all(snail::stdout_code(code).as_bytes())
         .map_err(|e| Error::internal("cannot write stdout", e))?;
+    if let Some(guidance) = guidance {
+        let _ = writeln!(io::stderr().lock(), "{guidance}");
+    }
+    if let Some(configured) = parsed.manifest.configured_request_timeout_ms()
+        && matches!(cli.mode, Mode::Quick)
+        && configured > snail::manifest::QUICK_BUDGET_MS
+    {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "snail: note: limits.request_timeout_ms={configured} exceeds the {} ms quick budget; quick mode used {} ms (precise mode uses {configured} ms)",
+            snail::manifest::QUICK_BUDGET_MS,
+            parsed.manifest.request_timeout_ms(cli.mode),
+        );
+    }
     if let Some(summary) = summary {
         let _ = writeln!(io::stderr().lock(), "{summary}");
     }

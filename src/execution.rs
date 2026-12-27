@@ -18,7 +18,7 @@ use sha2::Digest;
 
 use crate::Mode;
 use crate::error::{Error, ExitCode};
-use crate::manifest::ParsedManifest;
+use crate::manifest::{Manifest, ParsedManifest};
 use crate::report::{ExecutionDetails, Measurements, Report, StyleCheck, Workspace};
 use crate::selection::{self, ConfidenceRange, Evaluation, Timing};
 
@@ -162,6 +162,8 @@ struct Worker {
     reader: Option<thread::JoinHandle<()>>,
     request_cap: Duration,
     unresolved_name: Arc<AtomicBool>,
+    // Set when a reply wait ended at `request_cap` (not the shared deadline).
+    cap_timeout: Arc<AtomicBool>,
     // One bounded, nonce-authenticated progress slot, never an expanding queue.
     last_progress: Arc<Mutex<Option<String>>>,
 }
@@ -262,19 +264,27 @@ impl Worker {
             reader: Some(reader),
             request_cap: REQUEST_CAP,
             unresolved_name: Arc::new(AtomicBool::new(false)),
+            cap_timeout: Arc::new(AtomicBool::new(false)),
             last_progress,
         })
     }
     fn receive(&mut self, deadline: Instant) -> Result<Value, String> {
-        let remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .min(self.request_cap);
+        let budget = deadline.saturating_duration_since(Instant::now());
+        let remaining = budget.min(self.request_cap);
         if remaining.is_zero() {
             return Err("evaluation wall-clock budget exhausted".to_owned());
         }
-        self.responses
-            .recv_timeout(remaining)
-            .map_err(|_| "sandbox worker wall-clock timeout".to_owned())?
+        self.responses.recv_timeout(remaining).map_err(|_| {
+            if self.request_cap < budget {
+                self.cap_timeout.store(true, Ordering::SeqCst);
+                format!(
+                    "sandbox worker wall-clock timeout ({} ms request timeout)",
+                    self.request_cap.as_millis()
+                )
+            } else {
+                "sandbox worker wall-clock timeout (evaluation budget)".to_owned()
+            }
+        })?
     }
     fn request(&mut self, request: Value, deadline: Instant) -> Result<Value, String> {
         // Darwin SIGCONT=19 and SIGSTOP=17. Execution refuses other platforms.
@@ -527,6 +537,43 @@ fn pre_sampling_budget_reason(checks: bool, interpreter_startup: bool) -> Option
     interpreter_startup
         .then_some(INTERPRETER_STARTUP_EXHAUSTED)
         .or_else(|| checks_budget_reason(checks))
+}
+
+pub(crate) const BASELINE_TIMEOUT: &str = "baseline_timeout";
+
+/// A distinct, actionable outcome when a request to the ORIGINAL exceeds the
+/// per-request timeout. The original is retained (exit 0), uncertified.
+fn baseline_timeout(manifest: &Manifest, mode: Mode, failure: &str) -> selection::Decision {
+    use crate::manifest::{QUICK_BUDGET_MS, REQUEST_TIMEOUT_MS_MAX, REQUEST_TIMEOUT_MS_MIN};
+    let effective = manifest.request_timeout_ms(mode);
+    let configured = manifest.configured_request_timeout_ms();
+    let failure = failure.chars().take(200).collect::<String>();
+    let source = match configured {
+        Some(_) => "limits.request_timeout_ms",
+        None if matches!(mode, Mode::Quick) => "quick-mode default",
+        None => "precise-mode default",
+    };
+    let mut guidance = format!(
+        "the original took longer than the {effective} ms per-request timeout ({source}): {failure}. \
+         Reduce the input (inputs.generated_sizes, explicit case or workload sizes) or raise \
+         limits.request_timeout_ms ({REQUEST_TIMEOUT_MS_MIN}..={REQUEST_TIMEOUT_MS_MAX})"
+    );
+    if matches!(mode, Mode::Quick) {
+        guidance.push_str(&format!(
+            "; quick mode never exceeds its {QUICK_BUDGET_MS} ms budget, so use --mode precise for longer calls"
+        ));
+    }
+    if manifest.language == "sqlite" {
+        guidance.push_str(&format!(
+            "; each SQLite statement also has a fixed {} ms limit",
+            crate::sqlite::resources::STATEMENT_TIMEOUT_MS
+        ));
+    }
+    selection::Decision {
+        winner: "original".to_owned(),
+        reason: BASELINE_TIMEOUT.to_owned(),
+        guidance: Some(guidance),
+    }
 }
 
 fn baseline_incomplete_reason(status: Option<&str>, budget: bool, location: &str) -> String {
@@ -1749,10 +1796,8 @@ fn evaluate_with<'a>(
         return Ok(Report::budget_reached(parsed, mode, "startup incomplete"));
     };
     let root = &directory.0;
-    let request_cap = match mode {
-        Mode::Quick => Duration::from_secs(2),
-        Mode::Precise => Duration::from_secs(5),
-    };
+    // Applies symmetrically to the original and every candidate.
+    let request_cap = Duration::from_millis(parsed.manifest.request_timeout_ms(mode));
     let manifest = &parsed.manifest;
     let mut report = Report::step1(parsed, mode);
     report.execution = Some(ExecutionDetails {
@@ -1777,6 +1822,7 @@ fn evaluate_with<'a>(
     report.decision = selection::Decision::original("no_qualifying_candidate");
     let mut workers: Vec<Option<Worker>> = Vec::new();
     let original_unresolved = Arc::new(AtomicBool::new(false));
+    let original_timed_out = Arc::new(AtomicBool::new(false));
     let mut checks: Vec<Option<Vec<Value>>> = Vec::new();
     let mut primary_check_costs = vec![Duration::ZERO; codes.len()];
     let mut checks_exhausted_budget = false;
@@ -1836,6 +1882,7 @@ fn evaluate_with<'a>(
             let mut worker = backend.spawn(index, c).map_err(startup_reason)?;
             if index == 0 {
                 worker.unresolved_name = Arc::clone(&original_unresolved);
+                worker.cap_timeout = Arc::clone(&original_timed_out);
             }
             worker.request_cap = request_cap;
             let ready = worker.receive(deadline).map_err(startup_reason)?;
@@ -1915,6 +1962,7 @@ fn evaluate_with<'a>(
                 secondary.request_cap = request_cap;
                 if index == 0 {
                     secondary.unresolved_name = Arc::clone(&original_unresolved);
+                    secondary.cap_timeout = Arc::clone(&original_timed_out);
                 }
                 let secondary_ready = secondary.receive(deadline)?;
                 if secondary_ready["unsupported"] == true
@@ -2030,8 +2078,14 @@ fn evaluate_with<'a>(
                 }
                 report.quick_budget_reached =
                     matches!(mode, Mode::Quick) && Instant::now() >= deadline;
-                report.decision = selection::Decision::original(
-                    if original_unresolved.load(Ordering::Relaxed) {
+                let unresolved = original_unresolved.load(Ordering::Relaxed);
+                report.decision = if !unresolved
+                    && !report.quick_budget_reached
+                    && original_timed_out.load(Ordering::SeqCst)
+                {
+                    baseline_timeout(manifest, mode, &reason)
+                } else {
+                    selection::Decision::original(if unresolved {
                         "original has an unresolved name: the measured context is incomplete"
                     } else if report.quick_budget_reached {
                         pre_sampling_budget_reason(checks_exhausted_budget, interpreter_startup_exhausted).unwrap_or(
@@ -2039,12 +2093,17 @@ fn evaluate_with<'a>(
                         )
                     } else {
                         "baseline_execution_failed"
-                    },
-                );
+                    })
+                };
                 report.original_measurements.edge_cases_failed.push(reason);
+                let not_evaluated = if report.decision.reason == BASELINE_TIMEOUT {
+                    "baseline timed out"
+                } else {
+                    "baseline execution failed"
+                };
                 for c in &mut report.candidates {
                     c.status = "not evaluated";
-                    c.reason = Some("baseline execution failed".to_owned());
+                    c.reason = Some(not_evaluated.to_owned());
                     c.not_selected_reason = c.reason.clone();
                 }
                 if let Some(details) = &mut report.execution {
@@ -2254,6 +2313,7 @@ fn evaluate_with<'a>(
         let mut worker = backend.spawn(0, command).map_err(unavailable)?;
         worker.request_cap = request_cap;
         worker.unresolved_name = Arc::clone(&original_unresolved);
+        worker.cap_timeout = Arc::clone(&original_timed_out);
         let ready = worker.receive(deadline).map_err(unavailable)?;
         if ready["ready"] != true {
             return Err(backend.startup_error(&ready));
@@ -2904,7 +2964,17 @@ fn evaluate_with<'a>(
             timings: candidate.measurements.timings_per_size.clone(),
         });
     }
-    if !baseline_eligible || report.original_measurements.timings_per_size.len() != size_count {
+    let baseline_sampling_timeout = report
+        .original_measurements
+        .sampling_status
+        .as_deref()
+        .filter(|_| !baseline_eligible && original_timed_out.load(Ordering::SeqCst))
+        .map(str::to_owned);
+    if let Some(reason) = baseline_sampling_timeout {
+        report.decision = baseline_timeout(manifest, mode, &reason);
+    } else if !baseline_eligible
+        || report.original_measurements.timings_per_size.len() != size_count
+    {
         let reason =
             pre_sampling_budget_reason(checks_exhausted_budget, interpreter_startup_exhausted)
                 .map(str::to_owned)
@@ -2963,6 +3033,7 @@ fn evaluate_with<'a>(
                     .decision
                     .reason
                     .starts_with("baseline_timing_incomplete")
+                    || report.decision.reason == BASELINE_TIMEOUT
                 {
                     return Some(report.decision.reason.clone());
                 }

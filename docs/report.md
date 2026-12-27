@@ -42,9 +42,15 @@ in a successful report with original retention if needed.
   counters and post-check status always describe this run.
 - `decision`: winner candidate ID or `original`; stable reason. Measured winner:
   `gain_thresholds_met_at_largest_size`; other TS/JS reasons: `no_candidates`,
-  `no_qualifying_candidate`, `baseline_execution_failed`,
+  `no_qualifying_candidate`, `baseline_execution_failed`, `baseline_timeout`,
   `baseline_timing_incomplete: <reason>`. Baseline failure retains original but does not
-  certify it. SQL uses the same measured reasons, not a deferred placeholder.
+  certify it. `baseline_timeout` means a request to the original (correctness
+  pass, calibration, timing or post-timing checks) exceeded the per-request
+  timeout; only then does `decision` carry a `guidance` string with the
+  timeout, its source, the phase/case and how to proceed (reduce the input or
+  raise [`limits.request_timeout_ms`](manifest.md#fields)). The same line is
+  printed on stderr as `snail: baseline_timeout: <guidance>`. A timeout at the
+  shared evaluation budget (not the per-request timeout) keeps the budget reasons. SQL uses the same measured reasons, not a deferred placeholder.
 - `verdict_basis`: `"scaled"` for three measured sizes, `"unscaled"` for one
   measured input size when no argument collection scales; null before discovery
   or for non-TS/JS evaluation. Unscaled inputs may win using the same ≥10% and

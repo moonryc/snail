@@ -20,7 +20,8 @@ Key material is hashed in memory: tool version, language, conservative normalize
 variant code, original code identity, entry, actual detected Node/PostgreSQL
 version, canonical typed inputs/cases/seed/sizes, effective generation seed,
 mocks, thresholds, mode, repo identity, known-fix preconditions and SQL binding
-adapter. TS/JS also includes exact package specifiers, resolved versions/roots,
+adapter. A configured `limits.request_timeout_ms` adds its effective value for
+the key's mode (omitting it keeps the earlier key). TS/JS also includes exact package specifiers, resolved versions/roots,
 the selected lockfile SHA-256, and a SHA-256 of resolved module sources/edges
 (including valid discoverable lazy modules). Installed source edits invalidate
 timings even when versions and lockfiles do not change. Code normalization deliberately preserves code bytes (including

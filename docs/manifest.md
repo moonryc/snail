@@ -176,6 +176,26 @@ original/inputs/mocks, never the path. Inline-only manifest hashes are unchanged
   `min_relative_gain: 0.10`, `min_absolute_gain_us: 1.0`. They can only be stricter:
   relative finite in `[0.10,1]`; absolute finite and ≥1 microsecond. Lower floors
   are manifest errors (exit 3).
+- `limits`: optional strict object. `limits.request_timeout_ms` is the
+  per-request sandbox timeout, an integer **1000..=60000** (1 s to 60 s); other
+  values or unknown fields are manifest errors (exit 3). Omitted, the defaults
+  stay **2000 quick / 5000 precise**. One request is one correctness pass (every
+  check of a variant, including the size checks) or one timed batch, so a slow
+  function at the largest size needs a timeout above the whole pass. The same
+  value applies to the original and every candidate, in TS/JS, Python and SQLite
+  (SQLite's fixed 500 ms per-statement limit still applies inside a request).
+  The shared evaluation budget (8 s quick / 60 s precise) still bounds the run:
+  quick mode clamps a larger value to 8000 ms, reports the effective value in
+  `execution.request_timeout_ms` and prints a `snail: note:` line on stderr.
+  PostgreSQL SQL refuses it (exit 3); use `postgres.statement_timeout_ms`.
+  A configured value is part of the [cache](cache.md) key and the manifest hash,
+  so cached timings never mix timeouts. Example: `"limits":{"request_timeout_ms":15000}`.
+  When a request to the **original** exceeds the timeout, snail retains the
+  original (exit 0, not certified) with `decision.reason: "baseline_timeout"`
+  and a `decision.guidance` sentence (also on stderr as
+  `snail: baseline_timeout: ...`) naming the timeout, phase and case: reduce
+  the input or raise `limits.request_timeout_ms`. A candidate timeout still
+  fails only that candidate.
 
 ### Type description grammar
 

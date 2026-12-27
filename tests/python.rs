@@ -465,3 +465,49 @@ fn unused_method_receiver_is_adapted_without_executing_file_context() {
         true
     );
 }
+
+#[test]
+fn slow_python_original_reports_baseline_timeout_with_the_configured_limit() {
+    let _serial = EXECUTION.lock().unwrap_or_else(|error| error.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    // Python shares the sandbox request timeout and its baseline_timeout outcome.
+    let original = "def f(xs):\n    if len(xs) == 1000:\n        n = 0\n        while n < 60000000:\n            n += 1\n    return len(xs)\n";
+    let manifest = json!({
+        "version":1,"language":"python","python":{"interpreter":interpreter()},
+        "original":{"code":original,"entry":"f"},
+        "candidates":[{"id":"alternative","code":"def f(xs):\n    return len(xs)\n","source":"agent"}],
+        "inputs":{"cases":[{"args":[[1,3,2]]}],"generated_sizes":[10,100,1000],
+            "types":[{"type":"array","items":{"type":"number","domain":"integer"}}],"seed":7},
+        "limits":{"request_timeout_ms":1000}
+    });
+    let file = root.path().join("manifest.json");
+    let report = root.path().join("run/report.json");
+    std::fs::write(&file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_snail"))
+        .args(["--mode", "quick", "--manifest"])
+        .arg(file)
+        .arg("--workdir")
+        .arg(root.path().join("run"))
+        .arg("--report")
+        .arg(&report)
+        .env("SNAIL_USAGE_LOG", "off")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert_eq!(
+        report["decision"]["reason"], "baseline_timeout",
+        "{report:#}"
+    );
+    assert_eq!(report["execution"]["request_timeout_ms"], 1000);
+    let guidance = report["decision"]["guidance"].as_str().unwrap();
+    assert!(
+        guidance.contains("longer than the 1000 ms per-request timeout"),
+        "{guidance}"
+    );
+    assert!(guidance.contains("variant original"), "{guidance}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("snail: baseline_timeout: "),
+        "{output:?}"
+    );
+}
