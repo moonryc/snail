@@ -25,6 +25,8 @@ pub struct Manifest {
     pub workload: Vec<Workload>,
     #[serde(default)]
     pub thresholds: Thresholds,
+    /// Optional, bounded execution limits; defaults keep earlier behavior.
+    pub limits: Option<Limits>,
     pub repo: Option<std::path::PathBuf>,
     #[serde(default)]
     pub link_readonly: Vec<std::path::PathBuf>,
@@ -35,6 +37,25 @@ pub struct Manifest {
     #[serde(default)]
     pub imports: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Value>>,
 }
+
+/// Explicit per-request sandbox timeout. It bounds each request to the
+/// original and every candidate alike; the shared evaluation budget still
+/// bounds the whole run.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    pub request_timeout_ms: Option<u64>,
+}
+
+/// Allowed `limits.request_timeout_ms` values (1 s to 60 s).
+pub const REQUEST_TIMEOUT_MS_MIN: u64 = 1_000;
+pub const REQUEST_TIMEOUT_MS_MAX: u64 = 60_000;
+/// Defaults when `limits.request_timeout_ms` is omitted.
+pub const QUICK_REQUEST_TIMEOUT_MS: u64 = 2_000;
+pub const PRECISE_REQUEST_TIMEOUT_MS: u64 = 5_000;
+/// Shared evaluation budgets; a request can never outlast them.
+pub const QUICK_BUDGET_MS: u64 = 8_000;
+pub const PRECISE_BUDGET_MS: u64 = 60_000;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -430,6 +451,7 @@ struct RawSqliteManifest {
     workload: Vec<Workload>,
     #[serde(default)]
     thresholds: Thresholds,
+    limits: Option<Limits>,
     #[serde(default)]
     known_fixes: crate::known_fixes::Options,
     postgres: Option<Value>,
@@ -519,6 +541,7 @@ fn validate_sqlite_raw(value: &Value) -> Result<(), Error> {
             "SQLite thresholds cannot weaken the shared gain floors",
         ));
     }
+    validate_limits(raw.limits.as_ref(), &raw.language)?;
     raw.known_fixes.validate()?;
     if !raw.known_fixes.unique_keys.is_empty() || !raw.known_fixes.disabled_rules.is_empty() {
         return Err(Error::invalid(
@@ -546,9 +569,42 @@ fn validate_sqlite_raw(value: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+fn validate_limits(limits: Option<&Limits>, language: &str) -> Result<(), Error> {
+    let Some(ms) = limits.and_then(|l| l.request_timeout_ms) else {
+        return Ok(());
+    };
+    if language == "sql" {
+        return Err(Error::invalid(
+            "limits.request_timeout_ms applies to ts, js, python and sqlite; PostgreSQL SQL uses postgres.statement_timeout_ms",
+        ));
+    }
+    if !(REQUEST_TIMEOUT_MS_MIN..=REQUEST_TIMEOUT_MS_MAX).contains(&ms) {
+        return Err(Error::invalid(format!(
+            "limits.request_timeout_ms must be {REQUEST_TIMEOUT_MS_MIN}..={REQUEST_TIMEOUT_MS_MAX} (1 s to 60 s), got {ms}"
+        )));
+    }
+    Ok(())
+}
+
 impl Manifest {
+    /// The configured per-request timeout, if any.
+    pub fn configured_request_timeout_ms(&self) -> Option<u64> {
+        self.limits.as_ref().and_then(|l| l.request_timeout_ms)
+    }
+    /// Effective per-request sandbox timeout for a mode. Omitted: 2 s quick,
+    /// 5 s precise. Configured: the same value in both modes, except quick
+    /// clamps it to the 8 s quick budget.
+    pub fn request_timeout_ms(&self, mode: crate::Mode) -> u64 {
+        match (self.configured_request_timeout_ms(), mode) {
+            (None, crate::Mode::Quick) => QUICK_REQUEST_TIMEOUT_MS,
+            (None, crate::Mode::Precise) => PRECISE_REQUEST_TIMEOUT_MS,
+            (Some(ms), crate::Mode::Quick) => ms.min(QUICK_BUDGET_MS),
+            (Some(ms), crate::Mode::Precise) => ms,
+        }
+    }
     pub fn validate(&self) -> Result<(), Error> {
         crate::workload::validate(&self.workload)?;
+        validate_limits(self.limits.as_ref(), &self.language)?;
         if self.sqlite.is_some() != (self.language == "sqlite") {
             return Err(Error::invalid(
                 "SQLite requires sqlite.template, and sqlite options require language:sqlite",
@@ -960,6 +1016,47 @@ mod tests {
 
     fn parse_value(value: Value) -> Result<ParsedManifest, Error> {
         parse(&serde_json::to_vec(&value).unwrap())
+    }
+
+    #[test]
+    fn request_timeout_limit_is_bounded_and_refused_for_postgres() {
+        for ms in [1000, 5000, 60000] {
+            let mut v = valid();
+            v["limits"] = json!({"request_timeout_ms":ms});
+            let parsed = parse_value(v).unwrap();
+            assert_eq!(parsed.manifest.configured_request_timeout_ms(), Some(ms));
+        }
+        for ms in [
+            json!(0),
+            json!(999),
+            json!(60001),
+            json!(-1),
+            json!(1.5),
+            json!("5000"),
+        ] {
+            let mut v = valid();
+            v["limits"] = json!({"request_timeout_ms":ms});
+            assert_eq!(
+                parse_value(v).err().unwrap().code,
+                ExitCode::InvalidManifest
+            );
+        }
+        let mut v = valid();
+        v["limits"] = json!({"call_timeout_ms":5000});
+        assert_eq!(
+            parse_value(v).err().unwrap().code,
+            ExitCode::InvalidManifest
+        );
+        let mut v = valid();
+        v["limits"] = json!({"request_timeout_ms":5000});
+        v["language"] = json!("sql");
+        let error = parse_value(v).err().unwrap();
+        assert_eq!(error.code, ExitCode::InvalidManifest);
+        assert!(
+            error.message.contains("postgres.statement_timeout_ms"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]

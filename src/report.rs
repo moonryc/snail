@@ -294,6 +294,12 @@ impl<'a> Report<'a> {
         ))
     }
 
+    /// Actionable stderr line for a retained original (e.g. `baseline_timeout`).
+    pub fn guidance_text(&self) -> Option<String> {
+        let guidance = self.decision.guidance.as_ref()?;
+        Some(format!("snail: {}: {guidance}", self.decision.reason))
+    }
+
     pub fn budget_reached(parsed: &'a ParsedManifest, mode: Mode, context: &str) -> Self {
         let mut report = Self::step1(parsed, mode);
         report.quick_budget_reached = true;

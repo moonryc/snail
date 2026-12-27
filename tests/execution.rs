@@ -1220,3 +1220,173 @@ fn unresolved_names_during_sampling_also_refuse_winners() {
     assert_eq!(report["decision"]["reason"], reason);
     assert_eq!(report["original_measurements"]["sampling_status"], reason);
 }
+
+// The first size-256 call is slow (inside the original's correctness request);
+// later calls are fast, so a raised timeout lets the run complete quickly.
+fn slow_first_call(ms: u64) -> String {
+    format!(
+        "let slow=true; function f(xs){{ if(xs.length===256 && slow){{slow=false; const t=Date.now(); while(Date.now()-t<{ms}){{}}}} return xs.length; }}"
+    )
+}
+fn timed_manifest(original: &str, candidate: &str, limits: Option<Value>) -> Value {
+    let mut input = manifest(
+        original,
+        &[candidate],
+        json!([{"type":"array","items":{"type":"number"}}]),
+    );
+    if let Some(limits) = limits {
+        input["limits"] = limits;
+    }
+    input
+}
+fn report_of(root: &Path) -> Value {
+    serde_json::from_slice(&fs::read(root.join("work/report.json")).unwrap()).unwrap()
+}
+fn assert_baseline_timeout(output: &Output, report: &Value, timeout_ms: u64, original: &str) {
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(report["decision"]["winner"], "original", "{report:#}");
+    assert_eq!(
+        report["decision"]["reason"], "baseline_timeout",
+        "{report:#}"
+    );
+    let guidance = report["decision"]["guidance"].as_str().unwrap();
+    let limit = format!("longer than the {timeout_ms} ms per-request timeout");
+    for part in [
+        limit.as_str(),
+        "variant original",
+        "case size:256",
+        "inputs.generated_sizes",
+        "raise limits.request_timeout_ms (1000..=60000)",
+    ] {
+        assert!(guidance.contains(part), "{guidance}");
+    }
+    assert_eq!(report["execution"]["request_timeout_ms"], timeout_ms);
+    assert_eq!(report["candidates"][0]["status"], "not evaluated");
+    assert_eq!(report["candidates"][0]["reason"], "baseline timed out");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == format!("snail: baseline_timeout: {guidance}")),
+        "{stderr}"
+    );
+    // The retained original is still emitted, as for every retained original.
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{original}\n")
+    );
+}
+
+#[test]
+fn slow_original_reports_baseline_timeout_and_a_raised_limit_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = slow_first_call(2500);
+    let fast = "function f(xs){ return xs.length; }";
+    // Quick default (2 s): a distinct, actionable baseline outcome, exit 0.
+    let input = timed_manifest(&original, fast, None);
+    let output = invoke(dir.path(), &input, "quick");
+    let report = report_of(dir.path());
+    assert_baseline_timeout(&output, &report, 2000, &original);
+    assert!(
+        report["decision"]["guidance"]
+            .as_str()
+            .unwrap()
+            .contains("(quick-mode default)")
+    );
+    // The same manifest with a raised timeout completes its checks.
+    let input = timed_manifest(&original, fast, Some(json!({"request_timeout_ms":4000})));
+    let (_, report) = run(dir.path(), &input);
+    assert_ne!(
+        report["decision"]["reason"], "baseline_timeout",
+        "{report:#}"
+    );
+    assert_ne!(report["decision"]["reason"], "baseline_execution_failed");
+    assert!(report["decision"].get("guidance").is_none(), "{report:#}");
+    assert_eq!(report["execution"]["request_timeout_ms"], 4000);
+    assert!(
+        report["original_measurements"]["edge_cases_passed"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(
+        report["candidates"][0]["measurements"]["edge_cases_failed"],
+        json!([])
+    );
+}
+
+#[test]
+fn configured_request_timeout_applies_to_original_and_candidates_alike() {
+    let dir = tempfile::tempdir().unwrap();
+    let fast = "function f(xs){ return xs.length; }";
+    let slow = slow_first_call(1500);
+    let limits = Some(json!({"request_timeout_ms":1000}));
+    // Lowered below the 2 s quick default: a slow candidate fails alone.
+    let (_, report) = run(dir.path(), &timed_manifest(fast, &slow, limits.clone()));
+    failed(&report, 0);
+    let reason = report["candidates"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("1000 ms request timeout"), "{reason}");
+    assert_ne!(report["decision"]["reason"], "baseline_timeout");
+    // The same limit on a slow original is a baseline timeout, in both modes.
+    for mode in ["quick", "precise"] {
+        let output = invoke(
+            dir.path(),
+            &timed_manifest(&slow, fast, limits.clone()),
+            mode,
+        );
+        let report = report_of(dir.path());
+        assert_baseline_timeout(&output, &report, 1000, &slow);
+        let guidance = report["decision"]["guidance"].as_str().unwrap();
+        assert!(
+            guidance.contains("(limits.request_timeout_ms)"),
+            "{guidance}"
+        );
+        assert_eq!(
+            guidance.contains("--mode precise"),
+            mode == "quick",
+            "{guidance}"
+        );
+    }
+}
+
+#[test]
+fn request_timeout_outside_its_range_is_a_manifest_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let fast = "function f(xs){ return xs.length; }";
+    for limits in [
+        json!({"request_timeout_ms":999}),
+        json!({"request_timeout_ms":60001}),
+        json!({"request_timeout_ms":0}),
+        json!({"request_timeout_ms":"5000"}),
+        json!({"timeout_ms":5000}),
+    ] {
+        let output = invoke(
+            dir.path(),
+            &timed_manifest(fast, fast, Some(limits.clone())),
+            "quick",
+        );
+        assert_eq!(output.status.code(), Some(3), "{limits} {output:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.starts_with("snail: "), "{stderr}");
+        if limits["request_timeout_ms"].is_u64() {
+            assert!(
+                stderr.contains("limits.request_timeout_ms must be 1000..=60000"),
+                "{stderr}"
+            );
+        }
+    }
+    // Above the quick budget: quick clamps to 8 s and says so; still valid.
+    let (output, report) = {
+        let input = timed_manifest(fast, fast, Some(json!({"request_timeout_ms":20000})));
+        let output = invoke(dir.path(), &input, "quick");
+        (output, report_of(dir.path()))
+    };
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(report["execution"]["request_timeout_ms"], 8000);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("limits.request_timeout_ms=20000 exceeds the 8000 ms quick budget; quick mode used 8000 ms"),
+        "{stderr}"
+    );
+}

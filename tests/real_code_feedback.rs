@@ -334,14 +334,17 @@ fn incomplete_baseline_always_has_calibration_or_timing_context() {
             json!([{"type":"array","items":{"type":"boolean"}}]),
             None,
         );
-        let reason = report["decision"]["reason"].as_str().unwrap();
+        // An original request that hits its per-request timeout is a
+        // distinct baseline_timeout; its guidance keeps the full context.
+        assert_eq!(report["decision"]["reason"], "baseline_timeout");
+        let reason = report["decision"]["guidance"].as_str().unwrap();
         for part in [
-            "baseline_timing_incomplete:",
+            "2000 ms per-request timeout",
             phase,
             "variant original",
             "size index 2",
             "case batch:",
-            "timeout",
+            "limits.request_timeout_ms",
         ] {
             assert!(reason.contains(part), "{reason}");
         }
@@ -370,11 +373,12 @@ fn post_timing_timeout_keeps_its_exact_size_and_case() {
     ] {
         assert!(reason.contains(part), "{reason}");
     }
+    assert_eq!(report["decision"]["reason"], "baseline_timeout");
     assert!(
-        report["decision"]["reason"]
+        report["decision"]["guidance"]
             .as_str()
             .unwrap()
-            .starts_with("baseline_timing_incomplete: post-timing checks"),
+            .contains(": post-timing checks, variant original: size index 2, case size:100000:"),
         "{}",
         report["decision"]
     );

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Report a distinct `baseline_timeout` when a request to the original exceeds the per-request sandbox timeout, instead of the generic `baseline_execution_failed` (correctness pass) or `baseline_timing_incomplete: ...` (calibration, timing, post-timing checks). The original is retained with exit 0 as before. `decision.guidance` and a `snail: baseline_timeout: ...` stderr line name the timeout, the phase and case, and how to proceed. Candidate timeouts still fail only that candidate.
+- Add the optional manifest field `limits.request_timeout_ms` (1000..=60000; default 2000 quick / 5000 precise). It applies to the original and every candidate in TS/JS, Python and SQLite. Quick mode clamps it to the 8 s quick budget and prints a note. PostgreSQL SQL refuses it (exit 3) and keeps `postgres.statement_timeout_ms`. A configured value is part of the cache key and the manifest hash.
+- The guidance says that one request is a whole correctness pass (with a lower bound on its calls and the resulting per-call budget) or timed batch, and that reducing the input is usually the first fix.
+- A Python or SQLite original whose worker is killed by its CPU-time limit (SIGXCPU) is also `baseline_timeout`, with guidance naming that limit, instead of a generic crash.
+- Timeout diagnostics now say whether the per-request timeout (`N ms request timeout`) or the shared evaluation budget ended the wait. A closed worker reply stream is never classified as a timeout.
+
 ## 1.7.0
 
 SQLite support on macOS. snail now checks and times read-only SQLite queries over one caller-supplied template database. See the [SQLite guide](docs/sqlite.md).

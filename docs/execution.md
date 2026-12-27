@@ -56,8 +56,10 @@ Every original, candidate and repository checker runs under:
    No fs-write, child-process, worker, native-addon, WASI or inspector grants.
    Repository checkers separately get trusted dependency/source reads and writes
    only within their copy, never the original repo.
-3. **Parent wall limits**: requests have **2 s quick / 5 s precise** caps, also
-   bounded by a shared **8 s / 60 s** evaluation deadline. Startup-only native
+3. **Parent wall limits**: requests have **2 s quick / 5 s precise** caps
+   (`limits.request_timeout_ms` sets one 1–60 s cap for both modes, quick
+   clamped to 8 s), also bounded by a shared **8 s / 60 s** evaluation deadline.
+   An original request that hits its cap is reported as `baseline_timeout`. Startup-only native
    probes use 1.2 s. Timeout kills the entire owned process group and waits.
    Top-level VM evaluation additionally has a 500 ms timeout. Idle workers are
    **SIGSTOP**ped; **SIGCONT** surrounds their requests. Candidate processes do

@@ -72,6 +72,13 @@ including container kind, dictionary order, number kind and aliasing. Unsupporte
 values, resource failures, incomplete checks and seed-sensitive behavior cannot
 establish a win. Logical value and output bounds, CPU limits and parent-owned
 wall deadlines apply; there is **no hard RSS quota claim**.
+Each worker's CPU-time limit (RLIMIT_CPU) equals the shared evaluation budget:
+8 s quick, 60 s precise. `limits.request_timeout_ms` (up to 60 s) only changes
+how long the parent waits for one request and cannot raise this limit. A
+single-threaded worker reaches the wall deadline first; if the original's worker
+is still killed by SIGXCPU (for example, native threads), snail reports
+`baseline_timeout` with guidance naming the CPU-time limit, not a crash. SQLite
+workers have the same per-worker CPU limit and classification.
 
 The adapter measures calls using a protected monotonic clock; Rust bounds reported
 durations by parent request walls. A winner also needs a gain visible in
