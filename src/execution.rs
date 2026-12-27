@@ -7,7 +7,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ use sha2::Digest;
 
 use crate::Mode;
 use crate::error::{Error, ExitCode};
-use crate::manifest::{Manifest, ParsedManifest};
+use crate::manifest::ParsedManifest;
 use crate::report::{ExecutionDetails, Measurements, Report, StyleCheck, Workspace};
 use crate::selection::{self, ConfidenceRange, Evaluation, Timing};
 
@@ -162,8 +162,10 @@ struct Worker {
     reader: Option<thread::JoinHandle<()>>,
     request_cap: Duration,
     unresolved_name: Arc<AtomicBool>,
-    // Set when a reply wait ended at `request_cap` (not the shared deadline).
-    cap_timeout: Arc<AtomicBool>,
+    // Why a request ended without a reply: TIMEOUT_NONE, TIMEOUT_REQUEST
+    // (the wait ended at `request_cap`, not the shared deadline) or
+    // TIMEOUT_CPU (the worker was killed by its CPU-time limit).
+    timeout_kind: Arc<AtomicU8>,
     // One bounded, nonce-authenticated progress slot, never an expanding queue.
     last_progress: Arc<Mutex<Option<String>>>,
 }
@@ -194,7 +196,7 @@ impl Worker {
                     .read_until(b'\n', &mut bytes);
                 let eof = matches!(&read, Ok(0));
                 let mut result = match read {
-                    Ok(0) => Err("sandbox worker exited unexpectedly".to_owned()),
+                    Ok(0) => Err(EXITED_UNEXPECTEDLY.to_owned()),
                     Ok(_) if bytes.len() > MAX_RESPONSE => {
                         Err("worker response exceeded 8 MiB".to_owned())
                     }
@@ -264,7 +266,7 @@ impl Worker {
             reader: Some(reader),
             request_cap: REQUEST_CAP,
             unresolved_name: Arc::new(AtomicBool::new(false)),
-            cap_timeout: Arc::new(AtomicBool::new(false)),
+            timeout_kind: Arc::new(AtomicU8::new(TIMEOUT_NONE)),
             last_progress,
         })
     }
@@ -274,17 +276,54 @@ impl Worker {
         if remaining.is_zero() {
             return Err("evaluation wall-clock budget exhausted".to_owned());
         }
-        self.responses.recv_timeout(remaining).map_err(|_| {
-            if self.request_cap < budget {
-                self.cap_timeout.store(true, Ordering::SeqCst);
-                format!(
+        let received = match self.responses.recv_timeout(remaining) {
+            Ok(received) => received,
+            Err(mpsc::RecvTimeoutError::Timeout) if self.request_cap < budget => {
+                self.timeout_kind.store(TIMEOUT_REQUEST, Ordering::SeqCst);
+                return Err(format!(
                     "sandbox worker wall-clock timeout ({} ms request timeout)",
                     self.request_cap.as_millis()
-                )
-            } else {
-                "sandbox worker wall-clock timeout (evaluation budget)".to_owned()
+                ));
             }
-        })?
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err("sandbox worker wall-clock timeout (evaluation budget)".to_owned());
+            }
+            // The reader stopped (EOF, protocol error or flood): never a timeout.
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(EXITED_UNEXPECTEDLY.to_owned()),
+        };
+        received.map_err(|reason| {
+            if reason == EXITED_UNEXPECTEDLY {
+                self.exit_reason()
+            } else {
+                reason
+            }
+        })
+    }
+    /// Name a CPU-time-limit kill (SIGXCPU) instead of a generic exit.
+    fn exit_reason(&mut self) -> String {
+        // The reader saw EOF; the exit status follows within milliseconds.
+        let end = Instant::now() + Duration::from_millis(250);
+        let status = loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(5)),
+                _ => break None,
+            }
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            // SIGXCPU is 24 on Darwin and Linux.
+            if status.and_then(|s| s.signal()) == Some(24) {
+                self.timeout_kind.store(TIMEOUT_CPU, Ordering::SeqCst);
+                return "sandbox worker killed by its CPU-time limit (SIGXCPU)".to_owned();
+            }
+        }
+        if status.is_some() {
+            EXITED_UNEXPECTEDLY.to_owned()
+        } else {
+            "sandbox worker reply stream closed".to_owned()
+        }
     }
     fn request(&mut self, request: Value, deadline: Instant) -> Result<Value, String> {
         // Darwin SIGCONT=19 and SIGSTOP=17. Execution refuses other platforms.
@@ -540,24 +579,77 @@ fn pre_sampling_budget_reason(checks: bool, interpreter_startup: bool) -> Option
 }
 
 pub(crate) const BASELINE_TIMEOUT: &str = "baseline_timeout";
+const EXITED_UNEXPECTEDLY: &str = "sandbox worker exited unexpectedly";
+const TIMEOUT_NONE: u8 = 0;
+const TIMEOUT_REQUEST: u8 = 1;
+const TIMEOUT_CPU: u8 = 2;
+
+/// Lower bound on the calls in one correctness request (explicit, edge and
+/// seeded cases in two time zones, plus at least one size check), when the
+/// manifest determines it. Coverage cases add more.
+fn minimum_check_calls(parsed: &ParsedManifest) -> Option<usize> {
+    let manifest = &parsed.manifest;
+    if !matches!(manifest.language.as_str(), "ts" | "js" | "python") {
+        return None;
+    }
+    let cases = &manifest.inputs.cases;
+    let generated = !parsed.active_workload
+        && manifest.inputs.types.as_ref().map_or_else(
+            || cases.first().is_some_and(|case| !case.args.is_empty()),
+            |types| !types.is_empty(),
+        );
+    Some(2 * (cases.len() + if generated { 33 + 16 } else { 0 }) + 1)
+}
 
 /// A distinct, actionable outcome when a request to the ORIGINAL exceeds the
-/// per-request timeout. The original is retained (exit 0), uncertified.
-fn baseline_timeout(manifest: &Manifest, mode: Mode, failure: &str) -> selection::Decision {
-    use crate::manifest::{QUICK_BUDGET_MS, REQUEST_TIMEOUT_MS_MAX, REQUEST_TIMEOUT_MS_MIN};
-    let effective = manifest.request_timeout_ms(mode);
-    let configured = manifest.configured_request_timeout_ms();
-    let failure = failure.chars().take(200).collect::<String>();
-    let source = match configured {
-        Some(_) => "limits.request_timeout_ms",
-        None if matches!(mode, Mode::Quick) => "quick-mode default",
-        None => "precise-mode default",
+/// per-request timeout, or its worker hits the CPU-time limit. The original
+/// is retained (exit 0), uncertified.
+fn baseline_timeout(
+    parsed: &ParsedManifest,
+    mode: Mode,
+    failure: &str,
+    kind: u8,
+) -> selection::Decision {
+    use crate::manifest::{
+        PRECISE_BUDGET_MS, QUICK_BUDGET_MS, REQUEST_TIMEOUT_MS_MAX, REQUEST_TIMEOUT_MS_MIN,
     };
-    let mut guidance = format!(
-        "the original took longer than the {effective} ms per-request timeout ({source}): {failure}. \
-         Reduce the input (inputs.generated_sizes, explicit case or workload sizes) or raise \
-         limits.request_timeout_ms ({REQUEST_TIMEOUT_MS_MIN}..={REQUEST_TIMEOUT_MS_MAX})"
-    );
+    let manifest = &parsed.manifest;
+    let failure = failure.chars().take(200).collect::<String>();
+    let reduce = "Reducing the input (inputs.generated_sizes, explicit case or workload sizes) is usually the first fix";
+    let mut guidance = if kind == TIMEOUT_CPU {
+        let seconds = match mode {
+            Mode::Quick => QUICK_BUDGET_MS,
+            Mode::Precise => PRECISE_BUDGET_MS,
+        } / 1000;
+        format!(
+            "the original's worker used up its {seconds} s CPU-time limit (the shared evaluation budget; limits.request_timeout_ms cannot raise it): {failure}. {reduce}"
+        )
+    } else {
+        let effective = manifest.request_timeout_ms(mode);
+        let source = match manifest.configured_request_timeout_ms() {
+            Some(_) => "limits.request_timeout_ms",
+            None if matches!(mode, Mode::Quick) => "quick-mode default",
+            None => "precise-mode default",
+        };
+        let scope = if failure.contains("case startup") {
+            "here it is startup, before any call".to_owned()
+        } else if failure.starts_with("edge checks") || failure.starts_with("post-timing checks") {
+            match minimum_check_calls(parsed) {
+                Some(calls) => format!(
+                    "here the correctness pass runs every check of the original in one request (at least {calls} calls), so each call gets roughly {} ms",
+                    effective / calls as u64
+                ),
+                None => "here the correctness pass runs every check of the original (dozens of calls) in one request".to_owned(),
+            }
+        } else {
+            "here one timed batch runs the calibrated calls of a sample".to_owned()
+        };
+        format!(
+            "the original took longer than the {effective} ms per-request timeout ({source}): {failure}. \
+             One request is a whole correctness pass or timed batch, not one call; {scope}. \
+             {reduce}; otherwise raise limits.request_timeout_ms ({REQUEST_TIMEOUT_MS_MIN}..={REQUEST_TIMEOUT_MS_MAX})"
+        )
+    };
     if matches!(mode, Mode::Quick) {
         guidance.push_str(&format!(
             "; quick mode never exceeds its {QUICK_BUDGET_MS} ms budget, so use --mode precise for longer calls"
@@ -1822,7 +1914,7 @@ fn evaluate_with<'a>(
     report.decision = selection::Decision::original("no_qualifying_candidate");
     let mut workers: Vec<Option<Worker>> = Vec::new();
     let original_unresolved = Arc::new(AtomicBool::new(false));
-    let original_timed_out = Arc::new(AtomicBool::new(false));
+    let original_timed_out = Arc::new(AtomicU8::new(TIMEOUT_NONE));
     let mut checks: Vec<Option<Vec<Value>>> = Vec::new();
     let mut primary_check_costs = vec![Duration::ZERO; codes.len()];
     let mut checks_exhausted_budget = false;
@@ -1882,7 +1974,7 @@ fn evaluate_with<'a>(
             let mut worker = backend.spawn(index, c).map_err(startup_reason)?;
             if index == 0 {
                 worker.unresolved_name = Arc::clone(&original_unresolved);
-                worker.cap_timeout = Arc::clone(&original_timed_out);
+                worker.timeout_kind = Arc::clone(&original_timed_out);
             }
             worker.request_cap = request_cap;
             let ready = worker.receive(deadline).map_err(startup_reason)?;
@@ -1962,7 +2054,7 @@ fn evaluate_with<'a>(
                 secondary.request_cap = request_cap;
                 if index == 0 {
                     secondary.unresolved_name = Arc::clone(&original_unresolved);
-                    secondary.cap_timeout = Arc::clone(&original_timed_out);
+                    secondary.timeout_kind = Arc::clone(&original_timed_out);
                 }
                 let secondary_ready = secondary.receive(deadline)?;
                 if secondary_ready["unsupported"] == true
@@ -2081,9 +2173,14 @@ fn evaluate_with<'a>(
                 let unresolved = original_unresolved.load(Ordering::Relaxed);
                 report.decision = if !unresolved
                     && !report.quick_budget_reached
-                    && original_timed_out.load(Ordering::SeqCst)
+                    && original_timed_out.load(Ordering::SeqCst) != TIMEOUT_NONE
                 {
-                    baseline_timeout(manifest, mode, &reason)
+                    baseline_timeout(
+                        parsed,
+                        mode,
+                        &reason,
+                        original_timed_out.load(Ordering::SeqCst),
+                    )
                 } else {
                     selection::Decision::original(if unresolved {
                         "original has an unresolved name: the measured context is incomplete"
@@ -2313,7 +2410,7 @@ fn evaluate_with<'a>(
         let mut worker = backend.spawn(0, command).map_err(unavailable)?;
         worker.request_cap = request_cap;
         worker.unresolved_name = Arc::clone(&original_unresolved);
-        worker.cap_timeout = Arc::clone(&original_timed_out);
+        worker.timeout_kind = Arc::clone(&original_timed_out);
         let ready = worker.receive(deadline).map_err(unavailable)?;
         if ready["ready"] != true {
             return Err(backend.startup_error(&ready));
@@ -2968,10 +3065,15 @@ fn evaluate_with<'a>(
         .original_measurements
         .sampling_status
         .as_deref()
-        .filter(|_| !baseline_eligible && original_timed_out.load(Ordering::SeqCst))
+        .filter(|_| !baseline_eligible && original_timed_out.load(Ordering::SeqCst) != TIMEOUT_NONE)
         .map(str::to_owned);
     if let Some(reason) = baseline_sampling_timeout {
-        report.decision = baseline_timeout(manifest, mode, &reason);
+        report.decision = baseline_timeout(
+            parsed,
+            mode,
+            &reason,
+            original_timed_out.load(Ordering::SeqCst),
+        );
     } else if !baseline_eligible
         || report.original_measurements.timings_per_size.len() != size_count
     {
@@ -4299,6 +4401,119 @@ fn copy_tree(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    fn shell_worker(script: &str, cap: Duration) -> Worker {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut worker = Worker::spawn(command).unwrap();
+        worker.request_cap = cap;
+        worker
+    }
+    fn kind(worker: &Worker) -> u8 {
+        worker.timeout_kind.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn only_a_wait_ending_at_the_request_cap_is_a_request_timeout() {
+        let budget = || Instant::now() + Duration::from_secs(10);
+        let mut worker = shell_worker("sleep 10", Duration::from_millis(50));
+        let error = worker.receive(budget()).unwrap_err();
+        assert_eq!(
+            error,
+            "sandbox worker wall-clock timeout (50 ms request timeout)"
+        );
+        assert_eq!(kind(&worker), TIMEOUT_REQUEST);
+        // The shared deadline ending the wait is a budget stop, not a timeout.
+        let mut worker = shell_worker("sleep 10", Duration::from_secs(10));
+        let error = worker
+            .receive(Instant::now() + Duration::from_millis(50))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "sandbox worker wall-clock timeout (evaluation budget)"
+        );
+        assert_eq!(kind(&worker), TIMEOUT_NONE);
+        // A closed reply stream (exit, protocol error, flood) is never a timeout.
+        let mut worker = shell_worker("exit 0", Duration::from_millis(50));
+        assert_eq!(worker.receive(budget()).unwrap_err(), EXITED_UNEXPECTEDLY);
+        let error = worker.receive(budget()).unwrap_err();
+        assert_eq!(
+            error, EXITED_UNEXPECTEDLY,
+            "Disconnected after the reader stopped"
+        );
+        assert_eq!(kind(&worker), TIMEOUT_NONE);
+    }
+
+    #[test]
+    fn a_cpu_time_limit_kill_is_named_and_flagged() {
+        // Real RLIMIT_CPU: the shell spins until the kernel sends SIGXCPU.
+        let mut worker = shell_worker("ulimit -t 1; while :; do :; done", Duration::from_secs(10));
+        let error = worker
+            .receive(Instant::now() + Duration::from_secs(10))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "sandbox worker killed by its CPU-time limit (SIGXCPU)"
+        );
+        assert_eq!(kind(&worker), TIMEOUT_CPU);
+    }
+
+    fn parsed(limits: Option<Value>) -> ParsedManifest {
+        let mut manifest = json!({"version":1,"language":"js","original":{"entry":"f","code":"function f(x){return x;}"},"candidates":[],"inputs":{"cases":[],"types":[{"type":"array","items":{"type":"number"}}]}});
+        if let Some(limits) = limits {
+            manifest["limits"] = limits;
+        }
+        crate::manifest::parse(&serde_json::to_vec(&manifest).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn guidance_explains_that_one_request_is_a_whole_pass() {
+        let parsed = parsed(Some(json!({"request_timeout_ms":20000})));
+        let failure = "edge checks, variant original: size index n/a, case UTC:edge:24: sandbox worker wall-clock timeout (20000 ms request timeout)";
+        let decision = baseline_timeout(&parsed, Mode::Precise, failure, TIMEOUT_REQUEST);
+        assert_eq!(decision.reason, BASELINE_TIMEOUT);
+        let guidance = decision.guidance.unwrap();
+        for part in [
+            "longer than the 20000 ms per-request timeout (limits.request_timeout_ms)",
+            "case UTC:edge:24",
+            "One request is a whole correctness pass or timed batch, not one call",
+            "at least 99 calls), so each call gets roughly 202 ms",
+            "Reducing the input (inputs.generated_sizes, explicit case or workload sizes) is usually the first fix",
+            "otherwise raise limits.request_timeout_ms (1000..=60000)",
+        ] {
+            assert!(guidance.contains(part), "{part}: {guidance}");
+        }
+        assert!(!guidance.contains("--mode precise"), "{guidance}");
+        let batch = "timing, variant original, size index 2, case batch:3: sandbox worker wall-clock timeout (2000 ms request timeout)";
+        let guidance = baseline_timeout(&self::parsed(None), Mode::Quick, batch, TIMEOUT_REQUEST)
+            .guidance
+            .unwrap();
+        assert!(guidance.contains("(quick-mode default)"), "{guidance}");
+        assert!(
+            guidance.contains("one timed batch runs the calibrated calls"),
+            "{guidance}"
+        );
+        assert!(guidance.contains("use --mode precise"), "{guidance}");
+        let guidance = baseline_timeout(&parsed, Mode::Precise, failure, TIMEOUT_CPU)
+            .guidance
+            .unwrap();
+        assert!(
+            guidance.contains("used up its 60 s CPU-time limit (the shared evaluation budget; limits.request_timeout_ms cannot raise it)"),
+            "{guidance}"
+        );
+        assert!(guidance.contains("is usually the first fix"), "{guidance}");
+    }
 }
 
 #[cfg(test)]

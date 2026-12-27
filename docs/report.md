@@ -46,9 +46,10 @@ in a successful report with original retention if needed.
   `baseline_timing_incomplete: <reason>`. Baseline failure retains original but does not
   certify it. `baseline_timeout` means a request to the original (correctness
   pass, calibration, timing or post-timing checks) exceeded the per-request
-  timeout; only then does `decision` carry a `guidance` string with the
-  timeout, its source, the phase/case and how to proceed (reduce the input or
-  raise [`limits.request_timeout_ms`](manifest.md#fields)). The same line is
+  timeout, or its worker was killed by the CPU-time limit; only then does
+  `decision` carry a `guidance` string with the timeout, its source, the
+  phase/case, the approximate calls in that request and how to proceed (reduce
+  the input first, or raise [`limits.request_timeout_ms`](manifest.md#fields)). The same line is
   printed on stderr as `snail: baseline_timeout: <guidance>`. A timeout at the
   shared evaluation budget (not the per-request timeout) keeps the budget reasons. SQL uses the same measured reasons, not a deferred placeholder.
 - `verdict_basis`: `"scaled"` for three measured sizes, `"unscaled"` for one

@@ -179,9 +179,14 @@ original/inputs/mocks, never the path. Inline-only manifest hashes are unchanged
 - `limits`: optional strict object. `limits.request_timeout_ms` is the
   per-request sandbox timeout, an integer **1000..=60000** (1 s to 60 s); other
   values or unknown fields are manifest errors (exit 3). Omitted, the defaults
-  stay **2000 quick / 5000 precise**. One request is one correctness pass (every
-  check of a variant, including the size checks) or one timed batch, so a slow
-  function at the largest size needs a timeout above the whole pass. The same
+  stay **2000 quick / 5000 precise**. One request is **not one call**: it is a
+  whole correctness pass (every check of a variant: explicit, 33 edge and 16
+  seeded cases in two time zones, coverage cases and one call per generated
+  size, so about 100 calls for TS/JS/Python generated inputs) or one timed
+  batch. Each call gets roughly the timeout divided by that count: an original
+  that needs 1–2 s per call still times out at 20000 ms. **Reducing the input
+  is usually the first fix**; raise the timeout when the calls are only a little
+  too slow. The same
   value applies to the original and every candidate, in TS/JS, Python and SQLite
   (SQLite's fixed 500 ms per-statement limit still applies inside a request).
   The shared evaluation budget (8 s quick / 60 s precise) still bounds the run:
@@ -193,9 +198,13 @@ original/inputs/mocks, never the path. Inline-only manifest hashes are unchanged
   When a request to the **original** exceeds the timeout, snail retains the
   original (exit 0, not certified) with `decision.reason: "baseline_timeout"`
   and a `decision.guidance` sentence (also on stderr as
-  `snail: baseline_timeout: ...`) naming the timeout, phase and case: reduce
-  the input or raise `limits.request_timeout_ms`. A candidate timeout still
-  fails only that candidate.
+  `snail: baseline_timeout: ...`) naming the timeout, phase and case, the
+  approximate calls in that request, and the fix: reduce the input first, or
+  raise `limits.request_timeout_ms`. A Python or SQLite original whose worker
+  is killed by its CPU-time limit (equal to the 8 s / 60 s budget; see
+  [Python](python.md#correctness-and-measurement)) is also `baseline_timeout`,
+  with guidance naming that limit. A candidate timeout still fails only that
+  candidate.
 
 ### Type description grammar
 
