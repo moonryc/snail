@@ -2777,16 +2777,30 @@ fn evaluate_queries(
     details.order_note = matches!(ordering, RowOrder::Exact)
         .then(|| "order not total: peers compared exactly".into());
     let mut active: Vec<_> = statements.iter().map(Option::is_some).collect();
-    let check_suite =
-        |client: &mut Client, report: &mut Report<'_>, active: &mut Vec<bool>| -> SqlResult<()> {
-            if !active[0] {
-                return Err("baseline prepare failed".into());
+    let check_suite = |client: &mut Client,
+                       report: &mut Report<'_>,
+                       active: &mut Vec<bool>,
+                       repeat_original: bool|
+     -> SqlResult<bool> {
+        if !active[0] {
+            return Err("baseline prepare failed".into());
+        }
+        for (case_index, args) in cases.iter().enumerate() {
+            if Instant::now() >= deadline {
+                return Err("SQL wall budget exhausted in correctness checks".into());
             }
-            for args in &cases {
-                if Instant::now() >= deadline {
-                    return Err("SQL wall budget exhausted in correctness checks".into());
-                }
-                let base_output = run_call(
+            let base_output = run_call(
+                client,
+                statements[0].as_ref().unwrap(),
+                args,
+                pg,
+                tables,
+                deadline,
+            )?
+            .0;
+            let base = base_output.fingerprint(&ordering);
+            if repeat_original {
+                let repeated = run_call(
                     client,
                     statements[0].as_ref().unwrap(),
                     args,
@@ -2795,63 +2809,73 @@ fn evaluate_queries(
                     deadline,
                 )?
                 .0;
-                let base = base_output.fingerprint(&ordering);
-                let m = measurements(report, 0);
-                m.check_digest = Some(crate::diagnostics::digest(&format!(
-                    "{}:{base:?}",
-                    m.check_digest.as_deref().unwrap_or("")
-                )));
-                *measurements(report, 0).edge_cases_passed.get_or_insert(0) += 1;
-                for i in 1..codes.len() {
-                    if active[i] {
-                        let result = run_call(
-                            client,
-                            statements[i].as_ref().unwrap(),
-                            args,
-                            pg,
-                            tables,
-                            deadline,
-                        );
-                        match result {
-                            Ok((v, _)) if v.fingerprint(&ordering) == base => {
-                                let m = measurements(report, i);
-                                m.check_digest = Some(crate::diagnostics::digest(&format!(
-                                    "{}:{base:?}",
-                                    m.check_digest.as_deref().unwrap_or("")
-                                )));
-                                *measurements(report, i).edge_cases_passed.get_or_insert(0) += 1;
-                            }
-                            Ok((v, _)) => {
-                                active[i] = false;
-                                fail_variant(
-                                    report,
-                                    i,
-                                    format!(
-                                        "row/column/type/NULL/order/affected-state mismatch: {}",
-                                        output_difference(&base_output, &v, &ordering)
-                                    ),
-                                );
-                            }
-                            Err(e) => {
-                                active[i] = false;
-                                fail_variant(report, i, e);
-                            }
+                if repeated.fingerprint(&ordering) != base {
+                    report.record_original_not_repeatable(&format!(
+                        "SQL correctness case {case_index}"
+                    ));
+                    return Ok(false);
+                }
+            }
+            let m = measurements(report, 0);
+            m.check_digest = Some(crate::diagnostics::digest(&format!(
+                "{}:{base:?}",
+                m.check_digest.as_deref().unwrap_or("")
+            )));
+            *measurements(report, 0).edge_cases_passed.get_or_insert(0) += 1;
+            for i in 1..codes.len() {
+                if active[i] {
+                    let result = run_call(
+                        client,
+                        statements[i].as_ref().unwrap(),
+                        args,
+                        pg,
+                        tables,
+                        deadline,
+                    );
+                    match result {
+                        Ok((v, _)) if v.fingerprint(&ordering) == base => {
+                            let m = measurements(report, i);
+                            m.check_digest = Some(crate::diagnostics::digest(&format!(
+                                "{}:{base:?}",
+                                m.check_digest.as_deref().unwrap_or("")
+                            )));
+                            *measurements(report, i).edge_cases_passed.get_or_insert(0) += 1;
+                        }
+                        Ok((v, _)) => {
+                            active[i] = false;
+                            fail_variant(
+                                report,
+                                i,
+                                format!(
+                                    "row/column/type/NULL/order/affected-state mismatch: {}",
+                                    output_difference(&base_output, &v, &ordering)
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            active[i] = false;
+                            fail_variant(report, i, e);
                         }
                     }
                 }
             }
-            Ok(())
-        };
+        }
+        Ok(true)
+    };
     let validation_start = Instant::now();
-    if let Err(e) = check_suite(client, report, &mut active) {
-        fail_variant(report, 0, e);
-        report.quick_budget_reached = matches!(mode, Mode::Quick) && Instant::now() >= deadline;
-        report.decision = selection::Decision::original(if report.quick_budget_reached {
-            "quick budget reached: correctness checks incomplete; original retained"
-        } else {
-            "baseline_execution_failed"
-        });
-        return Ok(());
+    match check_suite(client, report, &mut active, true) {
+        Ok(true) => (),
+        Ok(false) => return Ok(()),
+        Err(e) => {
+            fail_variant(report, 0, e);
+            report.quick_budget_reached = matches!(mode, Mode::Quick) && Instant::now() >= deadline;
+            report.decision = selection::Decision::original(if report.quick_budget_reached {
+                "quick budget reached: correctness checks incomplete; original retained"
+            } else {
+                "baseline_execution_failed"
+            });
+            return Ok(());
+        }
     }
     let validation_duration = validation_start.elapsed();
     let reserve =
@@ -2865,6 +2889,7 @@ fn evaluate_queries(
     let mut iterations = vec![1usize; pg.scales.len()];
     let mut samples = vec![vec![Vec::new(); pg.scales.len()]; codes.len()];
     let mut batch = 1u64;
+    let mut projected_per_call = vec![Duration::ZERO; pg.scales.len()];
     // Warm up every variant and calibrate on the original. Every calibration
     // output is checked too; oracle fingerprints are computed outside timers.
     let all_cached = active.iter().enumerate().all(|(i, a)| !*a || cache.hit(i));
@@ -2911,8 +2936,10 @@ fn evaluate_queries(
         };
         let base = out.fingerprint(&ordering);
         if base != expected {
-            fail_variant(report, 0, "baseline calibration output mismatch".into());
-            report.decision = selection::Decision::original("baseline_execution_failed");
+            report.record_original_not_repeatable(&format!(
+                "SQL calibration size {}",
+                pg.scales[scale].size
+            ));
             return Ok(());
         }
         let wall_per_call = calibration_start.elapsed().as_secs_f64() / 2.;
@@ -2934,8 +2961,10 @@ fn evaluate_queries(
         };
         *count = ((target / time.max(1.)).ceil().clamp(1., 64.) as usize).min(wall_cap);
         measurements(report, 0).timed_calls_checked += 1;
+        let mut projected = calibration_start.elapsed();
         for i in 1..codes.len() {
             if active[i] {
+                let variant_start = Instant::now();
                 match run_call(
                     client,
                     statements[i].as_ref().unwrap(),
@@ -2963,8 +2992,12 @@ fn evaluate_queries(
                         fail_variant(report, i, e);
                     }
                 }
+                if active[i] && !cache.hit(i) {
+                    projected += variant_start.elapsed();
+                }
             }
         }
+        projected_per_call[scale] = projected;
     }
     if parsed.active_workload {
         let batch = crate::workload::Batch::new(&parsed.manifest.inputs.cases);
@@ -2977,11 +3010,24 @@ fn evaluate_queries(
         .as_mut()
         .unwrap()
         .calibrated_iterations_per_size = iterations.clone();
-    let rounds = if matches!(mode, Mode::Quick) {
-        3
-    } else {
-        selection::MAX_PRECISE_ROUNDS
-    };
+    if matches!(mode, Mode::Precise)
+        && !all_cached
+        && projected_per_call.iter().all(|wall| !wall.is_zero())
+    {
+        let projected_round = projected_per_call
+            .iter()
+            .zip(&iterations)
+            .fold(Duration::ZERO, |sum, (per_call, count)| {
+                sum.saturating_add(per_call.saturating_mul(*count as u32))
+            });
+        if report.record_runtime_estimate(
+            start.elapsed().saturating_add(validation_duration),
+            projected_round,
+        ) {
+            return Ok(());
+        }
+    }
+    let rounds = selection::maximum_samples(mode);
     let mut stopped_by_bounds = false;
     let mut capped = false;
     let mut previous_round = Duration::from_millis(50);
@@ -3119,11 +3165,7 @@ fn evaluate_queries(
             let mut fresh = [Vec::new(), Vec::new()];
             let mut previous_pair = Duration::ZERO;
             let mut confirmation_budget = false;
-            for round in 0..if matches!(mode, Mode::Quick) {
-                3
-            } else {
-                selection::MAX_PRECISE_ROUNDS
-            } {
+            for round in 0..selection::maximum_samples(mode) {
                 if sampling_deadline.saturating_duration_since(Instant::now())
                     < previous_pair.mul_f64(1.4)
                 {
@@ -3222,7 +3264,7 @@ fn evaluate_queries(
         }
     }
     if active[0]
-        && let Err(e) = check_suite(client, report, &mut active)
+        && let Err(e) = check_suite(client, report, &mut active, false)
     {
         active[0] = false;
         fail_variant(report, 0, e);
@@ -3758,6 +3800,7 @@ mod tests {
     #[test]
     fn configurable_parameter_cap_has_default_and_hard_bounds() {
         let inputs = Inputs {
+            must_differ: None,
             cases: vec![],
             generated_sizes: None,
             types: None,
@@ -3868,6 +3911,7 @@ mod tests {
     #[test]
     fn sql_schema_is_strict_and_bounds_scales_and_freshness() {
         let inputs = Inputs {
+            must_differ: None,
             cases: vec![],
             generated_sizes: None,
             types: None,

@@ -1,5 +1,6 @@
 //! Fail-closed Node/Seatbelt execution. The parent owns clocks, scheduling,
 //! validation, selection, output limits, and process-group termination.
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -451,12 +452,25 @@ impl Worker {
             "check" => {
                 response["checks"].as_array().is_some_and(|xs| {
                     xs.iter().all(|v| {
-                        v.as_object().is_some_and(|m| m.len() == 5)
-                            && matches!(
-                                v["kind"].as_str(),
-                                Some("return" | "resolve" | "throw" | "reject" | "skipped")
-                            )
-                            && v["name"].is_string()
+                        v.as_object().is_some_and(|m| {
+                            ["name", "kind", "hash", "preview", "detail"]
+                                .iter()
+                                .all(|key| m.contains_key(*key))
+                                && match m.get("result_hash") {
+                                    Some(hash) => {
+                                        m.len() == 6
+                                            && valid_hash(hash)
+                                            && matches!(
+                                                v["kind"].as_str(),
+                                                Some("return" | "resolve")
+                                            )
+                                    }
+                                    None => m.len() == 5,
+                                }
+                        }) && matches!(
+                            v["kind"].as_str(),
+                            Some("return" | "resolve" | "throw" | "reject" | "skipped")
+                        ) && v["name"].is_string()
                             && valid_outcome_hash(&v["hash"])
                             && v["preview"]
                                 .as_str()
@@ -1839,6 +1853,49 @@ fn prepare_sqlite(
 #[cfg(target_os = "macos")]
 const SQLITE_BATCH_SIZE: u32 = 16;
 
+// Must-differ compares returned values only. Ordinary checks still compare
+// errors, mocks, argument mutations, and return-to-input aliasing separately.
+fn must_differ_failure(results: &[Value], pairs: &[[usize; 2]]) -> Option<String> {
+    if pairs.is_empty() {
+        return None;
+    }
+    let checks: HashMap<&str, &Value> = results
+        .iter()
+        .filter_map(|v| Some((v["name"].as_str()?, v)))
+        .collect();
+    for zone in ["UTC", "America/New_York"] {
+        for &[left, right] in pairs {
+            let [a, b] = [left, right].map(|i| format!("{zone}:explicit:{i}"));
+            let result_hash = |name: &str| checks.get(name).and_then(|v| v["result_hash"].as_str());
+            match (result_hash(&a), result_hash(&b)) {
+                (Some(a), Some(b)) if a != b => (),
+                (Some(_), Some(_)) => {
+                    return Some(format!("must_differ: {a} and {b} returned equal values"));
+                }
+                _ => {
+                    return Some(format!(
+                        "must_differ: {a} and {b} must both return or resolve successfully"
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn first_non_repeatable_check<'a>(first: &'a [Value], repeated: &'a [Value]) -> Option<&'a str> {
+    let first_difference = first
+        .iter()
+        .zip(repeated)
+        .find(|(a, b)| a["name"] != b["name"] || a["kind"] != b["kind"] || a["hash"] != b["hash"]);
+    let changed = first_difference.map(|(a, _)| a).or_else(|| {
+        first
+            .get(repeated.len())
+            .or_else(|| repeated.get(first.len()))
+    })?;
+    Some(changed["name"].as_str().unwrap_or("unknown case"))
+}
+
 fn evaluate_with<'a>(
     parsed: &'a mut ParsedManifest,
     mode: Mode,
@@ -1917,6 +1974,7 @@ fn evaluate_with<'a>(
     let original_timed_out = Arc::new(AtomicU8::new(TIMEOUT_NONE));
     let mut checks: Vec<Option<Vec<Value>>> = Vec::new();
     let mut primary_check_costs = vec![Duration::ZERO; codes.len()];
+    let must_differ = manifest.inputs.must_differ.as_deref().unwrap_or_default();
     let mut checks_exhausted_budget = false;
     let mut interpreter_startup_exhausted = false;
     for (index, code) in codes.iter().enumerate() {
@@ -1961,6 +2019,7 @@ fn evaluate_with<'a>(
         let c = backend.command(index, code, root, parsed)?;
         let mut startup_elapsed = None;
         let mut checks_started = false;
+        let mut non_repeatable_case = None;
         let evaluated = (|| {
             if Instant::now() >= deadline {
                 return Err("quick budget reached before correctness checks".to_owned());
@@ -2119,6 +2178,24 @@ fn evaluate_with<'a>(
                 .as_array()
                 .ok_or("missing correctness results")?
                 .clone();
+            if index == 0 && !original_unresolved.load(Ordering::Relaxed) {
+                let repeat_start = Instant::now();
+                let repeated = worker.request(json!({"op":"check"}), deadline);
+                let repeat_cost = repeat_start.elapsed();
+                checks_exhausted_budget |=
+                    matches!(mode, Mode::Quick) && Instant::now() >= deadline;
+                if let Some(details) = &mut report.execution {
+                    details.validation_ms += repeat_cost.as_secs_f64() * 1000.0;
+                }
+                let repeated = repeated.map_err(|reason| {
+                    format!("repeatability checks, variant original: {reason}")
+                })?;
+                let repeated = repeated["checks"]
+                    .as_array()
+                    .ok_or("missing repeatability results")?;
+                non_repeatable_case =
+                    first_non_repeatable_check(&values, repeated).map(str::to_owned);
+            }
             Ok((Some(worker), Some(values), None))
         })();
         if let Some(details) = &mut report.execution {
@@ -2154,6 +2231,23 @@ fn evaluate_with<'a>(
                     workers.push(None);
                     checks.push(None);
                     continue;
+                }
+                if index == 0 {
+                    if let Some(case) = non_repeatable_case {
+                        report.record_original_not_repeatable(&case);
+                        drop(worker);
+                        if let Some(details) = &mut report.execution {
+                            details.total_wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+                        }
+                        report.validate_runtime_sources()?;
+                        return Ok(report);
+                    }
+                    if let Some(reason) = values
+                        .as_deref()
+                        .and_then(|v| must_differ_failure(v, must_differ))
+                    {
+                        return Err(Error::invalid(format!("inputs.{reason} for the original")));
+                    }
                 }
                 workers.push(worker);
                 checks.push(values);
@@ -2265,6 +2359,13 @@ fn evaluate_with<'a>(
                 )?)
                 .expect("JSON is UTF-8"),
             ));
+            let pair_failure = must_differ_failure(results, must_differ);
+            if let Some(reason) = &pair_failure {
+                candidate
+                    .measurements
+                    .edge_cases_failed
+                    .push(reason.clone());
+            }
             let mut passed = 0;
             for (i, base) in baseline.iter().enumerate() {
                 if results.get(i) == Some(base) {
@@ -2302,16 +2403,18 @@ fn evaluate_with<'a>(
                 || results.len() != baseline.len()
             {
                 candidate.status = "failed";
-                candidate.reason = Some(
-                    if baseline.iter().zip(results).any(|(base, actual)| {
-                        base["hash"]["arguments"] != actual["hash"]["arguments"]
-                    }) {
-                        "mutates its arguments differently"
-                    } else {
-                        "output/error/mock-call mismatch (including aliasing)"
-                    }
-                    .to_owned(),
-                );
+                candidate.reason = pair_failure.or_else(|| {
+                    Some(
+                        if baseline.iter().zip(results).any(|(base, actual)| {
+                            base["hash"]["arguments"] != actual["hash"]["arguments"]
+                        }) {
+                            "mutates its arguments differently"
+                        } else {
+                            "output/error/mock-call mismatch (including aliasing)"
+                        }
+                        .to_owned(),
+                    )
+                });
                 workers[index] = None;
             } else {
                 candidate.status = "passed";
@@ -2359,10 +2462,7 @@ fn evaluate_with<'a>(
     let mut native_samples = parent_samples
         .as_ref()
         .map(|_| vec![vec![Vec::<BatchMeasurement>::new(); size_count]; count]);
-    let max_rounds = match mode {
-        Mode::Quick => 3,
-        Mode::Precise => selection::MAX_PRECISE_ROUNDS,
-    };
+    let max_rounds = selection::maximum_samples(mode);
     let calibration_rounds = if matches!(mode, Mode::Quick) { 3 } else { 28 };
     let mut stopped_by_bounds = false;
     let mut iterations: Vec<usize> = sizes
@@ -2446,6 +2546,7 @@ fn evaluate_with<'a>(
         None
     };
     let mut sampling_location = String::new();
+    let mut projected_round = Duration::ZERO;
     // A shared count starts at the baseline target; the fastest body's work
     // floor can raise it within the slowest wall and input-memory caps.
     // Warm and measured calls all have fresh arguments and checked outcomes.
@@ -2462,6 +2563,7 @@ fn evaluate_with<'a>(
             break;
         }
         let round_start = Instant::now();
+        let estimate_round = round == 1 && matches!(mode, Mode::Precise);
         let mut stable = true;
         let active: Vec<usize> = (0..count).filter(|i| workers[*i].is_some()).collect();
         if active.is_empty() {
@@ -2475,6 +2577,8 @@ fn evaluate_with<'a>(
             if let Some(batch) = workload_batch {
                 iterations[size_index] = batch.iterations(iterations[size_index]);
             }
+            let size_start = estimate_round.then(Instant::now);
+            let calls = iterations[size_index];
             let mut fastest_us = f64::INFINITY;
             let mut slowest_wall = 0.0_f64;
             sampling_location = format!(
@@ -2648,6 +2752,26 @@ fn evaluate_with<'a>(
                     wall_cap,
                 );
             }
+            if let Some(size_start) = size_start {
+                let final_calls = workload_batch.map_or(iterations[size_index], |batch| {
+                    batch.iterations(iterations[size_index])
+                });
+                projected_round += size_start
+                    .elapsed()
+                    .mul_f64(final_calls as f64 / calls as f64);
+            }
+        }
+        if estimate_round
+            && workers[0].is_some()
+            && report.record_runtime_estimate(start.elapsed() + validation_reserve, projected_round)
+        {
+            drop(workers);
+            drop(reference_worker);
+            let details = report.execution.as_mut().unwrap();
+            details.total_wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+            details.calibrated_iterations_per_size = iterations;
+            report.validate_runtime_sources()?;
+            return Ok(report);
         }
         previous_round = round_start.elapsed();
         let decided = cache.sampling_decided(
@@ -2703,11 +2827,7 @@ fn evaluate_with<'a>(
         let result = (|| -> Result<crate::report::CacheConfirmation, (usize, String)> {
             let size_index = size_count - 1;
             let mut fresh = [Vec::new(), Vec::new()];
-            let rounds = 2 + if matches!(mode, Mode::Quick) {
-                3
-            } else {
-                selection::MAX_PRECISE_ROUNDS
-            };
+            let rounds = 2 + selection::maximum_samples(mode);
             let planned_rounds = 2 + if matches!(mode, Mode::Quick) { 3 } else { 28 };
             let mut previous_pair = Duration::ZERO;
             let mut confirmation_budget = false;
@@ -2720,7 +2840,8 @@ fn evaluate_with<'a>(
                     break;
                 }
                 let pair_start = Instant::now();
-                let batch = 100_000 + index * (selection::MAX_PRECISE_ROUNDS + 2) + round;
+                let batch =
+                    100_000 + index * (selection::maximum_samples(Mode::Precise) + 2) + round;
                 let mut pair_times = [0.0_f64; 2];
                 let mut slowest_wall = 0.0_f64;
                 let expected=workers[0].as_mut().unwrap().request(json!({"op":"oracle","index":size_index,"batch":batch,"count":iterations[size_index]}),deadline).map_err(|e|(0,e))?["hashes"].as_array().unwrap().clone();

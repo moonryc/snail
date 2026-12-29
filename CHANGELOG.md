@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Project the full precise sampling plan after calibration and retain the original
+  before measured rounds when that estimate exceeds 10 minutes.
+- Report the existing maximum of 128 fresh samples per size in precise mode.
+- Check `inputs.must_differ` pairs in TS/JS and Python; reject invalid original
+  pairs and fail candidates that return equal values.
+- Repeat original correctness checks before sampling and name the first differing
+  case when a run is not repeatable.
+
 ## 1.8.0
 
 Clearer slow-baseline handling. When the original is too slow for the per-request limit, snail now says so and explains the fix, and the limit can be raised with `limits.request_timeout_ms`.

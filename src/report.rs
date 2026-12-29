@@ -1,6 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use serde::Serialize;
 
@@ -21,6 +22,9 @@ pub struct Report<'a> {
     pub exploratory: bool,
     pub quick_budget_reached: bool,
     pub total_wall_ms: f64,
+    pub max_samples_per_size: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_run_estimate: Option<PreRunEstimate>,
     pub decision: Decision,
     pub verdict_basis: Option<&'static str>,
     pub verdict_note: Option<&'static str>,
@@ -37,6 +41,15 @@ pub struct Report<'a> {
     pub packages: crate::packages::Provenance,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub postgres: Option<crate::sql::SqlDetails>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PreRunEstimate {
+    pub setup_ms: f64,
+    pub round_ms: f64,
+    pub max_rounds: usize,
+    pub estimated_ms: f64,
+    pub limit_ms: u64,
 }
 
 #[derive(Serialize)]
@@ -300,6 +313,53 @@ impl<'a> Report<'a> {
         Some(format!("snail: {}: {guidance}", self.decision.reason))
     }
 
+    /// Project the full sample plan, before adaptive stopping or the wall cap.
+    pub(crate) fn record_runtime_estimate(&mut self, setup: Duration, round: Duration) -> bool {
+        const LIMIT_MS: u64 = 600_000;
+        let max_rounds = self.max_samples_per_size;
+        let estimate = setup + round * max_rounds as u32;
+        self.pre_run_estimate = Some(PreRunEstimate {
+            setup_ms: setup.as_secs_f64() * 1000.0,
+            round_ms: round.as_secs_f64() * 1000.0,
+            max_rounds,
+            estimated_ms: estimate.as_secs_f64() * 1000.0,
+            limit_ms: LIMIT_MS,
+        });
+        if !matches!(self.mode, Mode::Precise) || estimate <= Duration::from_millis(LIMIT_MS) {
+            return false;
+        }
+        let reason = "estimated_runtime_exceeded";
+        self.decision = Decision::original(reason);
+        self.decision.guidance = Some(format!(
+            "estimated full sampling plan {:.1} s exceeds 600 s; use --mode quick, fewer or smaller sizes, or fewer cases",
+            estimate.as_secs_f64(),
+        ));
+        self.original_measurements.sampling_status = Some(reason.to_owned());
+        self.mark_not_sampled(reason);
+        true
+    }
+
+    pub(crate) fn record_original_not_repeatable(&mut self, case: &str) {
+        let reason = "original_not_repeatable";
+        let guidance = format!(
+            "first differing case {case}; make the original deterministic (seed random data or pass time explicitly)"
+        );
+        self.decision = Decision::original(reason);
+        self.decision.guidance = Some(guidance.clone());
+        self.original_measurements.edge_cases_failed.push(guidance);
+        self.original_measurements.sampling_status = Some(reason.to_owned());
+        self.mark_not_sampled(reason);
+    }
+
+    fn mark_not_sampled(&mut self, reason: &str) {
+        for candidate in &mut self.candidates {
+            if matches!(candidate.status, "not evaluated" | "passed") {
+                candidate.reason = Some(reason.to_owned());
+                candidate.not_selected_reason = candidate.reason.clone();
+            }
+        }
+    }
+
     pub fn budget_reached(parsed: &'a ParsedManifest, mode: Mode, context: &str) -> Self {
         let mut report = Self::step1(parsed, mode);
         report.quick_budget_reached = true;
@@ -319,6 +379,8 @@ impl<'a> Report<'a> {
             exploratory: matches!(mode, Mode::Quick),
             quick_budget_reached: false,
             total_wall_ms: 0.0,
+            max_samples_per_size: crate::selection::maximum_samples(mode),
+            pre_run_estimate: None,
             decision: Decision::original(if parsed.manifest.candidates.is_empty() {
                 "no_candidates"
             } else {

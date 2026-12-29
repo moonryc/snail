@@ -181,7 +181,7 @@ impl Session {
                     || entry
                         .samples
                         .iter()
-                        .any(|n| *n < 3 || *n > selection::MAX_PRECISE_ROUNDS)
+                        .any(|n| *n < 3 || *n > selection::maximum_samples(Mode::Precise))
                     || entry.samples.last().copied().unwrap_or(0) < selection::minimum_samples(mode)
                     || entry.timings.iter().any(|t| {
                         !t.median_us.is_finite()

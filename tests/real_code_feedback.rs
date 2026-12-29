@@ -324,7 +324,7 @@ fn explicit_marker_overrides_default_and_false_disables_scaling() {
 
 #[test]
 fn incomplete_baseline_always_has_calibration_or_timing_context() {
-    for (limit, phase) in [(1, "calibration"), (5, "timing")] {
+    for (limit, phase) in [(2, "calibration"), (6, "timing")] {
         let code = format!(
             "let n=0; function f(xs) {{ if(xs.length===100000 && ++n>{limit}) while(true) {{}} return xs.length; }}"
         );
@@ -353,8 +353,8 @@ fn incomplete_baseline_always_has_calibration_or_timing_context() {
 
 #[test]
 fn post_timing_timeout_keeps_its_exact_size_and_case() {
-    // One initial size check, then oracle+sample in each of five rounds.
-    let code = "let n=0; function f(xs) { if(xs.length===100000 && ++n>11) while(true) {} return xs.length; }";
+    // Two preflight size checks, then oracle+sample in each of five rounds.
+    let code = "let n=0; function f(xs) { if(xs.length===100000 && ++n>12) while(true) {} return xs.length; }";
     let report = run(
         code,
         code,

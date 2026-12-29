@@ -13,6 +13,7 @@
       "enum": [
         "ts",
         "js",
+        "python",
         "sql"
       ]
     },
@@ -51,6 +52,14 @@
           "type": "null"
         }
       ]
+    },
+    "python": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "interpreter": { "type": "string", "minLength": 1 }
+      },
+      "required": ["interpreter"]
     },
     "original": {
       "type": "object",
@@ -257,6 +266,17 @@
             "required": [
               "args"
             ]
+          }
+        },
+        "must_differ": {
+          "description": "Pairs of distinct zero-based indexes into explicit inputs.cases; each pair must produce different original results. Not supported for SQL or SQLite.",
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "integer", "minimum": 0 }
           }
         },
         "generated_sizes": {
@@ -563,6 +583,24 @@
   ],
   "allOf": [
     {
+      "if": { "properties": { "language": { "const": "python" } } },
+      "then": {
+        "required": ["python"],
+        "properties": {
+          "python": { "type": "object" },
+          "original": {
+            "required": ["entry"],
+            "properties": { "entry": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" } }
+          },
+          "runtime": { "properties": { "node": { "type": "null" }, "postgres": { "type": "null" } } },
+          "mocks": { "maxItems": 0 },
+          "imports": { "maxProperties": 0 },
+          "link_readonly": { "maxItems": 0 }
+        }
+      },
+      "else": { "properties": { "python": { "type": "null" } } }
+    },
+    {
       "if": {
         "properties": {
           "language": {
@@ -644,6 +682,7 @@
           },
           "inputs": {
             "properties": {
+              "must_differ": false,
               "types": {
                 "type": "null"
               },

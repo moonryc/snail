@@ -238,12 +238,28 @@ invocation/thenable-detection/clock overhead.
   complete earlier rounds, discarding a partial round rather than marking its
   unvisited variants failed. Fewer than three samples cannot select a winner.
   Slow stdin/storage/host scheduling prevents a hard real-time CLI guarantee.
+  The precise full-plan estimate does not replace or extend this quick budget.
 - **Precise**: adaptive **8–128** measured rounds, target relative median-interval
   width ≤5%, clear gain bounds, or a wall/sample cap. Order-statistic/sign-test ranges have at least
   **95% fixed-n IID** coverage; the actual level for the chosen rank/count is
   reported, not clipped to 0.95. Fewer than 8 fresh samples cannot win in precise.
   Partial sets at a wall cap retain their actual level. Adaptive stopping and dependent real
   runtimes make these descriptive ranges, **not sequential/significance proofs**.
+  After short checked calibration and before measured rounds, snail projects
+  the full 128-round plan using observed wall time, calibrated calls, measured
+  sizes and active variants, plus setup and a final-check allowance. Real
+  workload batches include every case. A projection over 10 minutes retains
+  the original without measured samples for that input set. This is a
+  conservative planning check, not a new deadline; existing wall/request
+  limits may stop a run first. Cache-only runs skip primary calibration;
+  separately bounded fresh cache confirmation remains required for a winner.
+
+Before sampling, the original repeats its correctness checks on the same
+inputs and in the same context. The first mismatching fingerprint (including
+outcome type, arguments and mock effects where relevant) retains the original
+as `original_not_repeatable`. This is a finite check, not a guarantee of
+purity. Existing cross-timezone and Python cross-hash-seed checks are unchanged;
+PostgreSQL's ordering policy still ignores permitted peer/row reorderings.
 
 Selector: largest-size gain **≥10% AND ≥1 µs**, or stricter manifest floors.
 A smaller-size regression disqualifies only if **>5% AND

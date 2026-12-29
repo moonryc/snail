@@ -94,9 +94,23 @@ pub enum Source {
 #[serde(deny_unknown_fields)]
 pub struct Inputs {
     pub cases: Vec<TestCase>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_must_differ",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub must_differ: Option<Vec<[usize; 2]>>,
     pub generated_sizes: Option<Vec<u64>>,
     pub types: Option<Vec<TypeDescription>>,
     pub seed: Option<u32>,
+}
+
+fn deserialize_must_differ<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<[usize; 2]>>, D::Error> {
+    Vec::deserialize(deserializer)
+        .map(Some)
+        .map_err(|e| serde::de::Error::custom(format!("inputs.must_differ: {e}")))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -359,6 +373,13 @@ pub fn parse(input: &[u8]) -> Result<ParsedManifest, Error> {
 
 pub fn parse_with_base(input: &[u8], base: &std::path::Path) -> Result<ParsedManifest, Error> {
     let mut value = crate::json_input::parse(input)?;
+    if matches!(value["language"].as_str(), Some("sql" | "sqlite"))
+        && value["inputs"].get("must_differ").is_some()
+    {
+        return Err(Error::invalid(
+            "inputs.must_differ is not supported for SQL or SQLite",
+        ));
+    }
     // Validate typed SQLite inputs and refused fields before code files are
     // resolved, so SQLite never enters a JS or PostgreSQL source path.
     if value["language"] == "sqlite" {
@@ -603,6 +624,28 @@ impl Manifest {
         }
     }
     pub fn validate(&self) -> Result<(), Error> {
+        if let Some(pairs) = &self.inputs.must_differ {
+            if matches!(self.language.as_str(), "sql" | "sqlite") {
+                return Err(Error::invalid(
+                    "inputs.must_differ is not supported for SQL or SQLite",
+                ));
+            }
+            if pairs.len() > 128 {
+                return Err(Error::invalid(
+                    "inputs.must_differ accepts at most 128 pairs",
+                ));
+            }
+            for [left, right] in pairs {
+                if left == right
+                    || *left >= self.inputs.cases.len()
+                    || *right >= self.inputs.cases.len()
+                {
+                    return Err(Error::invalid(
+                        "inputs.must_differ pairs require distinct valid explicit-case indexes",
+                    ));
+                }
+            }
+        }
         crate::workload::validate(&self.workload)?;
         validate_limits(self.limits.as_ref(), &self.language)?;
         if self.sqlite.is_some() != (self.language == "sqlite") {

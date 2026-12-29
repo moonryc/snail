@@ -36,6 +36,18 @@ in a successful report with original retention if needed.
   identifies a round/check wall cap. `total_wall_ms` includes CLI startup,
   parsing, checks, evaluation and cache work up to report serialization (the
   external process wall also includes atomic report/output/cleanup).
+- `max_samples_per_size`: maximum fresh measured samples per variant and size
+  in the primary run (128 precise, 3 quick); also the maximum fresh pairs in
+  each cache confirmation. Warmups and imported historical samples do not
+  count against this cap.
+- `pre_run_estimate` (precise only, after complete primary calibration):
+  `{setup_ms, round_ms, max_rounds, estimated_ms, limit_ms}`. Setup is elapsed
+  setup/check/calibration time plus an allowance for final checks; the estimated
+  round wall sums calibrated batches across sizes and active variants, including
+  the oracle. `estimated_ms = setup_ms + max_rounds * round_ms`; this projects
+  the full plan, not its wall-capped or adaptively stopped duration. Not present
+  if calibration did not finish or all primary timings were imported. Named
+  workload input sets report their respective projections under `input_sets`.
 - Each measurements object has `check_digest` (SHA-256 of completed check
   fingerprints, never a correctness certificate) and `from_cache`; its `sampling_status` explicitly
   says `from cache` when precise timing summaries were reused. Correctness
@@ -43,7 +55,13 @@ in a successful report with original retention if needed.
 - `decision`: winner candidate ID or `original`; stable reason. Measured winner:
   `gain_thresholds_met_at_largest_size`; other TS/JS reasons: `no_candidates`,
   `no_qualifying_candidate`, `baseline_execution_failed`, `baseline_timeout`,
-  `baseline_timing_incomplete: <reason>`. Baseline failure retains original but does not
+  `baseline_timing_incomplete: <reason>`. `original_not_repeatable` names the
+  first differing check when the same original sees the same inputs again;
+  `estimated_runtime_exceeded` gives the precise full-plan estimate above 600 s
+  and suggests quick mode or smaller inputs. Both retain original (exit 0) and
+  include `decision.guidance`, also printed on stderr. A violated original
+  `inputs.must_differ` pair is instead a manifest error (exit 3, no report).
+  Baseline failure retains original but does not
   certify it. `baseline_timeout` means a request to the original (correctness
   pass, calibration, timing or post-timing checks) exceeded the per-request
   timeout, or its worker was killed by the CPU-time limit; only then does

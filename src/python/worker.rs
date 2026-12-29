@@ -1,6 +1,6 @@
 //! Rust-owned worker framing and clocks. Python receives submitted declarations
 //! and fresh builtin data, never this protocol or a driver frame.
-use super::canonical::{CheckPhase, Hashes, Prepared, Retained};
+use super::canonical::{CheckPhase, Hashes, Prepared, Retained, result_hash};
 use super::input_policy::{Coverage, Generation, Policy};
 use super::inputs::{Budget, Literal};
 use super::isolation::{Inventory, install};
@@ -11,6 +11,7 @@ use crate::manifest::Inputs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -62,6 +63,7 @@ struct Driver {
     native: Native,
     policy: Policy,
     cases: Vec<Vec<Literal>>,
+    result_cases: HashSet<usize>,
     sizes: Vec<u32>,
     workload: bool,
     batch: Option<Batch>,
@@ -121,6 +123,13 @@ impl Driver {
             native,
             policy,
             cases,
+            result_cases: plan
+                .inputs
+                .must_differ
+                .unwrap_or_default()
+                .into_iter()
+                .flatten()
+                .collect(),
             sizes: plan.sizes,
             workload: plan.workload,
             batch: None,
@@ -153,6 +162,9 @@ impl Driver {
     }
     fn run(&mut self, prepared: Prepared) -> Result<Run, Error> {
         let invocation = self.invoke(&prepared)?;
+        self.finish_run(prepared, invocation)
+    }
+    fn finish_run(&mut self, prepared: Prepared, invocation: Invocation) -> Result<Run, Error> {
         let ns = invocation.elapsed_ns;
         let guards_ns = invocation.guards_ns;
         let kind = if invocation.exception.is_some() {
@@ -229,11 +241,23 @@ impl Driver {
         name: String,
         args: Vec<Literal>,
         phase: &mut CheckPhase,
+        hash_result: bool,
     ) -> Result<Value, Error> {
         let prepared = self.prepare(args)?;
-        let run = self.run(prepared)?;
+        let invocation = self.invoke(&prepared)?;
+        let result = if hash_result && invocation.exception.is_none() {
+            Some(result_hash(&invocation.value))
+        } else {
+            None
+        };
+        let run = self.finish_run(prepared, invocation)?;
         phase.retain(run.retained);
-        Ok(json!({"name":name,"kind":run.kind,"hash":run.hash,"preview":run.kind,"detail":null}))
+        let mut row =
+            json!({"name":name,"kind":run.kind,"hash":run.hash,"preview":run.kind,"detail":null});
+        if let Some(hash) = result {
+            row["result_hash"] = Value::String(hash?);
+        }
+        Ok(row)
     }
     fn coverage_name(index: usize, coverage: &Coverage) -> String {
         let (kind, detail) = match coverage {
@@ -254,7 +278,12 @@ impl Driver {
             for index in 0..self.cases.len() {
                 let args = self.cases[index].clone();
                 Self::charge(&args, &mut budget)?;
-                checks.push(self.checked(format!("{zone}:explicit:{index}"), args, &mut phase)?);
+                checks.push(self.checked(
+                    format!("{zone}:explicit:{index}"),
+                    args,
+                    &mut phase,
+                    self.result_cases.contains(&index),
+                )?);
             }
             if !self.workload && !self.policy.types().is_empty() {
                 for index in 0..33 {
@@ -269,7 +298,12 @@ impl Driver {
                         },
                         &mut budget,
                     )?;
-                    checks.push(self.checked(format!("{zone}:edge:{index}"), args, &mut phase)?);
+                    checks.push(self.checked(
+                        format!("{zone}:edge:{index}"),
+                        args,
+                        &mut phase,
+                        false,
+                    )?);
                 }
                 for index in 0..16 {
                     let args = self.policy.seeded(index, &mut budget)?;
@@ -277,6 +311,7 @@ impl Driver {
                         format!("{zone}:seeded:{index}"),
                         args,
                         &mut phase,
+                        false,
                     )?);
                 }
                 for index in 0..self.policy.coverage.len() {
@@ -292,7 +327,7 @@ impl Driver {
                         },
                         &mut budget,
                     )?;
-                    checks.push(self.checked(format!("{zone}:{name}"), args, &mut phase)?);
+                    checks.push(self.checked(format!("{zone}:{name}"), args, &mut phase, false)?);
                 }
             }
             std::mem::take(&mut phase).finish(&self.native)?;
@@ -300,7 +335,12 @@ impl Driver {
         self.native.timezone("UTC")?;
         for index in 0..self.sizes.len() {
             let args = self.batch_args(index, 0, 0, &mut budget)?;
-            checks.push(self.checked(format!("size:{}", self.sizes[index]), args, &mut phase)?);
+            checks.push(self.checked(
+                format!("size:{}", self.sizes[index]),
+                args,
+                &mut phase,
+                false,
+            )?);
         }
         phase.finish(&self.native)?;
         Ok(

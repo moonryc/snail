@@ -622,6 +622,11 @@ function outcome(run) {
   const value={result,arguments:args,calls:arraySlice(run.calls)};current=null;return value;
 }
 function outcomeHash(value) {return {outcome:digest([value.result,value.calls]),arguments:value.arguments};}
+function resultHash(value) {
+  // Number identities from the returned graph only, not from the arguments.
+  const graph={ids:new WeakMapCtor(),next:0,visited:new SetCtor()};
+  return digest(canonical(value,new SetCtor(),graph));
+}
 let diagnosticName=null, diagnosticLeaves=[];
 function readable(t) {
   if(t[0]==='string:utf16le') return stringify(bufferString(bufferFrom(t[1],'hex'),'utf16le'));
@@ -700,9 +705,25 @@ async function check() {
     if(typeof fn !== 'function') throw new E('entry must be a function');
     const checks=[];
     const zones=['UTC','America/New_York'];
+    let resultCases=null;
+    if(!diagnosticName && plan.inputs.must_differ?.length) {
+      resultCases=new SetCtor();
+      for(const pair of plan.inputs.must_differ) {
+        setAdd(resultCases,pair[0]);setAdd(resultCases,pair[1]);
+      }
+    }
     for(let zone=0;zone<zones.length;zone++) {
       const tz=zones[zone];environment.TZ=tz;
-      for(let i=0;i<plan.inputs.cases.length;i++) {const c=plan.inputs.cases[i];progress(`${tz}:explicit:${i}`);push(checks,checked(`${tz}:explicit:${i}`,await diagnosticInvoke(c.args)));}
+      for(let i=0;i<plan.inputs.cases.length;i++) {
+        const name=`${tz}:explicit:${i}`;
+        progress(name);
+        const run=await diagnosticInvoke(plan.inputs.cases[i].args);
+        const row=checked(name,run);
+        if(resultCases && setHas(resultCases,i) && (row.kind==='return' || row.kind==='resolve')) {
+          row.result_hash=resultHash(run.value);
+        }
+        push(checks,row);
+      }
       if(!plan.workload && types.length) for(let i=0;i<33;i++) {progress(`${tz}:edge:${i}`);push(checks,checked(`${tz}:edge:${i}`,await diagnosticInvoke(generatedArgs(i,12,true))));}
       if(!plan.workload && types.length) for(let i=0;i<16;i++) {progress(`${tz}:seeded:${i}`);push(checks,checked(`${tz}:seeded:${i}`,await diagnosticInvoke(generatedArgs(random(i)%10000,1+random(i+16)%16,false,false,null,i))));}
       for(let i=0;!plan.workload && i<coveragePlans.length;i++) {

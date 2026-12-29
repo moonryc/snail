@@ -71,6 +71,7 @@ fn success_mode(url: &str, m: &Value, mode: &str) -> Value {
 fn completed_winner(url: &str, m: &Value, id: &str) -> Value {
     let report = success_mode(url, m, "precise");
     assert_eq!(report["quick_budget_reached"], false, "{report}");
+    assert!(report["pre_run_estimate"].is_object(), "{report}");
     assert_eq!(report["decision"]["winner"], id, "{report}");
     let candidate = report["candidates"]
         .as_array()

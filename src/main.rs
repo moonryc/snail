@@ -317,7 +317,9 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
         && (std::time::Instant::now() >= context.deadline(cli.mode) || report.quick_budget_reached)
     {
         report.quick_budget_reached = true;
-        if !report.original_measurements.post_timing_checks_passed {
+        if !report.original_measurements.post_timing_checks_passed
+            && report.decision.reason != "original_not_repeatable"
+        {
             report.decision = snail::selection::Decision::original(
                 "quick budget reached: correctness checks incomplete; original retained",
             );
