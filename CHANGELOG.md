@@ -2,13 +2,17 @@
 
 ## Unreleased
 
-- Project the full precise sampling plan after calibration and retain the original
-  before measured rounds when that estimate exceeds 10 minutes.
+- Project precise sampling after calibration. Retain the original before measured
+  rounds if even the minimum sample plan is estimated to exceed 10 minutes;
+  report the 128-round projection as information.
 - Report the existing maximum of 128 fresh samples per size in precise mode.
 - Check `inputs.must_differ` pairs in TS/JS and Python; reject invalid original
   pairs and fail candidates that return equal values.
-- Repeat original correctness checks before sampling and name the first differing
-  case when a run is not repeatable.
+- Replay original correctness checks before sampling and name the first differing
+  case. Keep the worker replay and oracle off timed workers so they start with
+  the same check history.
+- Do not select exact copies of the original or recognized comment-only copies
+  in TS/JS.
 
 ## 1.8.0
 

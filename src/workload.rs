@@ -111,6 +111,7 @@ impl InputSetReport {
                 .enumerate()
                 .map(|(index, c)| {
                     let passed = matches!(c.status, "passed" | "winner")
+                        && c.selection_ineligible_reason.is_none()
                         && c.measurements.post_timing_checks_passed
                         && report.original_measurements.post_timing_checks_passed;
                     let qualifies =
@@ -331,7 +332,9 @@ pub fn evaluate_cached<'a>(
                 same_context && same_code && sets[1..].iter().all(|s| s.candidates[i].qualified);
             c.workload_qualified = Some(real_qualified);
             if !real_qualified && matches!(c.status, "passed" | "winner") {
-                c.not_selected_reason = Some(if !same_context {
+                c.not_selected_reason = Some(if let Some(reason) = c.selection_ineligible_reason {
+                    reason.to_owned()
+                } else if !same_context {
                     "input context changed between sets".to_owned()
                 } else if !same_code {
                     "candidate code changed between input sets".to_owned()
@@ -438,6 +441,9 @@ mod tests {
         let first = capture(&report);
         assert!(first.candidates[0].qualified);
         assert!(first.same_context(&capture(&report)));
+        report.candidates[0].selection_ineligible_reason = Some("identical to original");
+        assert!(!capture(&report).candidates[0].qualified);
+        assert_eq!(report.candidates[0].status, "passed");
         report.python = Some(serde_json::json!({"runtime":"second"}));
         assert!(!first.same_context(&capture(&report)));
     }

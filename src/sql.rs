@@ -2591,6 +2591,7 @@ pub fn evaluate_cached<'a>(
             c.not_selected_reason = Some(
                 c.reason
                     .clone()
+                    .or_else(|| c.selection_ineligible_reason.map(str::to_owned))
                     .unwrap_or_else(|| report.decision.reason.clone()),
             );
             if c.status.starts_with("not evaluated") {
@@ -2623,6 +2624,28 @@ fn fail_variant(report: &mut Report<'_>, index: usize, reason: String) {
     }
 }
 
+fn projected_primary_round(
+    calibration_walls: &[(Duration, Vec<Duration>)],
+    iterations: &[usize],
+    active: &[bool],
+    cache_hit: impl Fn(usize) -> bool,
+) -> Duration {
+    // The oracle always runs, but cached timings (including the original's)
+    // don't require a timed batch. Use final survival across all scales: a
+    // late failure must not be extrapolated from earlier successful calls.
+    calibration_walls.iter().zip(iterations).fold(
+        Duration::ZERO,
+        |sum, ((oracle, variants), count)| {
+            let per_call = variants
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| active[*i] && !cache_hit(*i))
+                .fold(*oracle, |wall, (_, variant)| wall.saturating_add(*variant));
+            sum.saturating_add(per_call.saturating_mul(*count as u32))
+        },
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_queries(
     client: &mut Client,
@@ -2642,6 +2665,12 @@ fn evaluate_queries(
         .iter()
         .map(|p| p.pg_type(0).unwrap())
         .collect();
+    for (candidate, code) in report.candidates.iter_mut().zip(&codes[1..]) {
+        if *code == codes[0] && candidate.parameter_binding.is_none() {
+            candidate.selection_ineligible_reason =
+                Some("not selected: query text and parameter binding are identical to original");
+        }
+    }
     let mut statements = Vec::new();
     for (i, code) in codes.iter().enumerate() {
         let remaining = deadline
@@ -2780,7 +2809,7 @@ fn evaluate_queries(
     let check_suite = |client: &mut Client,
                        report: &mut Report<'_>,
                        active: &mut Vec<bool>,
-                       repeat_original: bool|
+                       replay: Option<&Prepared>|
      -> SqlResult<bool> {
         if !active[0] {
             return Err("baseline prepare failed".into());
@@ -2799,16 +2828,8 @@ fn evaluate_queries(
             )?
             .0;
             let base = base_output.fingerprint(&ordering);
-            if repeat_original {
-                let repeated = run_call(
-                    client,
-                    statements[0].as_ref().unwrap(),
-                    args,
-                    pg,
-                    tables,
-                    deadline,
-                )?
-                .0;
+            if let Some(replay) = replay {
+                let repeated = run_call(client, replay, args, pg, tables, deadline)?.0;
                 if repeated.fingerprint(&ordering) != base {
                     report.record_original_not_repeatable(&format!(
                         "SQL correctness case {case_index}"
@@ -2862,8 +2883,30 @@ fn evaluate_queries(
         }
         Ok(true)
     };
+    // Use a disposable statement so repeatability calls don't accrue on the
+    // measured original's prepared-plan history. Keep the same checked SQL,
+    // connection, binding, transaction guards and wall budget.
     let validation_start = Instant::now();
-    match check_suite(client, report, &mut active, true) {
+    let initial_checks = (|| -> SqlResult<bool> {
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        if remaining == 0 {
+            return Err("SQL wall budget exhausted before repeatability prepare".into());
+        }
+        client
+            .batch_execute(&format!(
+                "SET statement_timeout='{}ms'",
+                remaining.min(2000)
+            ))
+            .map_err(pg_error)?;
+        let replay = Prepared {
+            inner: client.prepare_typed(codes[0], &types).map_err(pg_error)?,
+            packed: false,
+        };
+        check_suite(client, report, &mut active, Some(&replay))
+    })();
+    match initial_checks {
         Ok(true) => (),
         Ok(false) => return Ok(()),
         Err(e) => {
@@ -2889,7 +2932,7 @@ fn evaluate_queries(
     let mut iterations = vec![1usize; pg.scales.len()];
     let mut samples = vec![vec![Vec::new(); pg.scales.len()]; codes.len()];
     let mut batch = 1u64;
-    let mut projected_per_call = vec![Duration::ZERO; pg.scales.len()];
+    let mut calibration_walls = Vec::with_capacity(pg.scales.len());
     // Warm up every variant and calibrate on the original. Every calibration
     // output is checked too; oracle fingerprints are computed outside timers.
     let all_cached = active.iter().enumerate().all(|(i, a)| !*a || cache.hit(i));
@@ -2919,6 +2962,8 @@ fn evaluate_queries(
                 return Ok(());
             }
         };
+        let oracle_wall = calibration_start.elapsed();
+        let original_start = Instant::now();
         let (out, time) = match run_call(
             client,
             statements[0].as_ref().unwrap(),
@@ -2935,6 +2980,7 @@ fn evaluate_queries(
             }
         };
         let base = out.fingerprint(&ordering);
+        let original_wall = original_start.elapsed();
         if base != expected {
             report.record_original_not_repeatable(&format!(
                 "SQL calibration size {}",
@@ -2961,7 +3007,8 @@ fn evaluate_queries(
         };
         *count = ((target / time.max(1.)).ceil().clamp(1., 64.) as usize).min(wall_cap);
         measurements(report, 0).timed_calls_checked += 1;
-        let mut projected = calibration_start.elapsed();
+        let mut variant_walls = vec![Duration::ZERO; codes.len()];
+        variant_walls[0] = original_wall;
         for i in 1..codes.len() {
             if active[i] {
                 let variant_start = Instant::now();
@@ -2992,12 +3039,12 @@ fn evaluate_queries(
                         fail_variant(report, i, e);
                     }
                 }
-                if active[i] && !cache.hit(i) {
-                    projected += variant_start.elapsed();
+                if active[i] {
+                    variant_walls[i] = variant_start.elapsed();
                 }
             }
         }
-        projected_per_call[scale] = projected;
+        calibration_walls.push((oracle_wall, variant_walls));
     }
     if parsed.active_workload {
         let batch = crate::workload::Batch::new(&parsed.manifest.inputs.cases);
@@ -3010,16 +3057,9 @@ fn evaluate_queries(
         .as_mut()
         .unwrap()
         .calibrated_iterations_per_size = iterations.clone();
-    if matches!(mode, Mode::Precise)
-        && !all_cached
-        && projected_per_call.iter().all(|wall| !wall.is_zero())
-    {
-        let projected_round = projected_per_call
-            .iter()
-            .zip(&iterations)
-            .fold(Duration::ZERO, |sum, (per_call, count)| {
-                sum.saturating_add(per_call.saturating_mul(*count as u32))
-            });
+    if matches!(mode, Mode::Precise) && !all_cached && calibration_walls.len() == iterations.len() {
+        let projected_round =
+            projected_primary_round(&calibration_walls, &iterations, &active, |i| cache.hit(i));
         if report.record_runtime_estimate(
             start.elapsed().saturating_add(validation_duration),
             projected_round,
@@ -3156,6 +3196,12 @@ fn evaluate_queries(
     // Confirm imported comparisons before repeating all checks on the same DB.
     let sizes = pg.scales.iter().map(|s| s.size).collect::<Vec<_>>();
     for index in cache.confirmation_order(&active, &samples, &sizes, parsed.manifest.thresholds) {
+        if report.candidates[index - 1]
+            .selection_ineligible_reason
+            .is_some()
+        {
+            continue;
+        }
         if Instant::now() >= sampling_deadline {
             capped = true;
             break;
@@ -3264,7 +3310,7 @@ fn evaluate_queries(
         }
     }
     if active[0]
-        && let Err(e) = check_suite(client, report, &mut active, false)
+        && let Err(e) = check_suite(client, report, &mut active, None)
     {
         active[0] = false;
         fail_variant(report, 0, e);
@@ -3320,7 +3366,9 @@ fn evaluate_queries(
         .enumerate()
         .map(|(i, c)| Evaluation {
             id: c.id.into(),
-            passed: active[i + 1] && c.measurements.timings_per_size.len() == pg.scales.len(),
+            passed: active[i + 1]
+                && c.selection_ineligible_reason.is_none()
+                && c.measurements.timings_per_size.len() == pg.scales.len(),
             timings: c.measurements.timings_per_size.clone(),
         })
         .collect();
@@ -3345,6 +3393,9 @@ fn evaluate_queries(
     }
     for (offset, (c, e)) in report.candidates.iter_mut().zip(&evaluations).enumerate() {
         c.not_selected_reason = c.reason.clone().or_else(|| {
+            if let Some(reason) = c.selection_ineligible_reason {
+                return Some(reason.into());
+            }
             if capped
                 && (e.timings.len() != pg.scales.len()
                     || report.original_measurements.timings_per_size.len() != pg.scales.len())
@@ -3403,6 +3454,26 @@ fn evaluate_queries(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn runtime_estimate_counts_only_sql_oracle_and_sampled_survivors() {
+        let ms = super::Duration::from_millis;
+        // Slot 3 succeeded at the first size, then failed at the second size.
+        // Slot 2 is cached; slot 1 is the only fresh, surviving candidate.
+        let walls = [
+            (ms(2), vec![ms(3), ms(5), ms(100), ms(200)]),
+            (ms(7), vec![ms(11), ms(13), ms(300), ms(0)]),
+        ];
+        let active = [true, true, true, false];
+        assert_eq!(
+            super::projected_primary_round(&walls, &[2, 3], &active, |i| i == 2),
+            ms(2 * (2 + 3 + 5) + 3 * (7 + 11 + 13))
+        );
+        assert_eq!(
+            super::projected_primary_round(&walls, &[2, 3], &active, |i| matches!(i, 0 | 2)),
+            ms(2 * (2 + 5) + 3 * (7 + 13))
+        );
+    }
+
     #[test]
     fn adoption_state_rechecks_restrictions_while_locked() {
         let _database_lock = super::database_test_lock();

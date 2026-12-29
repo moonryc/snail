@@ -1,4 +1,4 @@
-//! Correctness contracts for preflight guards; no timing winner is required.
+//! Preflight correctness contracts and regressions against false timing wins.
 use serde_json::{Value, json};
 use std::process::{Command, Output};
 #[cfg(target_os = "macos")]
@@ -147,11 +147,11 @@ fn must_differ_checks_real_values_and_rejects_candidate_collisions() {
 
 #[test]
 #[cfg(target_os = "macos")]
-fn same_context_repeatability_names_first_changed_case_before_timing() {
+fn fresh_process_repeatability_detects_memoized_random_at_first_changed_case() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let original = "let n=0; function f(x) { return x === 2 ? ++n : x; }";
-    let mut value = input("js", original, &["function f(x) { return x; }"]);
-    value["inputs"].as_object_mut().unwrap().remove("types");
+    // Reusing the first worker would read the same two memoized draws again.
+    let original = "const memo = new Map(); function f(x) { if (x !== 2) return x; if (!memo.has(x)) memo.set(x, [Math.random(), Math.random()]); return memo.get(x); }";
+    let value = input("js", original, &["function f(x) { return x; }"]);
     let (out, report) = execute(&value, "quick");
     assert_success(&out, &report);
     assert_eq!(
@@ -172,29 +172,131 @@ fn same_context_repeatability_names_first_changed_case_before_timing() {
 
 #[test]
 #[cfg(target_os = "macos")]
-fn precise_estimate_and_sample_cap_are_reported_for_repeatable_original() {
+fn fresh_process_repeatability_does_not_confuse_a_restarted_counter_with_variance() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let original = "function f(x) { return x + 1; }";
-    let mut value = input("js", original, &[original]);
-    value["inputs"].as_object_mut().unwrap().remove("types");
-    let (out, report) = execute(&value, "precise");
+    let original = "let n = 0; function f(x) { return x === 2 ? ++n : x; }";
+    let (out, report) = execute(&input("js", original, &[]), "quick");
     assert_success(&out, &report);
-    assert_eq!(report["max_samples_per_size"], 128);
-    assert_eq!(report["pre_run_estimate"]["max_rounds"], 128);
-    assert_eq!(report["pre_run_estimate"]["limit_ms"], 600_000);
-    assert!(
-        report["pre_run_estimate"]["estimated_ms"]
-            .as_f64()
-            .is_some_and(|v| v > 0.0 && v <= 600_000.0),
+    // A fresh process restarts the counter. Later checks can still detect drift.
+    assert_ne!(
+        report["decision"]["reason"], "original_not_repeatable",
         "{report}"
     );
-    for m in [
-        &report["original_measurements"],
-        &report["candidates"][0]["measurements"],
-    ] {
-        assert_eq!(m["post_timing_checks_passed"], true, "{report}");
-        assert!(
-            (8..=128).contains(&m["samples_per_size"][0].as_u64().unwrap()),
+    assert!(
+        report["original_measurements"]["check_digest"].is_string(),
+        "{report}"
+    );
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn invalid_original_pair_takes_precedence_over_unrelated_process_variance() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let original = "function f(x) { return x === 3 ? [Math.random(), Math.random()] : 0; }";
+    let mut value = input("js", original, &[]);
+    value["inputs"]["cases"] = json!([{"args":[1]}, {"args":[2]}, {"args":[3]}]);
+    // Without the invalid pair, the unrelated third case is refused by replay.
+    let (out, report) = execute(&value, "quick");
+    assert_success(&out, &report);
+    assert_eq!(
+        report["decision"]["reason"], "original_not_repeatable",
+        "{report}"
+    );
+    assert!(
+        report["decision"]["guidance"]
+            .as_str()
+            .unwrap()
+            .contains("first differing case UTC:explicit:2"),
+        "{report}"
+    );
+
+    value["inputs"]["must_differ"] = json!([[0, 1]]);
+    let (out, report) = execute(&value, "quick");
+    assert_manifest_error(
+        &out,
+        &report,
+        "must_differ: UTC:explicit:0 and UTC:explicit:1 returned equal values for the original",
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn assert_complete_precise_measurements(measurements: &Value, size_count: usize, report: &Value) {
+    assert_eq!(measurements["post_timing_checks_passed"], true, "{report}");
+    assert!(
+        measurements["timed_calls_checked"]
+            .as_u64()
+            .is_some_and(|n| n > 0),
+        "{report}"
+    );
+    let samples = measurements["samples_per_size"].as_array().unwrap();
+    assert_eq!(samples.len(), size_count, "{report}");
+    assert!(
+        samples
+            .iter()
+            .all(|v| v.as_u64().is_some_and(|n| (8..=128).contains(&n))),
+        "{report}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn assert_precise_equivalence(report: &Value, size_count: usize, candidate_count: usize) {
+    let original = &report["original_measurements"];
+    assert!(original["check_digest"].is_string(), "{report}");
+    let candidates = report["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), candidate_count, "{report}");
+    for candidate in candidates {
+        assert_eq!(candidate["status"], "passed", "{report}");
+        assert_eq!(
+            candidate["measurements"]["check_digest"], original["check_digest"],
+            "{report}"
+        );
+    }
+    for m in std::iter::once(original).chain(candidates.iter().map(|c| &c["measurements"])) {
+        assert_complete_precise_measurements(m, size_count, report);
+    }
+    assert_eq!(report["decision"]["winner"], "original", "{report}");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn repeat_checks_do_not_make_a_heavier_equivalent_candidate_win() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for threshold in [3, 30] {
+        // 3 puts the slowdown between the original and candidate check histories
+        // in the old runner; 30 leaves both on the same side before sampling.
+        let common = "let markers = 0; const pause = ms => new Promise(resolve => setTimeout(resolve, ms)); async function f(x) { if (x === 2) markers++;";
+        let tail = format!(" if (x === 1 && markers >= {threshold}) await pause(10); return x; }}");
+        let original = format!("{common}{tail}");
+        let heavier = format!("{common} if (x === 1) await pause(2);{tail}");
+        let (out, report) = execute(&input("js", &original, &[&heavier]), "precise");
+        assert_success(&out, &report);
+        assert_precise_equivalence(&report, 1, 1);
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn comment_only_copies_do_not_win_precise_sampling() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let body = "function f(xs){ let s=0; for(let k=0;k<3000000;k++) s+=k%3; return s===-1?[]:xs.map(x=>x*2);";
+    let original = format!("{body} }}");
+    let copies = [0, 1, 2, 3].map(|i| format!("{body} /*{i}*/ }}"));
+    let mut value = input("js", &original, &copies.each_ref().map(String::as_str));
+    value["inputs"] = json!({
+        "cases": [{"args": [[1, 2, 3]]}],
+        "types": [{"type": "array", "items": {"type": "number"}}]
+    });
+    let (out, report) = execute(&value, "precise");
+    assert_success(&out, &report);
+    assert_precise_equivalence(&report, 3, 4);
+    assert_same_source_disqualifications(&report);
+}
+
+#[cfg(target_os = "macos")]
+fn assert_same_source_disqualifications(report: &Value) {
+    for candidate in report["candidates"].as_array().unwrap() {
+        assert_eq!(
+            candidate["not_selected_reason"], "same executable source as original",
             "{report}"
         );
     }
@@ -202,31 +304,71 @@ fn precise_estimate_and_sample_cap_are_reported_for_repeatable_original() {
 
 #[test]
 #[cfg(target_os = "macos")]
-fn precise_refuses_long_projection_before_any_measured_round() {
+fn failed_calibration_does_not_stop_the_surviving_variants_from_sampling() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let original = "async function f(xs, pause) { if (xs.length === 100000) { for (let i = 0; i < 355; i++) await pause(); } return xs.length; }";
-    let mut value = input("js", original, &[original]);
-    value["inputs"] = json!({"cases":[],"types":[{"type":"array","items":{"type":"boolean"}}],"generated_sizes":[10,100,100000]});
-    value["mocks"] = json!([{"name":"pause","asynchronous":true,"delay_ms":5}]);
+    let original = "async function f(xs) { if (xs.length === 100000) await new Promise(resolve => setTimeout(resolve, 15)); return xs.length; }";
+    let good = "async function f(xs) { return xs.length; }";
+    // Pass edge checks and the first calibration, then fail at the largest size.
+    // The estimator's arithmetic is covered with synthetic times, not this delay.
+    let late_failure = "let largeCalls = 0; async function f(xs) { if (xs.length === 100000 && ++largeCalls === 3) { await new Promise(resolve => setTimeout(resolve, 10)); return -1; } return xs.length; }";
+    let mut value = input("js", original, &[good, late_failure]);
+    value["inputs"] = json!({
+        "cases": [],
+        "types": [{"type": "array", "items": {"type": "boolean"}}],
+        "generated_sizes": [10, 100, 100000],
+    });
     let (out, report) = execute(&value, "precise");
     assert_success(&out, &report);
+    let failed = &report["candidates"][1];
+    assert_eq!(failed["status"], "failed", "{report}");
+    let reason = failed["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("calibration, variant v1, size index 2, case batch:1"),
+        "{report}"
+    );
+    assert!(reason.contains("mismatch"), "{report}");
     assert_eq!(
+        failed["measurements"]["timings_per_size"],
+        json!([]),
+        "{report}"
+    );
+    assert_ne!(
         report["decision"]["reason"], "estimated_runtime_exceeded",
         "{report}"
     );
+    assert!(report["pre_run_estimate"].is_object(), "{report}");
+    let survivor = &report["candidates"][0];
     assert!(
-        report["pre_run_estimate"]["estimated_ms"].as_f64().unwrap() > 600_000.0,
+        matches!(survivor["status"].as_str(), Some("passed" | "winner")),
         "{report}"
     );
-    assert!(String::from_utf8_lossy(&out.stderr).contains("use --mode quick"));
-    assert_eq!(
-        report["original_measurements"]["timings_per_size"],
-        json!([])
-    );
-    assert!(
-        report["original_measurements"]["timed_calls_checked"]
-            .as_u64()
-            .unwrap()
-            > 0
-    );
+    assert_complete_precise_measurements(&report["original_measurements"], 3, &report);
+    assert_complete_precise_measurements(&survivor["measurements"], 3, &report);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn precise_estimate_and_sample_cap_are_reported_for_an_exact_copy() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let original = "function f(x) { return x + 1; }";
+    let mut value = input("js", original, &[original]);
+    value["inputs"].as_object_mut().unwrap().remove("types");
+    let (out, report) = execute(&value, "precise");
+    assert_success(&out, &report);
+    assert_eq!(report["max_samples_per_size"], 128);
+    let estimate = &report["pre_run_estimate"];
+    assert_eq!(estimate["min_rounds"], 8);
+    assert_eq!(estimate["max_rounds"], 128);
+    assert_eq!(estimate["limit_ms"], 600_000);
+    let setup = estimate["setup_ms"].as_f64().unwrap();
+    let round = estimate["round_ms"].as_f64().unwrap();
+    assert!(setup > 0.0 && round > 0.0, "{report}");
+    for (key, rounds) in [("min_estimated_ms", 8.0), ("estimated_ms", 128.0)] {
+        assert!(
+            (estimate[key].as_f64().unwrap() - (setup + round * rounds)).abs() < 1e-6,
+            "{report}"
+        );
+    }
+    assert_precise_equivalence(&report, 1, 1);
+    assert_same_source_disqualifications(&report);
 }

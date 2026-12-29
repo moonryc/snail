@@ -246,20 +246,31 @@ invocation/thenable-detection/clock overhead.
   Partial sets at a wall cap retain their actual level. Adaptive stopping and dependent real
   runtimes make these descriptive ranges, **not sequential/significance proofs**.
   After short checked calibration and before measured rounds, snail projects
-  the full 128-round plan using observed wall time, calibrated calls, measured
-  sizes and active variants, plus setup and a final-check allowance. Real
-  workload batches include every case. A projection over 10 minutes retains
-  the original without measured samples for that input set. This is a
-  conservative planning check, not a new deadline; existing wall/request
-  limits may stop a run first. Cache-only runs skip primary calibration;
-  separately bounded fresh cache confirmation remains required for a winner.
+  both the minimum 8-round plan and the maximum 128-round plan using observed
+  wall time and calibrated calls for each size. It includes the oracle, only
+  surviving variants that need fresh samples, setup, and a final-check allowance.
+  Real workload batches include every case. Only an 8-round projection over
+  10 minutes retains the original before measured samples for that input set;
+  the 128-round projection is informational. Existing wall/request limits may
+  stop a run earlier. Cache-only runs skip primary calibration; separately
+  bounded fresh cache confirmation remains required for a winner.
 
-Before sampling, the original repeats its correctness checks on the same
-inputs and in the same context. The first mismatching fingerprint (including
-outcome type, arguments and mock effects where relevant) retains the original
-as `original_not_repeatable`. This is a finite check, not a guarantee of
-purity. Existing cross-timezone and Python cross-hash-seed checks are unchanged;
-PostgreSQL's ordering policy still ignores permitted peer/row reorderings.
+Before sampling, TS/JS, Python and SQLite check the original once in its timed
+worker and replay the same ordered inputs in a fresh, untimed original process.
+Valid `inputs.must_differ` pairs are required on the first complete result,
+before replay. Differences in outcome, arguments, or mock effects (where
+applicable) retain the original as `original_not_repeatable` and identify the
+first differing case. This can detect cross-process variation, including random
+values memoized per process. It does not guarantee purity or detect state that
+starts identically and advances identically in both processes. Timed checks and
+same-worker post-checks still check for drift. All timed workers start with one
+ordinary correctness pass; the untimed original supplies oracle fingerprints
+and original-side diagnostics. Existing Python cross-hash-seed checks are
+separate. PostgreSQL checks repeated executions under its transaction and
+ordering rules, including permitted peer/row reorderings.
+
+An exact executable copy, or a TS/JS copy differing only by recognized inline
+block comments, can pass correctness and have measurements but cannot win.
 
 Selector: largest-size gain **≥10% AND ≥1 µs**, or stricter manifest floors.
 A smaller-size regression disqualifies only if **>5% AND

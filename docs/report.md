@@ -41,13 +41,16 @@ in a successful report with original retention if needed.
   each cache confirmation. Warmups and imported historical samples do not
   count against this cap.
 - `pre_run_estimate` (precise only, after complete primary calibration):
-  `{setup_ms, round_ms, max_rounds, estimated_ms, limit_ms}`. Setup is elapsed
-  setup/check/calibration time plus an allowance for final checks; the estimated
-  round wall sums calibrated batches across sizes and active variants, including
-  the oracle. `estimated_ms = setup_ms + max_rounds * round_ms`; this projects
-  the full plan, not its wall-capped or adaptively stopped duration. Not present
-  if calibration did not finish or all primary timings were imported. Named
-  workload input sets report their respective projections under `input_sets`.
+  `{setup_ms, round_ms, min_rounds, min_estimated_ms, max_rounds, estimated_ms,
+  limit_ms}`. Setup is elapsed setup/check/calibration time plus an allowance
+  for final checks; the estimated round wall sums calibrated batches across
+  sizes for surviving variants with fresh primary samples, plus the oracle.
+  Only `min_estimated_ms = setup_ms + min_rounds * round_ms` (8 rounds) is
+  compared against the 600 s limit. `estimated_ms = setup_ms + max_rounds *
+  round_ms` is the informational 128-round worst-case projection, before
+  adaptive stopping or the wall cap. Not present if calibration did not
+  finish or all primary timings were imported. Named workload input sets
+  report their respective projections under `input_sets`.
 - Each measurements object has `check_digest` (SHA-256 of completed check
   fingerprints, never a correctness certificate) and `from_cache`; its `sampling_status` explicitly
   says `from cache` when precise timing summaries were reused. Correctness
@@ -57,15 +60,16 @@ in a successful report with original retention if needed.
   `no_qualifying_candidate`, `baseline_execution_failed`, `baseline_timeout`,
   `baseline_timing_incomplete: <reason>`. `original_not_repeatable` names the
   first differing check when the same original sees the same inputs again;
-  `estimated_runtime_exceeded` gives the precise full-plan estimate above 600 s
-  and suggests quick mode or smaller inputs. Both retain original (exit 0) and
+  `estimated_runtime_exceeded` means the precise 8-round projection exceeds
+  600 s and suggests quick mode, fewer candidates, fewer or smaller sizes, or
+  fewer cases. Both retain original (exit 0) and
   include `decision.guidance`, also printed on stderr. A violated original
   `inputs.must_differ` pair is instead a manifest error (exit 3, no report).
   Baseline failure retains original but does not
   certify it. `baseline_timeout` means a request to the original (correctness
   pass, calibration, timing or post-timing checks) exceeded the per-request
-  timeout, or its worker was killed by the CPU-time limit; only then does
-  `decision` carry a `guidance` string with the timeout, its source, the
+  timeout, or its worker was killed by the CPU-time limit. Only for that reason
+  does `decision.guidance` include the timeout, its source, the
   phase/case, the approximate calls in that request and how to proceed (reduce
   the input first, or raise [`limits.request_timeout_ms`](manifest.md#fields)). The same line is
   printed on stderr as `snail: baseline_timeout: <guidance>`. A timeout at the
