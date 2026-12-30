@@ -176,8 +176,8 @@ They receive no trust and must pass exactly the same checks as supplied candidat
 
 For native Python, timing reuse is disabled and `--cache-timings` is ignored.
 For other supported execution paths, cached timing may order/prune work, but never alone selects a winner: any reused
-comparison needs a short fresh alternating confirmation at the largest size,
-inside the same budget and with unchanged gain floors. Reports distinguish
+comparison needs fresh alternating confirmation at every timed size, inside
+the same budget and with unchanged gain and regression floors. Reports distinguish
 `timings: measured`, `cached (confirmed)` and `cached (unconfirmed, not selected)`.
 
 Precise winners need **at least eight fresh samples per deciding variant**,

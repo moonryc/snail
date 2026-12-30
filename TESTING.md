@@ -93,6 +93,14 @@ A cache verifier unit test covers missing/expired/incomplete evidence, unchanged
 relative/absolute floors, fallback to the next confirmed candidate, and fresh
 rather than forged ranking. All timing/DB contracts stay serial in the gate.
 
+Scheduler units inject a synthetic cutoff at every dispatch boundary, require
+candidate/original order to reverse each lap, and preserve a later finalist's
+share of the remaining budget. Counterfactual size-only cutoff, shared-deadline
+and non-alternating schedules each fail their specific assertion. Ranking units
+cover a reversed adaptive-tail median, mismatched batch counts, and mixed
+primary/finalist evidence. The positive cache CLI contract verifies that the
+pair's calibrated counts do not replace primary calibration in the report.
+
 The verifier also reproduces an interrupted cached confirmation followed by failed
 post-checks: imported numbers are correctly discarded, but the report must still
 say cached/unconfirmed, not measured. It failed before the metadata fix (0.01 s)

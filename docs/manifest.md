@@ -544,11 +544,13 @@ accepts nor rejects a winner: a wide but clearly separated pair can qualify,
 while narrow overlapping intervals cannot. A 5% precision target is only an
 adaptive stopping heuristic/report label. Precise requires 8 fresh samples per deciding variant (otherwise
 `too few samples (N<8)`) and stops at a fixed maximum of 128 samples per size;
-quick takes up to 3 and remains exploratory. After calibration, precise can
-stop before measured samples if the minimum 8-round plan is projected to
-exceed 10 minutes. The 128-round worst-case projection is informational. If the
-minimum exceeds the limit, try quick mode, fewer candidates, fewer or smaller
-sizes, or fewer cases. No manifest field changes these caps. See [execution limits](execution.md#three-size-timing-and-selection). Bounds that cannot clear the floors report
+quick takes up to 3 and remains exploratory. For worker-backed evaluation, after
+calibration precise can stop before measured samples if the minimum 8-round plan
+is projected to exceed 10 minutes. PostgreSQL instead reports that projection
+and `limit_ms` for information; its 60-second evaluation budget governs
+sampling. The 128-round worst-case projection is informational for all backends.
+If a worker-backed minimum exceeds the limit, try quick mode, fewer candidates,
+fewer or smaller sizes, or fewer cases. No manifest field changes these caps. See [execution limits](execution.md#three-size-timing-and-selection). Bounds that cannot clear the floors report
 `conservative gain below the floors`. A real budget stop with missing timings
 reports `budget reached`. Smaller-size regression allowances are unchanged.
 Failure logs from CI are retained as artifacts; missing log files make the

@@ -154,6 +154,43 @@ fn group_signal(child: &Child, signal: i32) -> Result<(), String> {
     }
 }
 
+#[derive(Debug)]
+enum ExecutionFailure {
+    Budget(String),
+    Error(String),
+    Mismatch {
+        reason: String,
+        diagnostic: Option<String>,
+    },
+}
+impl ExecutionFailure {
+    fn with_context(self, format: impl FnOnce(String) -> String) -> Self {
+        match self {
+            Self::Budget(reason) => Self::Budget(format(reason)),
+            Self::Error(reason) => Self::Error(format(reason)),
+            Self::Mismatch { reason, diagnostic } => Self::Mismatch {
+                reason: format(reason),
+                diagnostic,
+            },
+        }
+    }
+    fn into_reason(self) -> String {
+        match self {
+            Self::Budget(reason) | Self::Error(reason) | Self::Mismatch { reason, .. } => reason,
+        }
+    }
+}
+impl From<String> for ExecutionFailure {
+    fn from(reason: String) -> Self {
+        Self::Error(reason)
+    }
+}
+impl From<&str> for ExecutionFailure {
+    fn from(reason: &str) -> Self {
+        Self::Error(reason.to_owned())
+    }
+}
+
 struct Worker {
     child: Child,
     input: ChildStdin,
@@ -274,11 +311,12 @@ impl Worker {
         })
     }
     fn receive(&mut self, deadline: Instant) -> Result<Value, String> {
+        self.receive_typed(deadline)
+            .map_err(ExecutionFailure::into_reason)
+    }
+    fn receive_typed(&mut self, deadline: Instant) -> Result<Value, ExecutionFailure> {
         let budget = deadline.saturating_duration_since(Instant::now());
         let remaining = budget.min(self.request_cap);
-        if remaining.is_zero() {
-            return Err("evaluation wall-clock budget exhausted".to_owned());
-        }
         let received = match self.responses.recv_timeout(remaining) {
             Ok(received) => received,
             Err(mpsc::RecvTimeoutError::Timeout) if self.request_cap < budget => {
@@ -286,19 +324,25 @@ impl Worker {
                 return Err(format!(
                     "sandbox worker wall-clock timeout ({} ms request timeout)",
                     self.request_cap.as_millis()
-                ));
+                )
+                .into());
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err("sandbox worker wall-clock timeout (evaluation budget)".to_owned());
+                let reason = if remaining.is_zero() {
+                    "evaluation wall-clock budget exhausted"
+                } else {
+                    "sandbox worker wall-clock timeout (evaluation budget)"
+                };
+                return Err(ExecutionFailure::Budget(reason.to_owned()));
             }
             // The reader stopped (EOF, protocol error or flood): never a timeout.
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(EXITED_UNEXPECTEDLY.to_owned()),
         };
         received.map_err(|reason| {
             if reason == EXITED_UNEXPECTEDLY {
-                self.exit_reason()
+                self.exit_reason().into()
             } else {
-                reason
+                reason.into()
             }
         })
     }
@@ -329,6 +373,14 @@ impl Worker {
         }
     }
     fn request(&mut self, request: Value, deadline: Instant) -> Result<Value, String> {
+        self.request_typed(request, deadline)
+            .map_err(ExecutionFailure::into_reason)
+    }
+    fn request_typed(
+        &mut self,
+        request: Value,
+        deadline: Instant,
+    ) -> Result<Value, ExecutionFailure> {
         // Darwin SIGCONT=19 and SIGSTOP=17. Execution refuses other platforms.
         group_signal(&self.child, 19)?;
         if let Some(trace) = &self.trace {
@@ -343,15 +395,17 @@ impl Worker {
                 request["index"], request["batch"]
             )
         };
-        let result = self.active_request(request, deadline).map_err(|reason| {
-            format!(
-                "{}: {reason}",
-                self.last_progress
-                    .lock()
-                    .unwrap()
-                    .as_deref()
-                    .unwrap_or(&label)
-            )
+        let result = self.active_request(request, deadline).map_err(|failure| {
+            failure.with_context(|reason| {
+                format!(
+                    "{}: {reason}",
+                    self.last_progress
+                        .lock()
+                        .unwrap()
+                        .as_deref()
+                        .unwrap_or(&label)
+                )
+            })
         });
         let stopped = group_signal(&self.child, 17);
         result.and_then(|value| {
@@ -359,9 +413,13 @@ impl Worker {
             Ok(value)
         })
     }
-    fn active_request(&mut self, mut request: Value, deadline: Instant) -> Result<Value, String> {
+    fn active_request(
+        &mut self,
+        mut request: Value,
+        deadline: Instant,
+    ) -> Result<Value, ExecutionFailure> {
         if self.protocol_bad.load(Ordering::SeqCst) || self.responses.try_recv().is_ok() {
-            return Err("protocol integrity: extra reply".to_owned());
+            return Err("protocol integrity: extra reply".into());
         }
         let mut random = [0_u8; 16];
         fs::File::open("/dev/urandom")
@@ -376,7 +434,7 @@ impl Worker {
         self.input
             .write_all(&bytes)
             .map_err(|e| format!("worker stdin closed: {e}"))?;
-        let response = self.receive(deadline)?;
+        let response = self.receive_typed(deadline)?;
         let wall_us = started.elapsed().as_secs_f64() * 1_000_000.0;
         let op = request["op"].as_str().ok_or("invalid request op")?;
         if response["nonce"] != nonce
@@ -387,7 +445,7 @@ impl Worker {
                 .get("violation")
                 .is_some_and(|v| v.is_null() || v.is_string())
         {
-            return Err("protocol integrity: malformed reply envelope".to_owned());
+            return Err("protocol integrity: malformed reply envelope".into());
         }
         let allowed: &[&str] = if response.get("error").is_some() {
             &["nonce", "op", "error", "violation", "unresolved_name"]
@@ -434,12 +492,12 @@ impl Worker {
                 ],
                 "batch_result" => &["nonce", "op", "hashes", "violation", "unresolved_name"],
                 "result" => &["nonce", "op", "hash", "violation", "unresolved_name"],
-                _ => return Err("protocol integrity: unknown request op".to_owned()),
+                _ => return Err("protocol integrity: unknown request op".into()),
             }
         };
         let object = response.as_object().unwrap();
         if object.len() != allowed.len() || allowed.iter().any(|key| !object.contains_key(*key)) {
-            return Err("protocol integrity: unexpected reply fields".to_owned());
+            return Err("protocol integrity: unexpected reply fields".into());
         }
         if response["unresolved_name"].as_bool().unwrap() {
             self.unresolved_name.store(true, Ordering::Relaxed);
@@ -448,10 +506,10 @@ impl Worker {
             return Err(error
                 .as_str()
                 .ok_or("protocol integrity: invalid error")?
-                .to_owned());
+                .into());
         }
         if let Some(violation) = response["violation"].as_str() {
-            return Err(violation.to_owned());
+            return Err(violation.into());
         }
         let valid = match op {
             "check" => {
@@ -534,7 +592,7 @@ impl Worker {
             _ => false,
         };
         if !valid || self.protocol_bad.load(Ordering::SeqCst) {
-            return Err("protocol integrity: invalid reply body or extra reply".to_owned());
+            return Err("protocol integrity: invalid reply body or extra reply".into());
         }
         if op == "call" {
             check_timing_integrity(response["us"].as_f64().unwrap(), wall_us)?;
@@ -694,7 +752,9 @@ fn baseline_timeout(
 }
 
 fn baseline_incomplete_reason(status: Option<&str>, budget: bool, location: &str) -> String {
-    if let Some(reason) = status.filter(|reason| reason.starts_with("post-timing checks")) {
+    if let Some(reason) = status.filter(|reason| {
+        reason.starts_with("post-timing checks") || reason.starts_with("cache confirmation:")
+    }) {
         return reason.to_owned();
     }
     if budget {
@@ -2106,7 +2166,9 @@ fn evaluate_with<'a>(
         let mut non_repeatable_case = None;
         let evaluated = (|| {
             if Instant::now() >= deadline {
-                return Err("quick budget reached before correctness checks".to_owned());
+                return Err(ExecutionFailure::Budget(
+                    "evaluation budget reached before correctness checks".into(),
+                ));
             }
             let startup_reason = |reason| {
                 format!(
@@ -2120,7 +2182,9 @@ fn evaluate_with<'a>(
                 worker.timeout_kind = Arc::clone(&original_timed_out);
             }
             worker.request_cap = request_cap;
-            let ready = worker.receive(deadline).map_err(startup_reason)?;
+            let ready = worker
+                .receive_typed(deadline)
+                .map_err(|failure| failure.with_context(startup_reason))?;
             if ready["unsupported"] == true
                 || ready["unavailable"] == true
                 || ready["invalid"] == true
@@ -2128,10 +2192,7 @@ fn evaluate_with<'a>(
                 return Ok((None, None, Some(backend.startup_error(&ready))));
             }
             if ready["ready"] != true {
-                return Err(ready["error"]
-                    .as_str()
-                    .unwrap_or("worker not ready")
-                    .to_owned());
+                return Err(ready["error"].as_str().unwrap_or("worker not ready").into());
             }
             if backend.sqlite() {
                 // Library, limits, layout and comparison policy must be the
@@ -2143,7 +2204,7 @@ fn evaluate_with<'a>(
                 if index == 0 {
                     settings["connection"] = ready["sqlite"].clone();
                 } else if settings["connection"] != ready["sqlite"] {
-                    return Err("SQLite connection settings differ across variants".to_owned());
+                    return Err("SQLite connection settings differ across variants".into());
                 }
             }
             #[cfg(snail_python_native)]
@@ -2164,12 +2225,14 @@ fn evaluate_with<'a>(
                     .ok_or("missing Python runtime identity")?["interpreter_settings"]
                     != ready["interpreter_settings"]
                 {
-                    return Err("Python interpreter settings differ across variants".to_owned());
+                    return Err("Python interpreter settings differ across variants".into());
                 }
             }
             startup_elapsed = Some(worker_start.elapsed());
             if Instant::now() >= deadline {
-                return Err("quick budget reached before correctness checks".to_owned());
+                return Err(ExecutionFailure::Budget(
+                    "evaluation budget reached before correctness checks".into(),
+                ));
             }
             if index == 0 {
                 runtime_identity = ready.clone();
@@ -2178,12 +2241,14 @@ fn evaluate_with<'a>(
             checks_started = true;
             let validation_start = Instant::now();
             let checked = worker
-                .request(json!({"op":"check"}), deadline)
-                .map_err(|reason| {
-                    format!(
-                        "edge checks, variant {}: {reason}",
-                        variant_name(parsed, index)
-                    )
+                .request_typed(json!({"op":"check"}), deadline)
+                .map_err(|failure| {
+                    failure.with_context(|reason| {
+                        format!(
+                            "edge checks, variant {}: {reason}",
+                            variant_name(parsed, index)
+                        )
+                    })
                 });
             let primary_cost = validation_start.elapsed();
             primary_check_costs[index] = primary_cost;
@@ -2215,7 +2280,7 @@ fn evaluate_with<'a>(
                     secondary.unresolved_name = Arc::clone(&original_unresolved);
                     secondary.timeout_kind = Arc::clone(&original_timed_out);
                 }
-                let secondary_ready = secondary.receive(deadline)?;
+                let secondary_ready = secondary.receive_typed(deadline)?;
                 if secondary_ready["unsupported"] == true
                     || secondary_ready["unavailable"] == true
                     || secondary_ready["invalid"] == true
@@ -2223,16 +2288,16 @@ fn evaluate_with<'a>(
                     return Ok((None, None, Some(backend.startup_error(&secondary_ready))));
                 }
                 if secondary_ready["ready"] != true {
-                    return Err("Python secondary correctness worker not ready".to_owned());
+                    return Err("Python secondary correctness worker not ready".into());
                 }
                 if secondary_ready["interpreter_settings"] != ready["interpreter_settings"] {
-                    return Err("Python interpreter settings depend on hash seed".to_owned());
+                    return Err("Python interpreter settings depend on hash seed".into());
                 }
                 if let Some(details) = &mut report.execution {
                     details.startup_ms += secondary_start.elapsed().as_secs_f64() * 1000.0;
                 }
                 let seed_start = Instant::now();
-                let repeated = secondary.request(json!({"op":"check"}), deadline);
+                let repeated = secondary.request_typed(json!({"op":"check"}), deadline);
                 checks_exhausted_budget |=
                     matches!(mode, Mode::Quick) && Instant::now() >= deadline;
                 let repeated = repeated?;
@@ -2241,7 +2306,7 @@ fn evaluate_with<'a>(
                 }
                 secondary.finish()?;
                 if repeated["checks"] != result["checks"] {
-                    return Err("Python outcome depends on hash seed".to_owned());
+                    return Err("Python outcome depends on hash seed".into());
                 }
             }
             if index == 0
@@ -2275,9 +2340,9 @@ fn evaluate_with<'a>(
                 };
             }
             if index == 0 && !original_unresolved.load(Ordering::Relaxed) {
-                // Replay in a fresh, untimed original. Keep it for later oracle
-                // and diagnostic requests, never for a sample. Every timed
-                // actor therefore starts with one ordinary correctness pass.
+                // Replay in a fresh, untimed original and keep it for oracle
+                // requests only. Diagnostics use fresh actors. Every timed
+                // actor starts with one ordinary correctness pass.
                 let reference_start = Instant::now();
                 let reference_root = root.join("reference");
                 fs::create_dir(&reference_root).map_err(|error| error.to_string())?;
@@ -2292,27 +2357,29 @@ fn evaluate_with<'a>(
                 reference.request_cap = request_cap;
                 reference.unresolved_name = Arc::clone(&original_unresolved);
                 reference.timeout_kind = Arc::clone(&original_timed_out);
-                let reference_ready = reference.receive(deadline)?;
+                let reference_ready = reference.receive_typed(deadline)?;
                 if reference_ready["ready"] != true {
                     return Ok((None, None, Some(backend.startup_error(&reference_ready))));
                 }
                 if reference_ready["sqlite"] != ready["sqlite"]
                     || reference_ready["interpreter_settings"] != ready["interpreter_settings"]
                 {
-                    return Err("original replay runtime settings differ".to_owned());
+                    return Err("original replay runtime settings differ".into());
                 }
                 let reference_startup_cost = reference_start.elapsed();
                 let repeat_start = Instant::now();
                 reference.trace = crate::timing_trace::actor("oracle", None, 0);
-                let repeated = reference.request(json!({"op":"check"}), deadline);
+                let repeated = reference.request_typed(json!({"op":"check"}), deadline);
                 checks_exhausted_budget |=
                     matches!(mode, Mode::Quick) && Instant::now() >= deadline;
                 if let Some(details) = &mut report.execution {
                     details.startup_ms += reference_startup_cost.as_secs_f64() * 1000.0;
                     details.validation_ms += repeat_start.elapsed().as_secs_f64() * 1000.0;
                 }
-                let repeated = repeated.map_err(|reason| {
-                    format!("repeatability checks, variant original: {reason}")
+                let repeated = repeated.map_err(|failure| {
+                    failure.with_context(|reason| {
+                        format!("repeatability checks, variant original: {reason}")
+                    })
                 })?;
                 let repeated = repeated["checks"]
                     .as_array()
@@ -2332,13 +2399,13 @@ fn evaluate_with<'a>(
         let startup_expired = matches!(manifest.language.as_str(), "python" | "sqlite")
             && matches!(mode, Mode::Quick)
             && !checks_started
-            && Instant::now() >= deadline;
+            && matches!(&evaluated, Err(ExecutionFailure::Budget(_)));
         interpreter_startup_exhausted |= startup_expired;
-        let evaluated = evaluated.map_err(|reason| {
+        let evaluated = evaluated.map_err(|failure| {
             if startup_expired {
-                format!("{INTERPRETER_STARTUP_EXHAUSTED}: {reason}")
+                failure.with_context(|reason| format!("{INTERPRETER_STARTUP_EXHAUSTED}: {reason}"))
             } else {
-                reason
+                failure
             }
         });
         match evaluated {
@@ -2372,7 +2439,35 @@ fn evaluate_with<'a>(
                 workers.push(worker);
                 checks.push(values);
             }
-            Err(reason) if index == 0 => {
+            Err(ExecutionFailure::Budget(reason)) => {
+                if index == 0 {
+                    report.quick_budget_reached = matches!(mode, Mode::Quick);
+                    let context = pre_sampling_budget_reason(
+                        checks_exhausted_budget,
+                        interpreter_startup_exhausted,
+                    ).unwrap_or("evaluation budget reached: correctness checks incomplete; original retained");
+                    report.decision = selection::Decision::original(context);
+                    report.original_measurements.sampling_status =
+                        Some(format!("{context}: {reason}"));
+                    for c in &mut report.candidates {
+                        c.reason = Some(context.to_owned());
+                        c.not_selected_reason = c.reason.clone();
+                    }
+                    if let Some(details) = &mut report.execution {
+                        details.total_wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    report.validate_runtime_sources()?;
+                    return Ok(report);
+                }
+                let candidate = &mut report.candidates[index - 1];
+                let reason = format!("evaluation budget reached: {reason}");
+                candidate.measurements.sampling_status = Some(reason.clone());
+                candidate.reason = Some(reason);
+                workers.push(None);
+                checks.push(None);
+            }
+            Err(failure) if index == 0 => {
+                let reason = failure.into_reason();
                 if reason.contains("Python outcome depends on hash seed") {
                     return Err(Error::new(ExitCode::Unsupported, reason));
                 }
@@ -2382,30 +2477,22 @@ fn evaluate_with<'a>(
                 {
                     return Err(unavailable(reason));
                 }
-                report.quick_budget_reached =
-                    matches!(mode, Mode::Quick) && Instant::now() >= deadline;
                 let unresolved = original_unresolved.load(Ordering::Relaxed);
-                report.decision = if !unresolved
-                    && !report.quick_budget_reached
-                    && original_timed_out.load(Ordering::SeqCst) != TIMEOUT_NONE
-                {
-                    baseline_timeout(
-                        parsed,
-                        mode,
-                        &reason,
-                        original_timed_out.load(Ordering::SeqCst),
-                    )
-                } else {
-                    selection::Decision::original(if unresolved {
-                        "original has an unresolved name: the measured context is incomplete"
-                    } else if report.quick_budget_reached {
-                        pre_sampling_budget_reason(checks_exhausted_budget, interpreter_startup_exhausted).unwrap_or(
-                            "quick budget reached: correctness checks incomplete; original retained",
+                report.decision =
+                    if !unresolved && original_timed_out.load(Ordering::SeqCst) != TIMEOUT_NONE {
+                        baseline_timeout(
+                            parsed,
+                            mode,
+                            &reason,
+                            original_timed_out.load(Ordering::SeqCst),
                         )
                     } else {
-                        "baseline_execution_failed"
-                    })
-                };
+                        selection::Decision::original(if unresolved {
+                            "original has an unresolved name: the measured context is incomplete"
+                        } else {
+                            "baseline_execution_failed"
+                        })
+                    };
                 report.original_measurements.edge_cases_failed.push(reason);
                 let not_evaluated = if report.decision.reason == BASELINE_TIMEOUT {
                     "baseline timed out"
@@ -2423,7 +2510,8 @@ fn evaluate_with<'a>(
                 report.validate_runtime_sources()?;
                 return Ok(report);
             }
-            Err(reason) => {
+            Err(failure) => {
+                let reason = failure.into_reason();
                 let candidate = &mut report.candidates[index - 1];
                 candidate.status = "failed";
                 candidate.reason = Some(reason.clone());
@@ -2900,7 +2988,13 @@ fn evaluate_with<'a>(
     // checks/timing cannot silently turn into a later wrong result.
     for index in 0..workers.len() {
         if let Some(worker) = &mut workers[index] {
-            let response = worker.request(json!({"op":"check"}), deadline);
+            let response = if Instant::now() >= deadline {
+                Err(ExecutionFailure::Budget(
+                    "evaluation wall-clock budget exhausted".into(),
+                ))
+            } else {
+                worker.request_typed(json!({"op":"check"}), deadline)
+            };
             let repeated = response.and_then(|v| {
                 if v["checks"].as_array() == Some(baseline) {
                     Ok(())
@@ -2932,24 +3026,15 @@ fn evaluate_with<'a>(
                         format!("mutates its arguments differently; {preview}")
                     } else {
                         preview
-                    })
+                    }
+                    .into())
                 }
             });
             if let Err(reason) = repeated {
-                let reason = format!(
-                    "post-timing checks, variant {}: {reason}",
-                    variant_name(parsed, index)
-                );
-                workers[index] = None;
-                if index == 0 {
-                    report.original_measurements.sampling_status = Some(reason);
+                if record_primary_postcheck_failure(&mut report, index, reason) {
+                    budget_capped = true;
                 } else {
-                    report.candidates[index - 1].status = "failed";
-                    report.candidates[index - 1].reason = Some(reason.clone());
-                    report.candidates[index - 1]
-                        .measurements
-                        .edge_cases_failed
-                        .push(reason);
+                    workers[index] = None;
                 }
             } else if index == 0 {
                 report.original_measurements.post_timing_checks_passed = true;
@@ -2982,10 +3067,8 @@ fn evaluate_with<'a>(
     // remaining budget on any fresh confirmation. A pair never inherits the
     // original's primary history or another finalist's confirmation history.
     let confirmed_input = ConfirmationInputs {
-        size_index: size_count - 1,
-        size: sizes[size_count - 1],
+        sizes: &sizes,
         mode,
-        deadline,
         workload_batch,
         baseline,
         original_unresolved: &original_unresolved,
@@ -3002,55 +3085,51 @@ fn evaluate_with<'a>(
             && candidate.selection_ineligible_reason.is_none()
     }))
     .collect::<Vec<_>>();
-    for index in cache.confirmation_order(&eligible, &samples, &sizes, manifest.thresholds) {
-        if Instant::now() >= deadline {
-            budget_capped = true;
-            break;
-        }
+    let order = cache.confirmation_order(&eligible, &samples, &sizes, manifest.thresholds);
+    let deadlines = crate::cache::confirmation_deadlines(Instant::now(), deadline, order.len());
+    for (index, pair_deadline) in order.into_iter().zip(deadlines) {
         let mut progress = ConfirmationProgress {
-            iterations: 8_usize.min((100_000 / confirmed_input.size).max(1) as usize),
+            iterations: sizes
+                .iter()
+                .map(|size| 8_usize.min((100_000 / size).max(1) as usize))
+                .collect(),
+            calibrated: false,
             checked: [0, 0],
             budget_capped: false,
-            mismatch: None,
         };
-        let result = confirm_cached_pair(&auxiliary, index, &confirmed_input, &mut progress);
-        iterations[confirmed_input.size_index] = progress.iterations;
+        let result = confirm_cached_pair(
+            &auxiliary,
+            index,
+            &confirmed_input,
+            pair_deadline,
+            &mut progress,
+        );
         budget_capped |= progress.budget_capped;
         report.original_measurements.timed_calls_checked += progress.checked[0];
         let candidate = &mut report.candidates[index - 1];
         candidate.measurements.timed_calls_checked += progress.checked[1];
-        match result {
-            Ok(confirmation) => candidate.measurements.cache_confirmation = Some(confirmation),
-            Err((i, reason)) => {
-                candidate.measurements.cache_confirmation =
-                    Some(crate::report::CacheConfirmation::incomplete(reason.clone()));
-                if Instant::now() >= deadline && progress.mismatch.is_none() {
-                    budget_capped = true;
-                    break;
+        let mut confirmation = match result {
+            Ok(confirmation) => confirmation,
+            Err(failure) => {
+                match record_confirmation_failure(
+                    &mut report,
+                    index,
+                    failure,
+                    progress.calibrated.then_some(progress.iterations),
+                    &mut diagnostics,
+                ) {
+                    ConfirmationFailureAction::Budget => budget_capped = true,
+                    ConfirmationFailureAction::BaselineInvalid => break,
+                    ConfirmationFailureAction::CandidateInvalid => (),
                 }
-                if i == 0 {
-                    report.original_measurements.sampling_status =
-                        Some(format!("cache confirmation: {reason}"));
-                    break;
-                }
-                candidate.status = "failed";
-                candidate.reason = Some(format!("cache confirmation: {reason}"));
-                if let Some(name) = progress.mismatch {
-                    diagnostics.push(MismatchDiagnostic::new(
-                        index,
-                        &candidate.measurements,
-                        name,
-                    ));
-                }
-                candidate.measurements.edge_cases_failed.push(reason);
+                continue;
             }
+        };
+        if progress.calibrated {
+            confirmation.calibrated_iterations_per_size = progress.iterations;
         }
+        candidate.measurements.cache_confirmation = Some(confirmation);
     }
-    report
-        .execution
-        .as_mut()
-        .unwrap()
-        .calibrated_iterations_per_size = iterations;
     // Diagnostic reruns are optional/report-only and run last: they cannot
     // shift the oracle's state, warm the measured actors, or use their budget.
     for diagnostic in diagnostics {
@@ -3117,8 +3196,7 @@ fn evaluate_with<'a>(
             );
         }
     }
-    let baseline_eligible = report.original_measurements.post_timing_checks_passed
-        && report.original_measurements.sampling_status.is_none();
+    let baseline_eligible = original_timing_eligible(&report);
     measurements(
         &mut report.original_measurements,
         &samples[0],
@@ -3222,31 +3300,25 @@ fn evaluate_with<'a>(
             &reason,
             original_timed_out.load(Ordering::SeqCst),
         );
-    } else if !baseline_eligible
-        || report.original_measurements.timings_per_size.len() != size_count
-    {
-        let reason =
-            pre_sampling_budget_reason(checks_exhausted_budget, interpreter_startup_exhausted)
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    baseline_incomplete_reason(
-                        report.original_measurements.sampling_status.as_deref(),
-                        budget_capped,
-                        &sampling_location,
-                    )
-                });
-        report.decision =
-            selection::Decision::original(&format!("baseline_timing_incomplete: {reason}"));
     } else {
-        report.decision = cache.select(
-            &report.original_measurements.timings_per_size,
+        report.decision = select_timing(
+            &report,
+            baseline_eligible,
+            size_count,
+            &cache,
             &evaluations,
-            &report
-                .candidates
-                .iter()
-                .map(|c| &c.measurements)
-                .collect::<Vec<_>>(),
-            parsed.manifest.thresholds,
+            manifest.thresholds,
+            || {
+                pre_sampling_budget_reason(checks_exhausted_budget, interpreter_startup_exhausted)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        baseline_incomplete_reason(
+                            report.original_measurements.sampling_status.as_deref(),
+                            budget_capped,
+                            &sampling_location,
+                        )
+                    })
+            },
         );
     }
     if parsed.manifest.candidates.is_empty() && report.decision.reason == "no_qualifying_candidate"
@@ -3271,18 +3343,6 @@ fn evaluate_with<'a>(
                     {
                         return Some("budget reached".into());
                     }
-                    if !cache.permits_selection(offset + 1, &candidate.measurements)
-                        && selection::select(
-                            &report.original_measurements.timings_per_size,
-                            std::slice::from_ref(evaluation),
-                            parsed.manifest.thresholds,
-                            mode,
-                        )
-                        .winner
-                            == evaluation.id
-                    {
-                        return Some("not selected: unconfirmed cached timing".into());
-                    }
                     if report
                         .decision
                         .reason
@@ -3291,13 +3351,24 @@ fn evaluate_with<'a>(
                     {
                         return Some(report.decision.reason.clone());
                     }
-                    selection::not_selected_reason(
-                        &report.original_measurements.timings_per_size,
-                        evaluation,
-                        parsed.manifest.thresholds,
-                        &report.decision,
-                        mode,
-                    )
+                    cache
+                        .cached_not_selected_reason(
+                            offset + 1,
+                            &candidate.measurements,
+                            &report.original_measurements.timings_per_size,
+                            evaluation,
+                            parsed.manifest.thresholds,
+                            &report.decision,
+                        )
+                        .or_else(|| {
+                            selection::not_selected_reason(
+                                &report.original_measurements.timings_per_size,
+                                evaluation,
+                                parsed.manifest.thresholds,
+                                &report.decision,
+                                mode,
+                            )
+                        })
                 });
             candidate.reason = candidate.not_selected_reason.clone(); // Keep existing report consumers working.
         }
@@ -3337,6 +3408,78 @@ fn evaluate_with<'a>(
     Ok(report)
 }
 
+// A shared cutoff leaves checks incomplete; it is not an observed difference
+// (or a worker's own request/CPU timeout). All three still preclude a winner
+// for this actor, and the caller finalizes even actors which ran out of time.
+fn record_primary_postcheck_failure(
+    report: &mut Report<'_>,
+    index: usize,
+    failure: ExecutionFailure,
+) -> bool {
+    let budget = matches!(failure, ExecutionFailure::Budget(_));
+    let variant = if index == 0 {
+        "original"
+    } else {
+        report.candidates[index - 1].id
+    };
+    let context = if budget {
+        "evaluation budget reached: "
+    } else {
+        ""
+    };
+    let reason = format!(
+        "post-timing checks, variant {variant}: {context}{}",
+        failure.into_reason()
+    );
+    if index == 0 {
+        report.original_measurements.sampling_status = Some(reason);
+    } else {
+        let candidate = &mut report.candidates[index - 1];
+        candidate.reason = Some(reason.clone());
+        if budget {
+            candidate.status = "not evaluated";
+            candidate.measurements.sampling_status = Some(reason);
+        } else {
+            candidate.status = "failed";
+            candidate.measurements.edge_cases_failed.push(reason);
+        }
+    }
+    budget
+}
+
+fn original_timing_eligible(report: &Report<'_>) -> bool {
+    report.original_measurements.post_timing_checks_passed
+        && report.original_measurements.sampling_status.is_none()
+}
+
+fn select_timing(
+    report: &Report<'_>,
+    baseline_eligible: bool,
+    size_count: usize,
+    cache: &crate::cache::Session,
+    evaluations: &[Evaluation],
+    thresholds: crate::manifest::Thresholds,
+    incomplete_reason: impl FnOnce() -> String,
+) -> selection::Decision {
+    let original = &report.original_measurements.timings_per_size;
+    if !baseline_eligible || original.len() != size_count {
+        return selection::Decision::original(&format!(
+            "baseline_timing_incomplete: {}",
+            incomplete_reason()
+        ));
+    }
+    cache.select(
+        original,
+        evaluations,
+        &report
+            .candidates
+            .iter()
+            .map(|c| &c.measurements)
+            .collect::<Vec<_>>(),
+        thresholds,
+    )
+}
+
 fn variant_name(parsed: &ParsedManifest, index: usize) -> &str {
     if index == 0 {
         "original"
@@ -3360,9 +3503,11 @@ impl AuxiliaryWorkers<'_> {
         pair: Option<usize>,
         index: usize,
         deadline: Instant,
-    ) -> Result<Worker, String> {
+    ) -> Result<Worker, ExecutionFailure> {
         if Instant::now() >= deadline {
-            return Err("evaluation wall-clock budget exhausted".to_owned());
+            return Err(ExecutionFailure::Budget(
+                "evaluation wall-clock budget exhausted".into(),
+            ));
         }
         fs::create_dir(directory).map_err(|e| e.to_string())?;
         let code = self.codes[index].as_ref().map_err(|e| e.to_string())?;
@@ -3376,51 +3521,152 @@ impl AuxiliaryWorkers<'_> {
             .env("TMPDIR", self.root);
         let mut worker = self.backend.spawn(index, command)?;
         worker.request_cap = self.request_cap;
-        let ready = worker.receive(deadline)?;
+        let ready = match worker.receive_typed(deadline) {
+            Ok(ready) => ready,
+            Err(failure) => {
+                let completion = worker.finish().err();
+                return Err(match (failure, completion) {
+                    (ExecutionFailure::Budget(_), Some(reason)) => reason.into(),
+                    (failure, _) => failure,
+                });
+            }
+        };
         if ready["ready"] != true {
-            return Err(self.backend.startup_error(&ready).message);
+            return Err(self.backend.startup_error(&ready).message.into());
         }
         if ready["sqlite"] != self.runtime_identity["sqlite"]
             || ready["interpreter_settings"] != self.runtime_identity["interpreter_settings"]
         {
-            return Err("auxiliary worker runtime settings differ".to_owned());
+            return Err("auxiliary worker runtime settings differ".into());
         }
         worker.trace = crate::timing_trace::actor(role, pair, index);
         Ok(worker)
     }
 }
 struct ConfirmationInputs<'a> {
-    size_index: usize,
-    size: u64,
+    sizes: &'a [u64],
     mode: Mode,
-    deadline: Instant,
     workload_batch: Option<crate::workload::Batch>,
     baseline: &'a [Value],
     original_unresolved: &'a Arc<AtomicBool>,
     original_timed_out: &'a Arc<AtomicU8>,
 }
 struct ConfirmationProgress {
-    iterations: usize,
+    iterations: Vec<usize>,
+    calibrated: bool,
     checked: [u64; 2],
     budget_capped: bool,
-    mismatch: Option<String>,
 }
+#[derive(Debug, PartialEq, Eq)]
+enum ConfirmationFailureAction {
+    Budget,
+    BaselineInvalid,
+    CandidateInvalid,
+}
+fn record_confirmation_failure(
+    report: &mut Report<'_>,
+    index: usize,
+    (variant, failure): (usize, ExecutionFailure),
+    iterations: Option<Vec<usize>>,
+    diagnostics: &mut Vec<MismatchDiagnostic>,
+) -> ConfirmationFailureAction {
+    let candidate = &mut report.candidates[index - 1];
+    let (reason, diagnostic, budget) = match failure {
+        ExecutionFailure::Budget(_) => ("budget reached".into(), None, true),
+        ExecutionFailure::Error(reason) => (reason, None, false),
+        ExecutionFailure::Mismatch { reason, diagnostic } => (reason, diagnostic, false),
+    };
+    let mut confirmation = crate::report::CacheConfirmation::incomplete(reason.clone());
+    confirmation.calibrated_iterations_per_size = iterations.unwrap_or_default();
+    candidate.measurements.cache_confirmation = Some(confirmation);
+    if budget {
+        return ConfirmationFailureAction::Budget;
+    }
+    let message = format!("cache confirmation: {reason}");
+    if variant == 0 {
+        report.original_measurements.sampling_status = Some(message);
+        report.original_measurements.post_timing_checks_passed = false;
+        ConfirmationFailureAction::BaselineInvalid
+    } else {
+        candidate.status = "failed";
+        candidate.reason = Some(message);
+        if let Some(name) = diagnostic {
+            diagnostics.push(MismatchDiagnostic::new(
+                index,
+                &candidate.measurements,
+                name,
+            ));
+        }
+        candidate.measurements.edge_cases_failed.push(reason);
+        ConfirmationFailureAction::CandidateInvalid
+    }
+}
+/// Stage a whole all-size lap; a cutoff between any two dispatches returns
+/// no measurements for that lap, even if earlier sizes have finished.
+fn confirmation_lap<T, H, E, A: FnMut() -> bool>(
+    size_count: usize,
+    round: usize,
+    mut admit: A,
+    mut oracle: impl FnMut(usize) -> Result<H, E>,
+    mut measure: impl FnMut(usize, usize, &H, &mut A) -> Result<Option<T>, E>,
+) -> Result<Option<Vec<[T; 2]>>, E> {
+    let mut points = Vec::with_capacity(size_count);
+    for size in 0..size_count {
+        if !admit() {
+            return Ok(None);
+        }
+        let expected = oracle(size)?;
+        let first = round % 2;
+        if !admit() {
+            return Ok(None);
+        }
+        let Some(a) = measure(size, first, &expected, &mut admit)? else {
+            return Ok(None);
+        };
+        if !admit() {
+            return Ok(None);
+        }
+        let Some(b) = measure(size, 1 - first, &expected, &mut admit)? else {
+            return Ok(None);
+        };
+        points.push(if first == 0 { [a, b] } else { [b, a] });
+    }
+    Ok(Some(points))
+}
+
+type ConfirmationFailure = (usize, ExecutionFailure);
+
+fn retain_confirmation_failure<T>(
+    mut result: Result<T, ConfirmationFailure>,
+    additional: impl IntoIterator<Item = ConfirmationFailure>,
+) -> Result<T, ConfirmationFailure> {
+    // Integrity/correctness failures outrank a deadline refusal. Within either
+    // class prefer the original, whose failure invalidates every finalist.
+    let priority = |(variant, failure): &ConfirmationFailure| {
+        (
+            matches!(failure, ExecutionFailure::Budget(_)),
+            *variant != 0,
+        )
+    };
+    for failure in additional {
+        if result
+            .as_ref()
+            .err()
+            .is_none_or(|error| priority(&failure) < priority(error))
+        {
+            result = Err(failure);
+        }
+    }
+    result
+}
+
 fn confirm_cached_pair(
     auxiliary: &AuxiliaryWorkers<'_>,
     index: usize,
     input: &ConfirmationInputs<'_>,
+    deadline: Instant,
     progress: &mut ConfirmationProgress,
-) -> Result<crate::report::CacheConfirmation, (usize, String)> {
-    let ConfirmationInputs {
-        size_index,
-        size,
-        mode,
-        deadline,
-        workload_batch,
-        baseline,
-        ..
-    } = *input;
-    let thresholds = auxiliary.parsed.manifest.thresholds;
+) -> Result<crate::report::CacheConfirmation, ConfirmationFailure> {
     let primary_path = auxiliary
         .root
         .join(format!("confirmation-{index}-original"));
@@ -3431,146 +3677,214 @@ fn confirm_cached_pair(
     let spawn = |directory, role, variant| {
         auxiliary
             .spawn(directory, role, Some(index), variant, deadline)
-            .map_err(|e| {
+            .map_err(|failure| {
                 (
                     variant,
-                    format!(
-                        "startup, variant {}: {e}",
-                        variant_name(auxiliary.parsed, variant)
-                    ),
+                    failure.with_context(|reason| {
+                        format!(
+                            "startup, variant {}: {reason}",
+                            variant_name(auxiliary.parsed, variant)
+                        )
+                    }),
                 )
             })
     };
-    let mut oracle = spawn(&oracle_path, "oracle", 0)?;
-    let mut original = spawn(&primary_path, "confirmation", 0)?;
-    let candidate = spawn(&candidate_path, "confirmation", index)?;
-    for worker in [&mut oracle, &mut original] {
-        worker.unresolved_name = Arc::clone(input.original_unresolved);
-        worker.timeout_kind = Arc::clone(input.original_timed_out);
-    }
+    let mut workers = Vec::with_capacity(3);
+    let result = (|| {
+        for (directory, role, variant) in [
+            (&oracle_path, "oracle", 0),
+            (&primary_path, "confirmation", 0),
+            (&candidate_path, "confirmation", index),
+        ] {
+            let mut worker = spawn(directory, role, variant)?;
+            if variant == 0 {
+                worker.unresolved_name = Arc::clone(input.original_unresolved);
+                worker.timeout_kind = Arc::clone(input.original_timed_out);
+            }
+            workers.push((variant, worker));
+        }
+        let [(_, oracle), (_, original), (_, candidate)] = workers.as_mut_slice() else {
+            unreachable!("all three confirmation workers were started");
+        };
+        measure_cached_pair(
+            auxiliary,
+            index,
+            input,
+            deadline,
+            progress,
+            [oracle, original, candidate],
+        )
+    })();
+    // Join every launched reader even if a later startup, check or batch
+    // failed. Drop alone would discard an original's trailing protocol error.
+    retain_confirmation_failure(
+        result,
+        workers.into_iter().filter_map(|(variant, worker)| {
+            worker.finish().err().map(|reason| (variant, reason.into()))
+        }),
+    )
+}
+
+fn measure_cached_pair(
+    auxiliary: &AuxiliaryWorkers<'_>,
+    index: usize,
+    input: &ConfirmationInputs<'_>,
+    deadline: Instant,
+    progress: &mut ConfirmationProgress,
+    [oracle, original, candidate]: [&mut Worker; 3],
+) -> Result<crate::report::CacheConfirmation, ConfirmationFailure> {
+    let ConfirmationInputs {
+        sizes,
+        mode,
+        workload_batch,
+        baseline,
+        ..
+    } = *input;
+    let thresholds = auxiliary.parsed.manifest.thresholds;
     let mut pair = [original, candidate];
-    let check = |worker: &mut Worker, variant, phase| -> Result<Duration, (usize, String)> {
+    let check = |worker: &mut Worker, variant, phase| -> Result<Duration, ConfirmationFailure> {
         let started = Instant::now();
-        let error = |e: String| {
+        let error = |failure: ExecutionFailure| {
             (
                 variant,
-                format!(
-                    "{phase}, variant {}: {e}",
-                    variant_name(auxiliary.parsed, variant)
-                ),
+                failure.with_context(|reason| {
+                    format!(
+                        "{phase}, variant {}: {reason}",
+                        variant_name(auxiliary.parsed, variant)
+                    )
+                }),
             )
         };
         let check = worker
-            .request(json!({"op":"check"}), deadline)
+            .request_typed(json!({"op":"check"}), deadline)
             .map_err(error)?;
         let results = check["checks"]
             .as_array()
             .ok_or_else(|| error("missing check results".into()))?;
         if results.as_slice() != baseline {
             let case = first_non_repeatable_check(baseline, results).unwrap_or("unknown case");
-            return Err(error(format!("correctness mismatch at {case}")));
+            return Err(error(ExecutionFailure::Mismatch {
+                reason: format!("correctness mismatch at {case}"),
+                diagnostic: None,
+            }));
         }
         Ok(started.elapsed())
     };
-    check(&mut oracle, 0, "oracle preflight checks")?;
+    check(oracle, 0, "oracle preflight checks")?;
     let check_costs = [
-        check(&mut pair[0], 0, "preflight checks")?,
-        check(&mut pair[1], index, "preflight checks")?,
+        check(pair[0], 0, "preflight checks")?,
+        check(pair[1], index, "preflight checks")?,
     ];
     let sample_deadline = sampling_cutoff(deadline, &check_costs, &[true, true]);
-    let mut fresh = [Vec::new(), Vec::new()];
+    let mut fresh = [vec![Vec::new(); sizes.len()], vec![Vec::new(); sizes.len()]];
     let rounds = 2 + selection::maximum_samples(mode);
     let planned_rounds = 2 + if matches!(mode, Mode::Quick) { 3 } else { 28 };
-    let mut previous_pair = Duration::ZERO;
+    let mut previous_lap = Duration::ZERO;
+    let mut schedule_counts = Vec::with_capacity(3 * sizes.len());
     for round in 0..rounds {
-        if Instant::now() >= sample_deadline
-            || sample_deadline.saturating_duration_since(Instant::now())
-                < previous_pair.mul_f64(1.4)
-        {
+        if sample_deadline.saturating_duration_since(Instant::now()) <= previous_lap.mul_f64(1.4) {
             progress.budget_capped = true;
             break;
         }
-        let pair_start = Instant::now();
-        let batch = 100_000 + index * (selection::maximum_samples(Mode::Precise) + 2) + round;
-        if let Some(workload) = workload_batch {
-            progress.iterations = workload.iterations(progress.iterations);
-        }
-        let expected = oracle
-            .request(
-                json!({"op":"oracle","index":size_index,"batch":batch,"count":progress.iterations}),
-                deadline,
-            )
-            .map_err(|reason| {
-                (
-                    0,
-                    format!("oracle, size index {size_index}, case batch:{batch}: {reason}"),
-                )
-            })?;
-        let hashes = expected["hashes"]
-            .as_array()
-            .expect("validated oracle results");
-        let mut pair_times = [0.0_f64; 2];
-        let mut slowest_wall = 0.0_f64;
-        for which in [round % 2, 1 - round % 2] {
-            let variant = [0, index][which];
-            let measured = sample_batch(
-                &mut pair[which],
-                size_index,
-                batch,
-                hashes,
-                deadline,
-                auxiliary.backend.native(),
-            )
-            .map_err(|reason| {
-                progress.mismatch = timed_mismatch_name(&reason, size_index, batch);
-                (variant, reason)
-            })?;
-            pair_times[which] = measured.body_us;
-            slowest_wall = slowest_wall.max(measured.work_wall_us);
-            if round >= 2 {
-                fresh[which].push(measured.body_us);
+        let lap_start = Instant::now();
+        // Every pair sees identical seeds at the same round and size. Rank
+        // pairs together only if their calibrated counts also match.
+        let batch = 100_000 + round;
+        for count in &mut progress.iterations {
+            if let Some(workload) = workload_batch {
+                *count = workload.iterations(*count);
             }
-            progress.checked[which] += hashes.len() as u64;
         }
-        if round < 2 {
-            let wall_cap = sample_deadline
-                .saturating_duration_since(Instant::now())
-                .as_secs_f64()
-                * 1e6
-                / ((planned_rounds - round) * 3) as f64
-                * 0.6;
-            let calibrated = calibrate_iterations(pair_times[0], slowest_wall, size, wall_cap);
-            progress.iterations = amortize_iterations(
-                calibrated,
-                MIN_FAST_SAMPLE_WORK_US,
-                pair_times[0].min(pair_times[1]),
-                slowest_wall,
-                size,
-                wall_cap,
-            );
+        if round <= 2 {
+            schedule_counts.extend_from_slice(&progress.iterations);
         }
-        previous_pair = pair_start.elapsed();
-        if fresh[0].len() >= selection::minimum_samples(mode)
-            && summarize(size, &fresh[0])
-                .zip(summarize(size, &fresh[1]))
+        let points =
+            confirmation_lap(
+                sizes.len(),
+                round,
+                || Instant::now() < sample_deadline,
+                |size_index| {
+                    oracle
+                        .request_typed(
+                            json!({"op":"oracle","index":size_index,"batch":batch,
+                            "count":progress.iterations[size_index]}),
+                            deadline,
+                        )
+                        .map_err(|failure| {
+                            (0, failure.with_context(|reason| format!(
+                            "oracle, size index {size_index}, case batch:{batch}: {reason}"
+                        )))
+                        })
+                },
+                |size_index, which, expected, admit| {
+                    let variant = [0, index][which];
+                    let hashes = expected["hashes"]
+                        .as_array()
+                        .expect("validated oracle results");
+                    let result = sample_batch_if(
+                        pair[which],
+                        size_index,
+                        batch,
+                        hashes,
+                        deadline,
+                        auxiliary.backend.native(),
+                        admit,
+                    );
+                    if matches!(result, Ok(Some(_))) {
+                        progress.checked[which] += hashes.len() as u64;
+                    }
+                    result.map_err(|failure| (variant, failure))
+                },
+            )?;
+        let Some(points) = points else {
+            progress.budget_capped = true;
+            break;
+        };
+        for (size_index, [original, candidate]) in points.into_iter().enumerate() {
+            if round >= 2 {
+                fresh[0][size_index].push(original.body_us);
+                fresh[1][size_index].push(candidate.body_us);
+            } else {
+                let size = sizes[size_index];
+                let slowest_wall = original.work_wall_us.max(candidate.work_wall_us);
+                let wall_cap = sample_deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64()
+                    * 1e6
+                    / ((planned_rounds - round) * sizes.len() * 3) as f64
+                    * 0.6;
+                let calibrated =
+                    calibrate_iterations(original.body_us, slowest_wall, size, wall_cap);
+                progress.iterations[size_index] = amortize_iterations(
+                    calibrated,
+                    MIN_FAST_SAMPLE_WORK_US,
+                    original.body_us.min(candidate.body_us),
+                    slowest_wall,
+                    size,
+                    wall_cap,
+                );
+            }
+        }
+        progress.calibrated |= round == 1;
+        previous_lap = lap_start.elapsed();
+        let size = *sizes.last().expect("at least one confirmation size");
+        let baseline = fresh[0].last().unwrap();
+        let candidate = fresh[1].last().unwrap();
+        if baseline.len() >= selection::minimum_samples(mode)
+            && summarize(size, baseline)
+                .zip(summarize(size, candidate))
                 .is_some_and(|(b, c)| selection::bounds_decided(&b, &c, thresholds, mode))
         {
             break;
         }
     }
-    let original_check = check(&mut pair[0], 0, "post-timing checks");
-    let candidate_check = check(&mut pair[1], index, "post-timing checks");
-    original_check.and(candidate_check)?;
-    oracle.finish().map_err(|e| (0, e))?;
-    for (worker, variant) in pair.into_iter().zip([0, index]) {
-        worker.finish().map_err(|e| (variant, e))?;
-    }
+    let original_check = check(pair[0], 0, "post-timing checks").map(|_| ());
+    let candidate_failure = check(pair[1], index, "post-timing checks").err();
+    retain_confirmation_failure(original_check, candidate_failure)?;
     let mut confirmation =
-        crate::report::CacheConfirmation::measured(size, &fresh[0], &fresh[1], thresholds, mode);
-    if progress.budget_capped
-        && !confirmation.confirmed
-        && confirmation.samples >= selection::minimum_samples(mode)
-    {
+        crate::report::CacheConfirmation::measured(sizes, &fresh[0], &fresh[1], thresholds, mode);
+    confirmation.set_common_batches(&fresh[1], &schedule_counts, mode);
+    if progress.budget_capped && confirmation.samples < selection::minimum_samples(mode) {
         confirmation.reason = Some("budget reached".into());
     }
     Ok(confirmation)
@@ -3599,20 +3913,24 @@ impl MismatchDiagnostic {
     }
     fn run(&self, auxiliary: &AuxiliaryWorkers<'_>, deadline: Instant) -> Result<String, String> {
         let tag = format!("diagnostic-{}-{}", self.variant, self.slot);
-        let mut original = auxiliary.spawn(
-            &auxiliary.root.join(format!("{tag}-original")),
-            "diagnostic",
-            None,
-            0,
-            deadline,
-        )?;
-        let mut candidate = auxiliary.spawn(
-            &auxiliary.root.join(format!("{tag}-candidate")),
-            "diagnostic",
-            None,
-            self.variant,
-            deadline,
-        )?;
+        let mut original = auxiliary
+            .spawn(
+                &auxiliary.root.join(format!("{tag}-original")),
+                "diagnostic",
+                None,
+                0,
+                deadline,
+            )
+            .map_err(ExecutionFailure::into_reason)?;
+        let mut candidate = auxiliary
+            .spawn(
+                &auxiliary.root.join(format!("{tag}-candidate")),
+                "diagnostic",
+                None,
+                self.variant,
+                deadline,
+            )
+            .map_err(ExecutionFailure::into_reason)?;
         let detail = diagnose_workers(&mut original, &mut candidate, &self.name, deadline)?;
         original.finish()?;
         candidate.finish()?;
@@ -3857,14 +4175,42 @@ fn sample_batch(
     deadline: Instant,
     phased: bool,
 ) -> Result<BatchMeasurement, String> {
+    sample_batch_if(
+        worker,
+        index,
+        batch,
+        expected,
+        deadline,
+        phased,
+        &mut || true,
+    )
+    .map(|point| point.expect("unconditional sample admission"))
+    .map_err(ExecutionFailure::into_reason)
+}
+
+fn sample_batch_if(
+    worker: &mut Worker,
+    index: usize,
+    batch: usize,
+    expected: &[Value],
+    deadline: Instant,
+    phased: bool,
+    admit: &mut impl FnMut() -> bool,
+) -> Result<Option<BatchMeasurement>, ExecutionFailure> {
+    if !admit() {
+        return Ok(None);
+    }
     if expected.is_empty() {
-        return Err("empty measured batch".to_owned());
+        return Err("empty measured batch".into());
     }
     let work_start = Instant::now();
-    worker.request(
+    worker.request_typed(
         json!({"op":"prepare","index":index,"batch":batch,"count":expected.len()}),
         deadline,
     )?;
+    if !admit() {
+        return Ok(None);
+    }
     // One RPC covers the whole prepared batch, not one round trip per call.
     let parent_start = Instant::now();
     let request = if phased {
@@ -3872,7 +4218,7 @@ fn sample_batch(
     } else {
         json!({"op":"sample","index":index,"batch":batch})
     };
-    let timing = worker.request(request, deadline)?;
+    let timing = worker.request_typed(request, deadline)?;
     let rpc_ns = parent_start
         .elapsed()
         .as_nanos()
@@ -3889,7 +4235,7 @@ fn sample_batch(
     };
     // Native replies carry timing metadata only. Hash transfer/parsing is untimed.
     let result = if phased {
-        worker.request(
+        worker.request_typed(
             json!({"op":"batch_result","count":expected.len()}),
             deadline,
         )?
@@ -3910,9 +4256,12 @@ fn sample_batch(
         } else {
             " (including aliasing)"
         };
-        return Err(format!(
-            "timed output/error/mock-call mismatch{mutation} at batch {batch}, size index {index}, call {call}"
-        ));
+        return Err(ExecutionFailure::Mismatch {
+            reason: format!(
+                "timed output/error/mock-call mismatch{mutation} at batch {batch}, size index {index}, call {call}"
+            ),
+            diagnostic: Some(format!("timed:{index}:{batch}:{call}")),
+        });
     }
     let measured = BatchMeasurement {
         body_us,
@@ -3921,7 +4270,7 @@ fn sample_batch(
         calls: expected.len(),
         phases_ns,
     };
-    Ok(measured)
+    Ok(Some(measured))
 }
 
 /// Reject overlap before creating a workdir or copying a repository. Resolve
@@ -4955,6 +5304,311 @@ mod timeout_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn primary_postcheck_budget_is_incomplete_not_a_failed_edge_case() {
+        let parsed = crate::manifest::parse(
+            br#"{
+                "version":1,"language":"js",
+                "original":{"entry":"f","code":"function f(x){return x;}"},
+                "candidates":[{"id":"copy","code":"function f(x){return x;}","source":"agent"}],
+                "inputs":{"cases":[{"args":[1]}],"types":[{"type":"number"}]}
+            }"#,
+        )
+        .unwrap();
+        let mut report = Report::step1(&parsed, Mode::Quick);
+        assert!(record_primary_postcheck_failure(
+            &mut report,
+            0,
+            ExecutionFailure::Budget("evaluation wall-clock budget exhausted".into()),
+        ));
+        assert!(!original_timing_eligible(&report));
+        assert!(report.original_measurements.edge_cases_failed.is_empty());
+        assert!(
+            report
+                .original_measurements
+                .sampling_status
+                .as_deref()
+                .unwrap()
+                .contains("budget")
+        );
+
+        report.candidates[0].status = "passed";
+        let location = "size index 2, case size:100000";
+        assert!(record_primary_postcheck_failure(
+            &mut report,
+            1,
+            ExecutionFailure::Budget(format!(
+                "{location}: sandbox worker wall-clock timeout (evaluation budget)"
+            )),
+        ));
+        let candidate = &report.candidates[0];
+        assert_eq!(candidate.status, "not evaluated");
+        assert!(candidate.measurements.edge_cases_failed.is_empty());
+        assert!(!candidate.measurements.post_timing_checks_passed);
+        assert!(candidate.reason.as_deref().unwrap().contains(location));
+
+        for error in [
+            "sandbox worker wall-clock timeout (2000 ms request timeout)",
+            "output/error/mock-call mismatch",
+        ] {
+            let mut report = Report::step1(&parsed, Mode::Quick);
+            assert!(!record_primary_postcheck_failure(
+                &mut report,
+                1,
+                ExecutionFailure::Error(format!("{location}: {error}")),
+            ));
+            let candidate = &report.candidates[0];
+            assert_eq!(candidate.status, "failed");
+            assert_eq!(
+                candidate.measurements.edge_cases_failed,
+                [format!(
+                    "post-timing checks, variant copy: {location}: {error}"
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn confirmation_original_failures_are_not_budget_refusals() {
+        let parsed = crate::manifest::parse(
+            br#"{
+                "version":1,"language":"js",
+                "original":{"entry":"f","code":"function f(x){return x;}"},
+                "candidates":[
+                    {"id":"first","code":"function f(x){return x + 0;}","source":"agent"},
+                    {"id":"copy","code":"function f(x){return (x);}","source":"agent"}
+                ],
+                "inputs":{"cases":[{"args":[1]}],"types":[{"type":"number"}]}
+            }"#,
+        )
+        .unwrap();
+        let cases = [
+            (
+                ExecutionFailure::Error("protocol integrity: extra reply".into()),
+                "protocol integrity: extra reply",
+                ConfirmationFailureAction::BaselineInvalid,
+            ),
+            (
+                ExecutionFailure::Mismatch {
+                    reason: "post-timing checks, variant original: correctness mismatch at edge:0"
+                        .into(),
+                    diagnostic: None,
+                },
+                "post-timing checks, variant original: correctness mismatch at edge:0",
+                ConfirmationFailureAction::BaselineInvalid,
+            ),
+            (
+                ExecutionFailure::Budget("worker wait reached pair deadline".into()),
+                "budget reached",
+                ConfirmationFailureAction::Budget,
+            ),
+        ];
+        let (baseline, faster) = (vec![vec![100.0; 3]], vec![vec![10.0; 3]]);
+        let thresholds = parsed.manifest.thresholds;
+        let mut cache = crate::cache::Session::new(None, &parsed, "test", None, Mode::Quick);
+        let baseline_timing = summarize(1, &baseline[0]).unwrap();
+        // A baseline cache hit requires fresh evidence for every finalist.
+        cache.hits[0] = Some(
+            serde_json::from_value(json!({
+                "key":"0".repeat(64), "passed":true, "check_digest":"1".repeat(64),
+                "timings":[baseline_timing], "samples":[3], "confidence":0.75
+            }))
+            .unwrap(),
+        );
+        assert!(cache.needs_confirmation(1));
+        let evaluations = ["first", "copy"].map(|id| Evaluation {
+            id: id.into(),
+            passed: true,
+            timings: vec![],
+        });
+        let decide = |report: &Report<'_>| {
+            select_timing(
+                report,
+                original_timing_eligible(report),
+                1,
+                &cache,
+                &evaluations,
+                thresholds,
+                || {
+                    baseline_incomplete_reason(
+                        report.original_measurements.sampling_status.as_deref(),
+                        true,
+                        "confirmation",
+                    )
+                },
+            )
+        };
+        // All outcomes can be processed after the same deadline; only a true
+        // deadline refusal may leave the earlier confirmed finalist eligible.
+        let pair_deadline = Instant::now() - Duration::from_millis(1);
+        for (failure, reason, action) in cases {
+            let mut report = Report::step1(&parsed, Mode::Quick);
+            report.original_measurements.post_timing_checks_passed = true;
+            report.original_measurements.timings_per_size = vec![baseline_timing.clone()];
+            report.candidates[0].measurements.cache_confirmation =
+                Some(crate::report::CacheConfirmation::measured(
+                    &[1],
+                    &baseline,
+                    &faster,
+                    thresholds,
+                    Mode::Quick,
+                ));
+            assert_eq!(decide(&report).winner, "first");
+            assert!(Instant::now() >= pair_deadline);
+            assert_eq!(
+                record_confirmation_failure(
+                    &mut report,
+                    2,
+                    (0, failure),
+                    Some(vec![8]),
+                    &mut Vec::new()
+                ),
+                action
+            );
+            let expected_status = (action == ConfirmationFailureAction::BaselineInvalid)
+                .then(|| format!("cache confirmation: {reason}"));
+            assert_eq!(
+                report.original_measurements.sampling_status,
+                expected_status
+            );
+            assert_eq!(
+                report.original_measurements.post_timing_checks_passed,
+                action == ConfirmationFailureAction::Budget
+            );
+            let confirmation = report.candidates[1]
+                .measurements
+                .cache_confirmation
+                .as_ref()
+                .unwrap();
+            assert_eq!(confirmation.reason.as_deref(), Some(reason));
+            assert_eq!(confirmation.calibrated_iterations_per_size, [8]);
+            assert!(!confirmation.confirmed);
+            let decision = decide(&report);
+            if let Some(status) = expected_status {
+                assert_eq!(decision.winner, "original");
+                assert_eq!(
+                    decision.reason,
+                    format!("baseline_timing_incomplete: {status}")
+                );
+            } else {
+                assert_eq!(decision.winner, "first");
+            }
+        }
+    }
+
+    #[test]
+    fn confirmation_cleanup_preserves_original_failure_after_early_exit() {
+        // A candidate startup failure has only the original and oracle to
+        // finish; preflight and sample failures have all three workers.
+        for started in [2, 3] {
+            for early_failure in [
+                ExecutionFailure::Budget("pair deadline".into()),
+                ExecutionFailure::Error("candidate failed".into()),
+            ] {
+                let mut finished = Vec::new();
+                let original_integrity = "protocol integrity: unsolicited trailing reply";
+                let failures = [0, 0, 1][..started].iter().copied().enumerate().filter_map(
+                    |(slot, variant)| {
+                        finished.push(variant);
+                        match slot {
+                            1 => {
+                                Some((variant, ExecutionFailure::Error(original_integrity.into())))
+                            }
+                            2 => Some((
+                                variant,
+                                ExecutionFailure::Error("candidate trailing failure".into()),
+                            )),
+                            _ => None,
+                        }
+                    },
+                );
+                let result =
+                    retain_confirmation_failure(Err::<(), _>((1, early_failure)), failures);
+                assert_eq!(finished, [0, 0, 1][..started]);
+                let (variant, failure) = result.unwrap_err();
+                assert_eq!(variant, 0);
+                assert!(
+                    matches!(failure, ExecutionFailure::Error(reason) if reason == original_integrity)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn confirmation_dispatch_alternates_ab_then_ba_at_every_size() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        for round in 0..2 {
+            let points = confirmation_lap(
+                2,
+                round,
+                || true,
+                |size| {
+                    events.borrow_mut().push((size, "oracle"));
+                    Ok::<_, ()>(size)
+                },
+                |size, actor, expected, _| {
+                    assert_eq!(size, *expected);
+                    events.borrow_mut().push((size, ["A", "B"][actor]));
+                    Ok(Some(actor))
+                },
+            )
+            .unwrap();
+            assert_eq!(points, Some(vec![[0, 1]; 2]));
+        }
+        assert_eq!(
+            events.into_inner(),
+            [
+                (0, "oracle"),
+                (0, "A"),
+                (0, "B"),
+                (1, "oracle"),
+                (1, "A"),
+                (1, "B"),
+                (0, "oracle"),
+                (0, "B"),
+                (0, "A"),
+                (1, "oracle"),
+                (1, "B"),
+                (1, "A"),
+            ]
+        );
+    }
+
+    #[test]
+    fn confirmation_cutoff_between_dispatches_discards_the_entire_lap() {
+        use std::cell::RefCell;
+        let schedule = [
+            (0, "oracle"),
+            (0, "A"),
+            (0, "B"),
+            (1, "oracle"),
+            (1, "A"),
+            (1, "B"),
+        ];
+        // Exercise cutoff before every dispatch, including after a finished
+        // size and between the actors in a later size, with no real clock.
+        for cutoff in 0..schedule.len() {
+            let events = RefCell::new(Vec::new());
+            let points = confirmation_lap(
+                2,
+                0,
+                || events.borrow().len() < cutoff,
+                |size| {
+                    events.borrow_mut().push((size, "oracle"));
+                    Ok::<_, ()>(())
+                },
+                |size, actor, _, _| {
+                    events.borrow_mut().push((size, ["A", "B"][actor]));
+                    Ok(Some(actor))
+                },
+            )
+            .unwrap();
+            assert!(points.is_none(), "partial lap was admitted at {cutoff}");
+            assert_eq!(events.into_inner(), schedule[..cutoff]);
+        }
+    }
+
     #[test]
     fn native_parent_walls_charge_extra_candidate_phase_work() {
         let original = BatchMeasurement {

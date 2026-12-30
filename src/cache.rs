@@ -15,6 +15,20 @@ use std::{
 };
 
 pub const CAP: usize = 1000;
+
+/// Partition the current remaining budget, not the original run budget. A
+/// pair may use time an earlier pair left unused, but not a later pair's share.
+pub(crate) fn confirmation_deadlines(now: Instant, cutoff: Instant, count: usize) -> Vec<Instant> {
+    if count == 0 {
+        return vec![];
+    }
+    let slot = cutoff.saturating_duration_since(now) / count as u32;
+    (1..count)
+        .map(|pair| (now + slot * pair as u32).min(cutoff))
+        .chain(std::iter::once(cutoff))
+        .collect()
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Options {
     pub disabled: bool,
@@ -219,23 +233,13 @@ impl Session {
     pub fn needs_confirmation(&self, i: usize) -> bool {
         self.hit(0) || self.hit(i)
     }
-    pub fn permits_selection(&self, i: usize, m: &Measurements) -> bool {
-        !self.needs_confirmation(i)
-            || m.cache_confirmation
-                .as_ref()
-                .is_some_and(|c| c.confirmed && c.samples >= selection::minimum_samples(self.mode))
-    }
-    fn summaries(&self, i: usize, samples: &[Vec<Vec<f64>>], sizes: &[u64]) -> Vec<Timing> {
-        self.hits[i]
-            .as_ref()
-            .map(|e| e.timings.clone())
-            .unwrap_or_else(|| {
-                samples[i]
-                    .iter()
-                    .zip(sizes)
-                    .filter_map(|(v, size)| crate::execution::summarize(*size, v))
-                    .collect()
-            })
+    fn largest_timing(&self, i: usize, samples: &[Vec<Vec<f64>>], sizes: &[u64]) -> Option<Timing> {
+        let size = *sizes.last()?;
+        if let Some(entry) = &self.hits[i] {
+            entry.timings.last().filter(|t| t.size == size).cloned()
+        } else {
+            crate::execution::summarize(size, samples[i].last()?)
+        }
     }
     /// Cached hints may stop/prune planning; fresh confirmation still gates selection.
     pub fn sampling_decided(
@@ -245,21 +249,17 @@ impl Session {
         sizes: &[u64],
         thresholds: crate::manifest::Thresholds,
     ) -> bool {
-        if !active[0] {
-            return false;
-        }
-        self.summaries(0, samples, sizes)
-            .last()
-            .is_some_and(|base| {
+        active[0]
+            && self.largest_timing(0, samples, sizes).is_some_and(|base| {
                 active.iter().enumerate().skip(1).all(|(i, yes)| {
                     !yes || self.hit(i)
-                        || self.summaries(i, samples, sizes).last().is_some_and(|t| {
-                            selection::bounds_decided(base, t, thresholds, self.mode)
+                        || self.largest_timing(i, samples, sizes).is_some_and(|t| {
+                            selection::bounds_decided(&base, &t, thresholds, self.mode)
                         })
                 })
             })
     }
-    /// Cached summaries may rank/prune work, never authorize a winner.
+    /// Largest-size hints may nominate and rank work, never decide the small-size guard.
     pub fn confirmation_order(
         &self,
         active: &[bool],
@@ -270,31 +270,92 @@ impl Session {
         if !active[0] {
             return vec![];
         }
-        let timings = |i| self.summaries(i, samples, sizes);
-        let baseline = timings(0);
+        let Some(base) = self.largest_timing(0, samples, sizes) else {
+            return vec![];
+        };
         let mut order: Vec<_> = (1..active.len())
             .filter_map(|i| {
                 if !active[i] || !self.needs_confirmation(i) {
                     return None;
                 }
+                let hint = self.largest_timing(i, samples, sizes)?;
+                let median = hint.median_us;
                 let candidate = Evaluation {
                     id: "confirmation".into(),
                     passed: true,
-                    timings: timings(i),
+                    timings: vec![hint],
                 };
                 (selection::select(
-                    &baseline,
+                    std::slice::from_ref(&base),
                     std::slice::from_ref(&candidate),
                     thresholds,
                     self.mode,
                 )
                 .winner
                     == candidate.id)
-                    .then(|| (i, candidate.timings.last().unwrap().median_us))
+                    .then_some((i, median))
             })
             .collect();
         order.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
         order.into_iter().map(|(i, _)| i).collect()
+    }
+    /// Never explain an imported comparison by applying the smaller-size guard to cached data.
+    pub(crate) fn cached_not_selected_reason(
+        &self,
+        index: usize,
+        measurements: &Measurements,
+        original: &[Timing],
+        candidate: &Evaluation,
+        thresholds: crate::manifest::Thresholds,
+        decision: &selection::Decision,
+    ) -> Option<String> {
+        if decision.winner == candidate.id {
+            return None;
+        }
+        if !self.needs_confirmation(index) {
+            // The winner may come from a separate confirmation cohort. Do
+            // not describe a qualifying primary candidate as slower.
+            return (decision.winner != "original"
+                && self.hits.iter().any(Option::is_some)
+                && selection::select(
+                    original,
+                    std::slice::from_ref(candidate),
+                    thresholds,
+                    self.mode,
+                )
+                .winner
+                    == candidate.id)
+                .then(|| {
+                    format!(
+                        "another qualifying candidate was selected: {}",
+                        decision.winner
+                    )
+                });
+        }
+        if let Some(confirmation) = &measurements.cache_confirmation {
+            return Some(if confirmation.confirmed {
+                if decision.winner == "original" {
+                    format!("selection unavailable: {}", decision.reason)
+                } else {
+                    format!(
+                        "another qualifying candidate was selected: {}",
+                        decision.winner
+                    )
+                }
+            } else {
+                "not selected: unconfirmed cached timing".into()
+            });
+        }
+        let hint = Evaluation {
+            id: candidate.id.clone(),
+            passed: candidate.passed,
+            timings: candidate.timings.last().cloned().into_iter().collect(),
+        };
+        let original: &[Timing] = original.last().map_or(&[], std::slice::from_ref);
+        let nomination =
+            selection::select(original, std::slice::from_ref(&hint), thresholds, self.mode);
+        selection::not_selected_reason(original, &hint, thresholds, &nomination, self.mode)
+            .or_else(|| Some("not selected: unconfirmed cached timing".into()))
     }
     /// Crown only from fresh evidence; editable cached medians never rank finalists.
     pub fn select(
@@ -304,18 +365,26 @@ impl Session {
         measurements: &[&Measurements],
         thresholds: crate::manifest::Thresholds,
     ) -> selection::Decision {
-        let mut winner = None;
-        let mut best = f64::INFINITY;
+        // Do not compare independently calibrated or adaptively stopped
+        // timings, nor primary-run evidence with a later confirmation pair.
+        // If the qualified field is incomparable, retain its manifest order.
+        let mut qualified = Vec::new();
         for (offset, (evaluation, m)) in evaluations.iter().zip(measurements).enumerate() {
             if !evaluation.passed {
                 continue;
             }
-            let median = if self.needs_confirmation(offset + 1) {
-                m.cache_confirmation
+            if self.needs_confirmation(offset + 1) {
+                if let Some(confirmation) = m
+                    .cache_confirmation
                     .as_ref()
                     .filter(|c| c.confirmed && c.samples >= selection::minimum_samples(self.mode))
-                    .and_then(|c| c.candidate.as_ref())
-                    .map(|t| t.median_us)
+                {
+                    let rank = confirmation
+                        .common_batch_rank
+                        .as_ref()
+                        .map(|(counts, median)| (Some(counts.as_slice()), *median));
+                    qualified.push((evaluation, rank));
+                }
             } else if selection::select(
                 original,
                 std::slice::from_ref(evaluation),
@@ -325,17 +394,26 @@ impl Session {
             .winner
                 == evaluation.id
             {
-                evaluation.timings.last().map(|t| t.median_us)
-            } else {
-                None
-            };
-            if let Some(median) = median
-                && median < best
-            {
-                best = median;
-                winner = Some(evaluation.id.clone());
+                let rank = evaluation.timings.last().map(|t| (None, t.median_us));
+                qualified.push((evaluation, rank));
             }
         }
+        let winner = qualified.first().map(|(first, rank)| {
+            let rankable = rank.is_some_and(|(schedule, _)| {
+                qualified
+                    .iter()
+                    .all(|(_, rank)| rank.is_some_and(|(counts, _)| schedule == counts))
+            });
+            let best = if rankable {
+                qualified
+                    .iter()
+                    .min_by(|a, b| a.1.unwrap().1.total_cmp(&b.1.unwrap().1))
+                    .map_or(*first, |(evaluation, _)| *evaluation)
+            } else {
+                first
+            };
+            best.id.clone()
+        });
         match winner {
             Some(winner) => selection::Decision {
                 winner,
@@ -479,9 +557,9 @@ mod tests {
         let thresholds = crate::manifest::Thresholds::default();
         for n in 3..8 {
             let result = CacheConfirmation::measured(
-                1,
-                &vec![100.0; n],
-                &vec![20.0; n],
+                &[1],
+                &[vec![100.0; n]],
+                &[vec![20.0; n]],
                 thresholds,
                 Mode::Precise,
             );
@@ -489,14 +567,128 @@ mod tests {
             assert_eq!(result.reason, Some(format!("too few samples ({n}<8)")));
         }
         assert!(
-            CacheConfirmation::measured(1, &[100.0; 8], &[20.0; 8], thresholds, Mode::Precise)
-                .confirmed
+            CacheConfirmation::measured(
+                &[1],
+                &[vec![100.0; 8]],
+                &[vec![20.0; 8]],
+                thresholds,
+                Mode::Precise
+            )
+            .confirmed
         );
         assert!(
-            CacheConfirmation::measured(1, &[100.0; 3], &[20.0; 3], thresholds, Mode::Quick)
-                .confirmed
+            CacheConfirmation::measured(
+                &[1],
+                &[vec![100.0; 3]],
+                &[vec![20.0; 3]],
+                thresholds,
+                Mode::Quick
+            )
+            .confirmed
         );
     }
+    #[test]
+    fn cached_nomination_ignores_smaller_hints_and_fresh_confirmation_enforces_them() {
+        let sizes = [2, 8];
+        let thresholds = crate::manifest::Thresholds::default();
+        let mode = Mode::Precise;
+        let paired = |small, largest| vec![vec![small; 8], vec![largest; 8]];
+        let baseline = paired(10., 100.);
+        let actual_win = paired(10., 20.);
+        let apparent_win = paired(50., 20.);
+        let timing_hint = |points: &[Vec<f64>]| {
+            sizes
+                .iter()
+                .zip(points)
+                .map(|(&size, v)| crate::execution::summarize(size, v).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let entry = |points: &[Vec<f64>]| {
+            Some(Entry {
+                key: String::new(),
+                passed: true,
+                check_digest: String::new(),
+                timings: timing_hint(points),
+                samples: vec![8, 8],
+                confidence: Some(0.99),
+            })
+        };
+        let mut cache = Session {
+            mode,
+            dir: None,
+            keys: vec![],
+            hits: vec![entry(&baseline), entry(&apparent_win)],
+        };
+        // Stale data that looks slower on a smaller input cannot veto nomination.
+        assert_eq!(
+            cache.confirmation_order(&[true; 2], &[], &sizes, thresholds),
+            vec![1]
+        );
+        assert!(
+            CacheConfirmation::measured(&sizes, &baseline, &actual_win, thresholds, mode).confirmed
+        );
+        // Stale data that hides a regression cannot authorize selection.
+        cache.hits[1] = entry(&actual_win);
+        let original = timing_hint(&baseline);
+        let evaluation = Evaluation {
+            id: "rewrite".into(),
+            passed: true,
+            timings: timing_hint(&actual_win),
+        };
+        assert_eq!(
+            cache.confirmation_order(&[true; 2], &[], &sizes, thresholds),
+            vec![1]
+        );
+        assert_eq!(
+            selection::select(
+                &original,
+                std::slice::from_ref(&evaluation),
+                thresholds,
+                mode
+            )
+            .winner,
+            "rewrite"
+        );
+        let fresh = CacheConfirmation::measured(&sizes, &baseline, &apparent_win, thresholds, mode);
+        assert!(
+            fresh
+                .reason
+                .as_deref()
+                .unwrap()
+                .starts_with("regression at size 2:")
+        );
+        let measurements = Measurements {
+            cache_confirmation: Some(fresh),
+            ..Measurements::default()
+        };
+        assert_eq!(
+            cache
+                .select(&original, &[evaluation], &[&measurements], thresholds)
+                .winner,
+            "original"
+        );
+        let incomplete = CacheConfirmation::measured(
+            &sizes,
+            &baseline,
+            &[vec![10.; 7], vec![20.; 8]],
+            thresholds,
+            mode,
+        );
+        assert!(!incomplete.confirmed);
+    }
+    #[test]
+    fn confirmation_budget_protects_later_pairs() {
+        let start = Instant::now();
+        let after = |ms| start + std::time::Duration::from_millis(ms);
+        assert_eq!(
+            confirmation_deadlines(start, after(90), 3),
+            [after(30), after(60), after(90)]
+        );
+        assert_eq!(confirmation_deadlines(start, after(90), 1), [after(90)]);
+        assert_eq!(confirmation_deadlines(after(90), start, 2), [start; 2]);
+        assert!(confirmation_deadlines(start, after(90), 0).is_empty());
+    }
+
     #[test]
     fn cached_finalists_require_complete_fresh_evidence_and_rank_by_it() {
         let timing = |median| Timing {
@@ -554,9 +746,9 @@ mod tests {
             "original"
         );
         next.cache_confirmation = Some(CacheConfirmation::measured(
-            1,
-            &[100.; 3],
-            &[10.; 3],
+            &[1],
+            &[vec![100.; 3]],
+            &[vec![10.; 3]],
             thresholds,
             Mode::Quick,
         ));
@@ -566,11 +758,11 @@ mod tests {
                 .winner,
             "next"
         );
-        // Even after both confirm, use fresh medians, not the forged order.
+        // Both pairs qualify, but without common batches nothing ranks them.
         first.cache_confirmation = Some(CacheConfirmation::measured(
-            1,
-            &[100.; 3],
-            &[50.; 3],
+            &[1],
+            &[vec![100.; 3]],
+            &[vec![50.; 3]],
             thresholds,
             Mode::Quick,
         ));
@@ -578,19 +770,105 @@ mod tests {
             session
                 .select(&[timing(100.)], &candidates, &[&first, &next], thresholds)
                 .winner,
-            "next"
+            "first"
+        );
+        let first_points = [vec![50.; 8]];
+        let next_points = [vec![10., 10., 10., 70., 70., 70., 70., 70.]];
+        let evidence = |points: &[Vec<f64>], count| {
+            let mut confirmation = CacheConfirmation::measured(
+                &[1],
+                &[vec![100.; 8]],
+                points,
+                thresholds,
+                Mode::Quick,
+            );
+            assert!(confirmation.confirmed);
+            confirmation.set_common_batches(points, &[count], Mode::Quick);
+            Some(confirmation)
+        };
+        first.cache_confirmation = evidence(&first_points, 8);
+        next.cache_confirmation = evidence(&next_points, 8);
+        assert_eq!(
+            session
+                .select(&[timing(100.)], &candidates, &[&first, &next], thresholds)
+                .winner,
+            "next", // Same three batches: 10 < 50, despite the adaptive tail's median of 70.
+        );
+        next.cache_confirmation = evidence(&next_points, 1);
+        assert_eq!(
+            session
+                .select(&[timing(100.)], &candidates, &[&first, &next], thresholds)
+                .winner,
+            "first", // Same seeds, different counts: no timing comparison.
+        );
+        let mixed = Session {
+            mode: Mode::Quick,
+            dir: None,
+            keys: vec![],
+            hits: vec![None, entry(0.002), None],
+        };
+        let mixed_candidates = [
+            Evaluation {
+                id: "first".into(),
+                passed: true,
+                timings: vec![timing(0.002)],
+            },
+            Evaluation {
+                id: "next".into(),
+                passed: true,
+                timings: vec![timing(10.)],
+            },
+        ];
+        let decision = mixed.select(
+            &[timing(100.)],
+            &mixed_candidates,
+            &[&first, &next],
+            thresholds,
+        );
+        assert_eq!(decision.winner, "first"); // No numeric rank across primary/finalist data.
+        assert_eq!(
+            mixed
+                .cached_not_selected_reason(
+                    2,
+                    &next,
+                    &[timing(100.)],
+                    &mixed_candidates[1],
+                    thresholds,
+                    &decision,
+                )
+                .as_deref(),
+            Some("another qualifying candidate was selected: first")
         );
         // Three samples and both unchanged floors are mandatory.
         assert!(
-            !CacheConfirmation::measured(1, &[100.; 2], &[10.; 2], thresholds, Mode::Quick)
-                .confirmed
+            !CacheConfirmation::measured(
+                &[1],
+                &[vec![100.; 2]],
+                &[vec![10.; 2]],
+                thresholds,
+                Mode::Quick
+            )
+            .confirmed
         );
         assert!(
-            !CacheConfirmation::measured(1, &[100.; 3], &[95.; 3], thresholds, Mode::Quick)
-                .confirmed
+            !CacheConfirmation::measured(
+                &[1],
+                &[vec![100.; 3]],
+                &[vec![95.; 3]],
+                thresholds,
+                Mode::Quick
+            )
+            .confirmed
         );
         assert!(
-            !CacheConfirmation::measured(1, &[1.; 3], &[0.5; 3], thresholds, Mode::Quick).confirmed
+            !CacheConfirmation::measured(
+                &[1],
+                &[vec![1.; 3]],
+                &[vec![0.5; 3]],
+                thresholds,
+                Mode::Quick
+            )
+            .confirmed
         );
         // A discarded hint is still unconfirmed, not a new measurement.
         let parsed=crate::manifest::parse(&serde_json::to_vec(&json!({"version":1,"language":"js","known_fixes":{"enabled":false},"original":{"entry":"f","code":"function f(x){return x;}"},"candidates":[{"id":"first","source":"agent","code":"function f(x){return x;}"}],"inputs":{"seed":42,"cases":[{"args":[1]}],"types":[{"type":"number","domain":"integer"}],"generated_sizes":[2,8,24]}})).unwrap()).unwrap();

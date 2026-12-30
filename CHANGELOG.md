@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Cached timings only nominate finalists. Recheck the largest-size gain and
+  every smaller-size regression guard with fresh, matched samples.
+- Report PostgreSQL sampling projections for information; the existing wall
+  budget governs sampling. Give optional mismatch reruns a separate, short
+  budget after timing and required checks.
+- Clarify that dispatch fingerprints are maintainer test diagnostics.
+
 ## 1.9.1
 
 Fair timing for PostgreSQL and cached runs: oracle and diagnostic work stays off timed statements and workers, and cached hints are confirmed with fresh, equally primed actors.

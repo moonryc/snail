@@ -8,6 +8,10 @@ use std::{
 };
 
 #[cfg(target_os = "macos")]
+#[path = "support/cached_timing.rs"]
+mod cached_timing;
+
+#[cfg(target_os = "macos")]
 #[path = "support/timing_trace.rs"]
 mod timing_trace;
 
@@ -477,6 +481,81 @@ fn edited_precise_cache_cannot_crown_a_slower_correct_rewrite() {
 
 #[test]
 #[cfg(target_os = "macos")]
+fn inflated_original_cache_nominates_equal_javascript_but_fresh_pairs_reject_it() {
+    let mut m = manifest_value();
+    m["inputs"]["cases"] = json!([{"args":[[2]]}]);
+    m["inputs"]["types"] = json!([{"type":"array","items":{"type":"number","domain":"integer"}}]);
+    let original =
+        "function f(xs){let total=0;for(let i=0;i<10000;i++)total+=i;return xs.length+total;}";
+    m["original"]["code"] = json!(original);
+    // A renamed local exercises timing selection, unlike a comment-only copy.
+    m["candidates"][0]["code"] = json!(original.replace("total", "sum"));
+    let dir = tempfile::tempdir().unwrap();
+    let seed = run(dir.path(), &m, "precise", &[]);
+    assert_eq!(seed["decision"]["winner"], "original", "{seed:#}");
+    cached_timing::inflate_original(dir.path(), &seed, &[2, 8, 24]);
+    let report = run(
+        dir.path(),
+        &m,
+        "precise",
+        &["--cache-timings", "--timing-trace"],
+    );
+    cached_timing::rejected_fresh_finalist(&report, &[2, 8, 24]);
+    assert_confirmation_trace(&report, false);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn stale_smaller_size_cache_cannot_hide_a_fresh_javascript_regression() {
+    let mut m = manifest_value();
+    m["inputs"]["cases"] = json!([{"args":[[2]]}]);
+    m["inputs"]["types"] = json!([{"type":"array","items":{"type":"number","domain":"integer"}}]);
+    // For these even loop counts the checksum's parity stays the same. The
+    // work changes with input length, not the number of earlier calls.
+    let code = "function f(xs){let x=xs.length;const rounds=x<16?SMALL:LARGE;for(let i=0;i<rounds;i++)x=(Math.imul(x,1664525)+1013904223)|0;return xs.length+(x&1);}";
+    m["original"]["code"] = json!(code.replace("SMALL", "2000").replace("LARGE", "40000"));
+    m["candidates"][0]["code"] = json!(code.replace("SMALL", "40000").replace("LARGE", "2000"));
+    let dir = tempfile::tempdir().unwrap();
+    let seed = run(dir.path(), &m, "precise", &[]);
+    assert_eq!(seed["decision"]["winner"], "original", "{seed:#}");
+    assert!(
+        seed["candidates"][0]["not_selected_reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("regression at size "),
+        "{seed:#}"
+    );
+    cached_timing::inflate_original(dir.path(), &seed, &[2, 8]);
+    let report = run(dir.path(), &m, "precise", &["--cache-timings"]);
+    let proof = cached_timing::rejected_fresh_finalist(&report, &[2, 8, 24]);
+    let lower = proof["original"]["confidence_us"]["lower"]
+        .as_f64()
+        .unwrap();
+    let upper = proof["candidate"]["confidence_us"]["upper"]
+        .as_f64()
+        .unwrap();
+    assert!(lower - upper >= 1.0_f64.max(lower * 0.1), "{proof:#}");
+    let reason = proof["reason"].as_str().unwrap();
+    let regression = proof["smaller_sizes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|size| {
+            let n = size["size"].as_u64().unwrap();
+            reason.starts_with(&format!("regression at size {n}:"))
+        })
+        .expect("expected a freshly measured smaller-size regression");
+    assert!(regression["samples"].as_u64().unwrap() >= 8, "{proof:#}");
+    let original = regression["original"]["median_us"].as_f64().unwrap();
+    let rewrite = regression["candidate"]["median_us"].as_f64().unwrap();
+    assert!(
+        rewrite - original > 1.0_f64.max(original * 0.05),
+        "{proof:#}"
+    );
+}
+
+#[test]
+#[cfg(target_os = "macos")]
 fn cached_winner_report_distinguishes_fresh_confirmation() {
     let mut m = manifest_value();
     m["original"]["code"] = json!(
@@ -496,11 +575,12 @@ fn cached_winner_report_distinguishes_fresh_confirmation() {
         assert_eq!(primary["events"], 2, "{primary}");
         assert_eq!(timing_trace::count(primary, "check"), 2, "{primary}");
     }
+    assert_eq!(hit["execution"]["calibrated_iterations_per_size"][0], 8);
     assert!(
-        hit["execution"]["calibrated_iterations_per_size"][0]
-            .as_u64()
-            .unwrap()
-            > 8,
+        hit["candidates"][0]["measurements"]["cache_confirmation"]["calibrated_iterations_per_size"]
+            [0]
+        .as_u64()
+        .unwrap() > 8,
         "fresh confirmation must calibrate rather than sample eight calls: {hit:#}"
     );
     assert_eq!(
@@ -546,12 +626,20 @@ fn assert_confirmation_trace(report: &Value, confirmed: bool) {
     let original = timing_trace::actor(report, "confirmation", Some(1), 0);
     let rewrite = timing_trace::actor(report, "confirmation", Some(1), 1);
     let batches = timing_trace::assert_measured_pair(original, rewrite, false);
+    let confirmation = &measurements["cache_confirmation"];
+    let smaller = confirmation["smaller_sizes"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
     assert_eq!(
-        batches,
-        2 + measurements["cache_confirmation"]["samples"]
-            .as_u64()
-            .unwrap()
+        smaller.len() + 1,
+        measurements["timings_per_size"].as_array().unwrap().len()
     );
+    let expected_batches: u64 = smaller
+        .iter()
+        .chain(std::iter::once(confirmation))
+        .map(|size| 2 + size["samples"].as_u64().unwrap())
+        .sum();
+    assert_eq!(batches, expected_batches);
     let oracle = timing_trace::actor(report, "oracle", Some(1), 0);
     assert_eq!(timing_trace::count(oracle, "oracle"), batches, "{oracle}");
     assert_eq!(timing_trace::count(oracle, "check"), 1, "{oracle}");

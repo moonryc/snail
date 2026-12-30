@@ -76,21 +76,31 @@ remain in force; cleanup is never skipped to emit an unverified winner.
 ## Fresh confirmation, never a cache-only winner
 
 Cache files are editable and are not a speed authority. Imported summaries may
-order or prune candidates only. If either the candidate **or baseline** uses
-cached timing, selection requires at least 8 fresh alternating candidate /
-baseline measured rounds in precise, or 3 exploratory rounds in quick, at the largest timed size (the single point for unscaled runs),
-using the same gain floors. Every finalist gets a fresh original and candidate
+nominate and order candidates using the largest-size gain only. If either
+the candidate **or baseline** uses cached timing, selection requires at least
+8 fresh alternating candidate/baseline measured rounds in precise, or 3
+exploratory rounds in quick, at every timed size (one for unscaled runs). The
+largest-size gain and all smaller-size regression guards use only those fresh
+samples. Every finalist gets a fresh original and candidate
 worker or prepared statement, checked and warmed on the same inputs. The
 primary actors and each confirmation pair must pass their own same-context
-post-checks. The oracle is not timed. Finalists are ranked by
-fresh candidate medians, never edited cache medians. Disagreement, incomplete
+post-checks. The oracle is not timed. Finalists split the wall time remaining
+for confirmation, so one pair cannot consume a later pair's share. Only full
+all-size rounds count. Qualified finalists can be ranked by fresh medians from
+the same seeded batch prefix (3 samples in quick, 8 in precise) and the same
+batch counts. When evidence is not comparable, including fresh primary vs.
+confirmation timings, the first qualified candidate in manifest order wins.
+Edited cache medians never rank a winner. Disagreement, incomplete
 confirmation or budget exhaustion gives `not selected: unconfirmed cached timing`;
 original or another fully confirmed/qualified candidate is retained.
 
 Per-candidate `timings` is `measured`, `cached (confirmed)` or
 `cached (unconfirmed, not selected)`. `measurements.cache_confirmation` contains
-the fresh largest-size baseline/candidate summaries, sample count and verdict;
-these are distinct from imported `timings_per_size`. Confirmation is a short
+the fresh largest-size baseline/candidate summaries, sample count and verdict,
+plus paired summaries and counts in `smaller_sizes` where applicable.
+`calibrated_iterations_per_size` lists that pair's fresh calls per batch (empty
+or partial if calibration did not complete). These are distinct from imported
+`timings_per_size` and from the primary run's calibration counts. Confirmation is a short
 current-run guard, not a claim that all old cached numbers remain accurate.
 No MAC/key file is written anywhere. The existing quick budget and reserved
 post-check/report time apply to confirmation as well.
@@ -99,10 +109,10 @@ Detected repository Prettier formats candidates before cache session/key creatio
 Candidate code identity is the formatted code, not a cosmetic post-selection
 rewrite. Formatting failures cannot load/cache/authorize candidate timings.
 
-A cached loser that fails the ordinary gain/regression floors keeps that actual
-reason (for example, `largest size: ... slower`); it does not need fresh winner
-confirmation. Only a candidate qualifying on the imported comparison is rejected
-as `unconfirmed cached timing` when fresh confirmation fails or is incomplete.
+An imported comparison can fail to nominate a candidate on the largest-size
+gain hint alone (for example, `largest size: ... slower`). The cache cannot
+confirm or veto the smaller-size guard. A nomination that fails fresh confirmation
+is labelled `unconfirmed cached timing`; see the confirmation reason for details.
 Virtual enum definitions and the complete generated-input contract enter cache
 identity.
 
@@ -111,5 +121,6 @@ keeps its per-mode work target (20 ms precise, 2 ms quick), while the fastest
 observed body targets a 1 ms floor,
 subject to the unchanged input-memory and slowest-variant wall caps. Two
 calibration batches are excluded from measured samples. Fresh cached-winner
-confirmation likewise calibrates two checked batches before 8–128 fresh measured pairs in precise (until a bound decision or
-budget/sample cap), or 3 in quick. Tiny helpers are not exempt from timing qualification.
+confirmation likewise calibrates two checked batches per size before 8–128 fresh
+measured pairs per size in precise (until a bound decision or budget/sample cap),
+or 3 in quick. Tiny helpers are not exempt from timing qualification.

@@ -42,12 +42,15 @@ in a successful report with original retention if needed.
   count against this cap.
 - `pre_run_estimate` (precise only, after complete primary calibration):
   `{setup_ms, round_ms, min_rounds, min_estimated_ms, max_rounds, estimated_ms,
-  limit_ms}`. Setup is elapsed setup/check/calibration time plus an allowance
+  limit_ms, limit_enforced}`. `limit_enforced` is false for PostgreSQL and true
+  for worker-backed evaluation. Setup is elapsed setup/check/calibration time plus an allowance
   for final checks; the estimated round wall sums calibrated batches across
   sizes for surviving variants with fresh primary samples, plus the oracle.
-  Only `min_estimated_ms = setup_ms + min_rounds * round_ms` (8 rounds) is
-  compared against the 600 s limit. `estimated_ms = setup_ms + max_rounds *
-  round_ms` is the informational 128-round worst-case projection, before
+  For worker-backed evaluation, only `min_estimated_ms = setup_ms + min_rounds *
+  round_ms` (8 rounds) is compared against the 600 s limit. PostgreSQL reports
+  the estimate for information; its 60 s evaluation budget governs sampling.
+  `estimated_ms = setup_ms + max_rounds * round_ms` is the informational
+  128-round worst-case projection, before
   adaptive stopping or the wall cap. Not present if calibration did not
   finish or all primary timings were imported. Named workload input sets
   report their respective projections under `input_sets`.
@@ -159,7 +162,7 @@ in a successful report with original retention if needed.
   keys, or null), `collection` (array/string or null), the selection rule,
   `memo_sensitive`, and `correctness_nested_array_lengths` (`[9,17,64]`).
   `iterations_per_sample` is the initial maximum (8);
-  `calibrated_iterations_per_size` gives actual measured calls per batch;
+  `calibrated_iterations_per_size` gives the primary run's calls per batch;
   `target_sample_us` is 2000 in quick mode and 20000 in precise mode (subject to memory/wall clamps). Startup
   includes setup/probe plus variant startup. Validation measures completed
   correctness requests. Total covers evaluation and worker cleanup, not parsing,
@@ -181,14 +184,22 @@ This grouping relaxes only peer order, never exact metadata/NULL/cell equality.
 
 ## Timing dispatch trace
 
-`--timing-trace` adds `timing_trace` for diagnostics. Each actor has a `role`,
+`--timing-trace` adds `timing_trace` for maintainer diagnostics only. Each actor has a `role`,
 `pair` identifying the finalist when in a confirmation pair, `variant`
 (the original is 0 and candidates start at 1), total `events`, an
 `operations` count map, and a SHA-256 fingerprint of the ordered dispatch
 names and trusted scheduler coordinates. Compare fingerprints and operation
-counts between timed actors in the same input set and phase. The trace omits
-source, argument values, replies, and protocol nonces. It is not correctness
-or timing evidence; omit the flag when collecting performance measurements.
+counts between like-for-like timed actors in the same input set and phase.
+SQL confirmation actors may also include `confirm_checkpoints`: bounded
+`{calls, sha256}` snapshots at confirmation batch boundaries. `calls` counts
+confirmation dispatches, and each hash covers the actor history through that
+prefix. Compare a retained completed prefix even if a later lap was discarded.
+A difference means those recorded dispatch histories were not symmetric;
+in a test that expects parity, investigate the scheduler or an early actor
+failure. The selector does not enforce trace parity at runtime. The trace omits
+source, argument values, replies, and protocol nonces; it is not a record of
+every operation, a correctness check, or a timing result. Omit the flag when
+collecting performance measurements.
 If `truncated` is true, a trace limit was reached and actor comparisons are
 incomplete. Workload runs can report multiple actor groups in input-set order.
 
@@ -220,10 +231,12 @@ See [diagnostic limits and rules](known-fixes.md).
 Each candidate has `timings: measured`, `cached (confirmed)` or
 `cached (unconfirmed, not selected)`. For imported comparisons,
 `measurements.cache_confirmation` exposes the fresh alternating largest-size
-comparison (at least 8 measured pairs in precise, 3 in quick, or an incomplete
-reason). Each timing point carries its actual sample count; imported counts
-remain historical and do not substitute for fresh confirmation. Imported timing summaries alone can never
-select a winner, including when only the baseline was cached. A failed or
+comparison, pair-specific fresh `calibrated_iterations_per_size` and paired
+summaries in `smaller_sizes` when applicable. A confirmed
+comparison has at least 8 measured pairs per size in precise or 3 in quick,
+with the gain and regression guards evaluated on those pairs alone. Each timing
+point carries its actual sample count. Historical counts cannot substitute for
+fresh confirmation, including when only the baseline was cached. A failed or
 budget-limited confirmation is labelled `not selected: unconfirmed cached timing`.
 See [cache policy](cache.md).
 
@@ -271,9 +284,10 @@ field: no package-directory grants remain. An empty
 allowlist has empty arrays/null lockfile fields. These paths stay in the report,
 never the usage journal or unhashed cache metadata.
 
-`not selected: unconfirmed cached timing` applies only to a would-be cached
-winner. Cached losers keep the selector's actual gain/regression reason; their
-unconfirmed provenance does not mean confirmation was necessary or attempted.
+`not selected: unconfirmed cached timing` applies to a nomination that did not
+confirm. If the largest-size hint did not nominate the candidate, its reason
+explains that hint. Cached smaller-size medians are not used for rejection; a
+fresh regression is reported in `measurements.cache_confirmation.reason`.
 
 For generated arrays with `unique_by`, `execution.scaling.unique_arrays` lists
 paths and requested/actual length pairs from initial correctness and size

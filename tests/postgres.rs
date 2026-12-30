@@ -7,6 +7,13 @@ use std::time::Instant;
 use postgres::{Client, NoTls};
 use serde_json::{Value, json};
 
+#[path = "support/cached_timing.rs"]
+mod cached_timing;
+
+// The real-server suite checks that no scratch database remains on the server.
+// Keep that assertion isolated from the separately runnable cache proof.
+static PG_FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn manifest(template: &str, original: &str, candidates: &[(&str, &str)]) -> Value {
     json!({"version":1,"language":"sql","original":{"code":original},
         "candidates":candidates.iter().map(|(id,code)|json!({"id":id,"code":code,"source":"agent"})).collect::<Vec<_>>(),
@@ -217,6 +224,8 @@ fn postgres_primary_statement_history(url: &str, template: &str) {
     let report = traced_run(url, &m, work.path(), &["--no-cache"]);
     let base = actor(&report, "primary", None, 0);
     let same = actor(&report, "primary", None, 1);
+    checks_passed(&report);
+    assert_eq!(report["decision"]["winner"], "original", "{report:#}");
     statements_agree(base, same);
     assert_eq!(base["operations"]["preflight"], 17);
     assert_eq!(base["operations"]["postcheck"], 17);
@@ -316,9 +325,12 @@ fn postgres_cached_pair_statement_histories(url: &str, template: &str) {
         let rewrite = actor(&report, "confirmation", Some(i), i);
         statements_agree(base, rewrite);
         let operations = &base["operations"];
-        let count = report["postgres"]["calibrated_iterations_per_size"][2]
-            .as_u64()
-            .unwrap();
+        let count: u64 = report["postgres"]["calibrated_iterations_per_size"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|iterations| iterations.as_u64().unwrap())
+            .sum();
         let c = &report["candidates"][i - 1]["measurements"]["cache_confirmation"];
         let fresh_samples = c["samples"].as_u64().unwrap();
         assert!(fresh_samples >= 8 && c["confirmed"] == true, "{report:#}");
@@ -376,6 +388,150 @@ fn postgres_mixed_workload_projection(url: &str, template: &str) {
 }
 
 #[test]
+fn inflated_original_cache_nominates_equal_postgres_but_fresh_pairs_reject_it() {
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!(
+            "SKIP PostgreSQL cache proof: set SNAIL_TEST_PG_URL to a disposable server (CI runs it)"
+        );
+        return;
+    };
+    let _serial = PG_FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let template = Template {
+        url: url.clone(),
+        name: format!("snail_tpl_cache_aa_{}", std::process::id()),
+    };
+    let out = refresh(
+        &url,
+        &template.name,
+        "CREATE TABLE entries (n int) WITH (autovacuum_enabled=false); INSERT INTO entries SELECT generate_series(1,20000)",
+    );
+    assert!(out.status.success(), "{out:?}");
+    // A table alias rename preserves the plan and results but uses different
+    // source text, rather than an identical-query veto.
+    let m = manifest(
+        &template.name,
+        "SELECT sum(a.n) FROM entries AS a WHERE a.n > $1",
+        &[("rename", "SELECT sum(b.n) FROM entries AS b WHERE b.n > $1")],
+    );
+    let work = tempfile::tempdir().unwrap();
+    let seed = traced_run(&url, &m, work.path(), &[]);
+    assert_eq!(seed["decision"]["winner"], "original", "{seed:#}");
+    cached_timing::inflate_original(work.path(), &seed, &[10, 30, 60]);
+    let report = traced_run(&url, &m, work.path(), &["--cache-timings"]);
+    cached_timing::rejected_fresh_finalist(&report, &[10, 30, 60]);
+    checks_passed(&report);
+    let original = actor(&report, "confirmation", Some(1), 0);
+    let rewrite = actor(&report, "confirmation", Some(1), 1);
+    statements_agree(original, rewrite);
+    for operation in ["prime", "warmup", "confirm", "pair_postcheck"] {
+        assert!(
+            original["operations"][operation].as_u64().unwrap() > 0,
+            "{original:#}"
+        );
+    }
+}
+
+#[test]
+fn cached_postgres_skewed_parameter_cost_does_not_win() {
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!("SKIP PostgreSQL skew proof: set SNAIL_TEST_PG_URL to a disposable server");
+        return;
+    };
+    let _serial = PG_FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let template = Template {
+        url: url.clone(),
+        name: format!("snail_tpl_skew_{}", std::process::id()),
+    };
+    let out = refresh(
+        &url,
+        &template.name,
+        "CREATE TABLE small (n int) WITH (autovacuum_enabled=false); INSERT INTO small SELECT generate_series(1,2000); CREATE TABLE large (n int) WITH (autovacuum_enabled=false); INSERT INTO large SELECT generate_series(1,100000)",
+    );
+    assert!(out.status.success(), "{out:?}");
+    // Both queries always return the same bigint zero. The candidate avoids a
+    // scan for four fifths of values, but scans 50x as many rows for the rest.
+    // Jitter supplies both classes within the normal per-sample input batches.
+    let mut m = manifest(
+        &template.name,
+        "SELECT count(*) AS result FROM small WHERE n + 0 < 0 AND $1 >= 0",
+        &[(
+            "skew",
+            "SELECT CASE WHEN $1 % 5 = 0 THEN (SELECT count(*) FROM large WHERE n + 0 < 0) ELSE 0::bigint END AS result",
+        )],
+    );
+    for scale in m["postgres"]["scales"].as_array_mut().unwrap() {
+        scale["args"] = json!([1000]);
+        scale["jitter"] = json!([100]);
+    }
+    let work = tempfile::tempdir().unwrap();
+    let seed = traced_run(&url, &m, work.path(), &[]);
+    cached_timing::inflate_original(work.path(), &seed, &[10, 30, 60]);
+    let report = traced_run(&url, &m, work.path(), &["--cache-timings"]);
+    let proof = cached_timing::rejected_fresh_finalist(&report, &[10, 30, 60]);
+    checks_passed(&report);
+    let base = actor(&report, "confirmation", Some(1), 0);
+    let candidate = actor(&report, "confirmation", Some(1), 1);
+    let samples = proof["samples"].as_u64().unwrap();
+    let iterations = proof["calibrated_iterations_per_size"].as_array().unwrap();
+    let completed = samples * iterations.iter().map(|n| n.as_u64().unwrap()).sum::<u64>();
+    for actor in [base, candidate] {
+        let count = actor["operations"]["confirm"].as_u64().unwrap();
+        assert!(count >= completed, "missing completed calls: {actor:#}");
+        assert!(
+            count <= completed + iterations.iter().map(|n| n.as_u64().unwrap()).sum::<u64>(),
+            "more than a discarded lap: {actor:#}"
+        );
+    }
+    let checkpoint = |actor: &Value| {
+        actor["confirm_checkpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["calls"] == completed)
+            .unwrap()["sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        checkpoint(base),
+        checkpoint(candidate),
+        "completed actor prefixes differ"
+    );
+    assert!(
+        completed > samples * 3,
+        "confirmation must use batches, not single calls: {report:#}"
+    );
+    assert_eq!(iterations.len(), 3);
+    // Recompute the documented seeded input schedule for every completed
+    // confirmation batch; the matching actor trace proves those calls ran.
+    for (scale, count) in iterations.iter().enumerate() {
+        let mut fast = 0;
+        let mut slow = 0;
+        for round in 2..(2 + samples) {
+            let ordinal = (1u64 << 63) | (round * 3 + scale as u64);
+            for call in 0..count.as_u64().unwrap() {
+                let mut x = 42u64
+                    ^ ordinal.wrapping_mul(0x9e3779b97f4a7c15)
+                    ^ call.wrapping_mul(0xd1b54a32d192ed03);
+                x ^= x >> 30;
+                x = x.wrapping_mul(0xbf58476d1ce4e5b9);
+                x ^= x >> 27;
+                if (1000 + x % 101).is_multiple_of(5) {
+                    slow += 1;
+                } else {
+                    fast += 1;
+                }
+            }
+        }
+        assert!(
+            slow > 0 && fast > slow,
+            "scale {scale}: fast={fast}, slow={slow}"
+        );
+    }
+}
+
+#[test]
 fn real_postgres_contract() {
     let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
         eprintln!(
@@ -383,6 +539,7 @@ fn real_postgres_contract() {
         );
         return;
     };
+    let _serial = PG_FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     eprintln!("PostgreSQL tests: caller-supplied disposable server; TZ=UTC; URL redacted");
     let start = Instant::now();
     let mut admin = Client::connect(&url, NoTls).unwrap();
