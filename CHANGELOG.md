@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.9.1
+
+Fair timing for PostgreSQL and cached runs: oracle and diagnostic work stays off timed statements and workers, and cached hints are confirmed with fresh, equally primed actors.
 
 - Isolate PostgreSQL oracle and diagnostic executions from timed prepared
   statements. Confirm cached hints with fresh, equally primed timing actors.
