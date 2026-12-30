@@ -471,19 +471,38 @@ fn cached_postgres_skewed_parameter_cost_does_not_win() {
     checks_passed(&report);
     let base = actor(&report, "confirmation", Some(1), 0);
     let candidate = actor(&report, "confirmation", Some(1), 1);
-    statements_agree(base, candidate);
-    let count = base["operations"]["confirm"].as_u64().unwrap();
     let samples = proof["samples"].as_u64().unwrap();
+    let iterations = proof["calibrated_iterations_per_size"].as_array().unwrap();
+    let completed = samples * iterations.iter().map(|n| n.as_u64().unwrap()).sum::<u64>();
+    for actor in [base, candidate] {
+        let count = actor["operations"]["confirm"].as_u64().unwrap();
+        assert!(count >= completed, "missing completed calls: {actor:#}");
+        assert!(
+            count <= completed + iterations.iter().map(|n| n.as_u64().unwrap()).sum::<u64>(),
+            "more than a discarded lap: {actor:#}"
+        );
+    }
+    let checkpoint = |actor: &Value| {
+        actor["confirm_checkpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["calls"] == completed)
+            .unwrap()["sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        checkpoint(base),
+        checkpoint(candidate),
+        "completed actor prefixes differ"
+    );
     assert!(
-        count > samples * 3,
+        completed > samples * 3,
         "confirmation must use batches, not single calls: {report:#}"
     );
-    let iterations = proof["calibrated_iterations_per_size"].as_array().unwrap();
     assert_eq!(iterations.len(), 3);
-    assert_eq!(
-        count,
-        samples * iterations.iter().map(|n| n.as_u64().unwrap()).sum::<u64>()
-    );
     // Recompute the documented seeded input schedule for every completed
     // confirmation batch; the matching actor trace proves those calls ran.
     for (scale, count) in iterations.iter().enumerate() {

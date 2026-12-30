@@ -54,6 +54,7 @@ pub struct PreRunEstimate {
     pub max_rounds: usize,
     pub estimated_ms: f64,
     pub limit_ms: u64,
+    pub limit_enforced: bool,
 }
 
 #[derive(Serialize)]
@@ -380,7 +381,12 @@ impl<'a> Report<'a> {
     const RUNTIME_ESTIMATE_LIMIT_MS: u64 = 600_000;
 
     /// Project minimum and maximum primary sampling, before adaptive stopping or the wall cap.
-    pub(crate) fn describe_runtime_estimate(&mut self, setup: Duration, round: Duration) {
+    pub(crate) fn describe_runtime_estimate(
+        &mut self,
+        setup: Duration,
+        round: Duration,
+        limit_enforced: bool,
+    ) {
         if !matches!(self.mode, Mode::Precise) {
             return;
         }
@@ -395,11 +401,12 @@ impl<'a> Report<'a> {
             max_rounds,
             estimated_ms: project(max_rounds).as_secs_f64() * 1000.0,
             limit_ms: Self::RUNTIME_ESTIMATE_LIMIT_MS,
+            limit_enforced,
         });
     }
 
     pub(crate) fn record_runtime_estimate(&mut self, setup: Duration, round: Duration) -> bool {
-        self.describe_runtime_estimate(setup, round);
+        self.describe_runtime_estimate(setup, round, true);
         let Some(estimate) = &self.pre_run_estimate else {
             return false;
         };
@@ -833,6 +840,7 @@ mod tests {
             assert_eq!(estimate["min_rounds"], 8);
             assert_eq!(estimate["max_rounds"], 128);
             assert_eq!(estimate["limit_ms"], 600_000);
+            assert_eq!(estimate["limit_enforced"], true);
             let check_millis = |field: &str, expected: u64| {
                 assert!((estimate[field].as_f64().unwrap() - expected as f64).abs() < 1e-6);
             };

@@ -2719,7 +2719,7 @@ fn describe_primary_projection(
     // wall cap. Even pricing eight full laps cannot hit the generic 600 s
     // refusal. (The postcheck allowance is itself at most one setup.) The
     // sampling deadline, not a second measurement lap, governs PG sampling.
-    report.describe_runtime_estimate(elapsed_setup.saturating_add(postcheck_wall), round);
+    report.describe_runtime_estimate(elapsed_setup.saturating_add(postcheck_wall), round, false);
 }
 
 enum BatchFailure {
@@ -4005,6 +4005,7 @@ mod tests {
         assert_eq!(estimate.setup_ms, 18_000.);
         assert_eq!(estimate.round_ms, 38_000.);
         assert_eq!(estimate.min_rounds, 8);
+        assert!(!estimate.limit_enforced);
         assert_eq!(estimate.min_estimated_ms, 322_000.);
         assert!(estimate.min_estimated_ms > 60_000.);
         assert!(estimate.min_estimated_ms < estimate.limit_ms as f64);

@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 const MAX_ACTORS: usize = 2048;
 const MAX_EVENTS: u64 = 2_000_000;
+const MAX_CHECKPOINTS: usize = 4096;
 
 #[derive(Serialize)]
 pub struct Trace {
@@ -23,6 +24,14 @@ struct ActorTrace {
     events: u64,
     sha256: String,
     operations: BTreeMap<&'static str, u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    confirm_checkpoints: Vec<ConfirmCheckpoint>,
+}
+
+#[derive(Clone, Serialize)]
+struct ConfirmCheckpoint {
+    calls: u64,
+    sha256: String,
 }
 
 #[derive(Default)]
@@ -30,6 +39,7 @@ struct Collector {
     truncated: bool,
     actors: Vec<ActorState>,
     events: u64,
+    checkpoints: usize,
 }
 
 struct ActorState {
@@ -38,6 +48,8 @@ struct ActorState {
     variant: usize,
     events: u64,
     digest: Sha256,
+    last_was_confirm: bool,
+    confirm_checkpoints: Vec<ConfirmCheckpoint>,
     operations: BTreeMap<&'static str, u64>,
 }
 
@@ -75,6 +87,7 @@ pub fn collect<T>(enabled: bool, evaluate: impl FnOnce() -> T) -> (T, Option<Tra
                 events: actor.events,
                 sha256: format!("{:x}", actor.digest.clone().finalize()),
                 operations: actor.operations.clone(),
+                confirm_checkpoints: actor.confirm_checkpoints.clone(),
             })
             .collect(),
     };
@@ -101,6 +114,8 @@ pub(crate) fn actor(role: &'static str, pair: Option<usize>, variant: usize) -> 
             variant,
             events: 0,
             digest: Sha256::new(),
+            last_was_confirm: false,
+            confirm_checkpoints: Vec::new(),
             operations: BTreeMap::new(),
         });
         drop(state);
@@ -115,8 +130,26 @@ impl Actor {
             state.truncated = true;
             return;
         }
+        // A digest at each completed SQL confirmation batch boundary allows
+        // comparing retained prefixes even when a later lap is discarded.
+        let actor = &state.actors[self.slot];
+        let boundary =
+            actor.last_was_confirm && (operation != "confirm" || coordinates.last() == Some(&0));
+        if boundary {
+            if state.checkpoints == MAX_CHECKPOINTS {
+                state.truncated = true;
+            } else {
+                state.checkpoints += 1;
+                let actor = &mut state.actors[self.slot];
+                actor.confirm_checkpoints.push(ConfirmCheckpoint {
+                    calls: actor.operations["confirm"],
+                    sha256: format!("{:x}", actor.digest.clone().finalize()),
+                });
+            }
+        }
         state.events += 1;
         let actor = &mut state.actors[self.slot];
+        actor.last_was_confirm = operation == "confirm";
         actor.events += 1;
         *actor.operations.entry(operation).or_default() += 1;
         actor.digest.update((operation.len() as u64).to_le_bytes());
@@ -152,6 +185,37 @@ impl Actor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn confirmation_checkpoints_compare_completed_prefix_with_discarded_tail() {
+        let (_, trace) = collect(true, || {
+            for variant in 0..3 {
+                let actor = actor("confirmation", Some(1), variant).unwrap();
+                actor.record("prime", &[0]);
+                for call in 0..2 {
+                    actor.record("confirm", &[0, if variant == 2 { 4 } else { 2 }, call]);
+                }
+                if variant == 0 {
+                    actor.record("confirm", &[1, 3, 0]);
+                }
+                actor.record("postcheck", &[0]);
+            }
+        });
+        let trace = trace.unwrap();
+        let [a, b, wrong] = &trace.actors[..] else {
+            panic!("expected pair")
+        };
+        assert_ne!(a.sha256, b.sha256);
+        assert_eq!(a.confirm_checkpoints[0].calls, 2);
+        assert_eq!(
+            a.confirm_checkpoints[0].sha256,
+            b.confirm_checkpoints[0].sha256
+        );
+        assert_ne!(
+            a.confirm_checkpoints[0].sha256,
+            wrong.confirm_checkpoints[0].sha256
+        );
+    }
+
     #[test]
     fn digest_identifies_order_and_coordinates_not_actor_identity_or_private_data() {
         use serde_json::json;

@@ -42,7 +42,8 @@ in a successful report with original retention if needed.
   count against this cap.
 - `pre_run_estimate` (precise only, after complete primary calibration):
   `{setup_ms, round_ms, min_rounds, min_estimated_ms, max_rounds, estimated_ms,
-  limit_ms}`. Setup is elapsed setup/check/calibration time plus an allowance
+  limit_ms, limit_enforced}`. `limit_enforced` is false for PostgreSQL and true
+  for worker-backed evaluation. Setup is elapsed setup/check/calibration time plus an allowance
   for final checks; the estimated round wall sums calibrated batches across
   sizes for surviving variants with fresh primary samples, plus the oracle.
   For worker-backed evaluation, only `min_estimated_ms = setup_ms + min_rounds *
@@ -189,6 +190,10 @@ This grouping relaxes only peer order, never exact metadata/NULL/cell equality.
 `operations` count map, and a SHA-256 fingerprint of the ordered dispatch
 names and trusted scheduler coordinates. Compare fingerprints and operation
 counts between like-for-like timed actors in the same input set and phase.
+SQL confirmation actors may also include `confirm_checkpoints`: bounded
+`{calls, sha256}` snapshots at confirmation batch boundaries. `calls` counts
+confirmation dispatches, and each hash covers the actor history through that
+prefix. Compare a retained completed prefix even if a later lap was discarded.
 A difference means those recorded dispatch histories were not symmetric;
 in a test that expects parity, investigate the scheduler or an early actor
 failure. The selector does not enforce trace parity at runtime. The trace omits
