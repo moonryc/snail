@@ -126,6 +126,7 @@ fn empty_candidates_emit_only_original_and_report_inside_workdir() {
     );
     let report: Value =
         serde_json::from_slice(&fs::read(parent.path().join("work/report.json")).unwrap()).unwrap();
+    assert_eq!(report["timing_method"], "symmetric-2");
     assert_eq!(
         report["decision"],
         json!({"winner":"original", "reason":"no_candidates"})

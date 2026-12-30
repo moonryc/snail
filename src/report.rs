@@ -15,6 +15,7 @@ pub struct Report<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub input_sets: Vec<crate::workload::InputSetReport>,
     pub tool_version: &'static str,
+    pub timing_method: &'static str,
     #[serde(skip_serializing_if = "<[crate::code_file::Record]>::is_empty")]
     pub code_files: &'a [crate::code_file::Record],
     pub manifest_hash: &'a str,
@@ -75,6 +76,23 @@ pub struct CandidateReport<'a> {
     pub style_checks: Vec<StyleCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub formatting: Option<&'a crate::execution::Formatting>,
+}
+
+impl CandidateReport<'_> {
+    pub(crate) fn record_cache_confirmation(
+        &mut self,
+        confirmation: CacheConfirmation,
+        budget_incomplete: bool,
+    ) {
+        if budget_incomplete {
+            debug_assert!(!confirmation.confirmed);
+            self.reason = Some(format!(
+                "not selected: cache confirmation incomplete ({})",
+                confirmation.reason.as_deref().unwrap_or("budget reached"),
+            ));
+        }
+        self.measurements.cache_confirmation = Some(confirmation);
+    }
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -450,7 +468,12 @@ impl<'a> Report<'a> {
     pub fn budget_reached(parsed: &'a ParsedManifest, mode: Mode, context: &str) -> Self {
         let mut report = Self::step1(parsed, mode);
         report.quick_budget_reached = true;
-        let reason = format!("quick budget reached: {context}; original retained");
+        let budget = if matches!(mode, Mode::Quick) {
+            "quick budget reached"
+        } else {
+            "evaluation budget reached"
+        };
+        let reason = format!("{budget}: {context}; original retained");
         report.decision = Decision::original(&reason);
         report.original_measurements.sampling_status = Some(reason);
         report
@@ -460,6 +483,7 @@ impl<'a> Report<'a> {
             known_fixes: parsed.known_fix_rules.clone(),
             input_sets: Vec::new(),
             tool_version: env!("CARGO_PKG_VERSION"),
+            timing_method: "symmetric-2",
             manifest_hash: &parsed.hash,
             code_files: &parsed.code_files,
             mode,

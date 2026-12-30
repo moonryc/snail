@@ -2204,6 +2204,32 @@ pub struct SqlDetails {
     pub explain_winner: Vec<String>,
 }
 
+impl SqlDetails {
+    fn new(pg: &PostgresOptions, mode: Mode, seed: u32, ordered: bool) -> Self {
+        Self {
+            template: pg.template.clone(),
+            scratch_cleaned: false,
+            ordered,
+            ordering_policy: String::new(),
+            order_note: None,
+            writing: pg.writing,
+            statement_timeout_ms: pg.statement_timeout_ms,
+            lock_timeout_ms: 100,
+            idle_in_transaction_session_timeout_ms: 2000,
+            seed,
+            calibrated_iterations_per_size: vec![1; pg.scales.len()],
+            target_sample_us: if matches!(mode, Mode::Quick) {
+                2_000
+            } else {
+                20_000
+            },
+            total_wall_ms: 0.,
+            explain_original: vec![],
+            explain_winner: vec![],
+        }
+    }
+}
+
 fn verify_tables(
     client: &mut Client,
     tables: &BTreeSet<String>,
@@ -2538,40 +2564,24 @@ pub fn evaluate_cached<'a>(
             fingerprint.as_deref(),
             mode,
         );
-        let details = SqlDetails {
-            template: pg.template.clone(),
-            scratch_cleaned: false,
-            ordered: checked[0].ordered,
-            ordering_policy: String::new(),
-            order_note: None,
-            writing: pg.writing,
-            statement_timeout_ms: pg.statement_timeout_ms,
-            lock_timeout_ms: 100,
-            idle_in_transaction_session_timeout_ms: 2000,
-            seed: parsed.generation_seed,
-            calibrated_iterations_per_size: vec![1; pg.scales.len()],
-            target_sample_us: if matches!(mode, Mode::Quick) {
-                2_000
-            } else {
-                20_000
-            },
-            total_wall_ms: 0.,
-            explain_original: vec![],
-            explain_winner: vec![],
-        };
-        report.postgres = Some(details);
+        report.postgres = Some(SqlDetails::new(
+            pg,
+            mode,
+            parsed.generation_seed,
+            checked[0].ordered,
+        ));
         evaluate_queries(
             &mut client,
             parsed,
             mode,
             pg,
             &codes,
-            &checked,
             &tables,
             &mut report,
             start,
             deadline,
             &cache,
+            Instant::now,
         )?;
         report.refresh_timing_sources(&cache);
         cache.store(&report);
@@ -2969,12 +2979,12 @@ fn evaluate_queries(
     mode: Mode,
     pg: &PostgresOptions,
     codes: &[&str],
-    _checked: &[Checked],
     tables: &BTreeSet<String>,
     report: &mut Report<'_>,
     start: Instant,
     deadline: Instant,
     cache: &crate::cache::Session,
+    primary_admission_now: impl Fn() -> Instant,
 ) -> Result<(), Error> {
     let types: Vec<_> = pg
         .parameters
@@ -3448,7 +3458,7 @@ fn evaluate_queries(
             capped = true;
             break;
         };
-        if sampling_cutoff(&active).saturating_duration_since(Instant::now())
+        if sampling_cutoff(&active).saturating_duration_since(primary_admission_now())
             < previous_round.mul_f64(1.4)
         {
             capped = true;
@@ -3579,7 +3589,7 @@ fn evaluate_queries(
             };
             let mut confirmation = crate::report::CacheConfirmation::incomplete(reason.into());
             confirmation.calibrated_iterations_per_size = iterations[..calibrated_scales].to_vec();
-            report.candidates[index - 1].measurements.cache_confirmation = Some(confirmation);
+            report.candidates[index - 1].record_cache_confirmation(confirmation, true);
             continue;
         }
         let oracle = oracle.as_ref().expect("SQL calibration requires an oracle");
@@ -3721,7 +3731,10 @@ fn evaluate_queries(
         match result {
             Ok((confirmation, confirmation_budget)) => {
                 capped |= confirmation_budget;
-                report.candidates[index - 1].measurements.cache_confirmation = Some(confirmation);
+                let budget_incomplete =
+                    confirmation_budget && confirmation.samples < selection::minimum_samples(mode);
+                report.candidates[index - 1]
+                    .record_cache_confirmation(confirmation, budget_incomplete);
             }
             Err((i, reason)) => {
                 // A postcheck deliberately runs beyond the sampling cutoff.
@@ -3747,7 +3760,7 @@ fn evaluate_queries(
         m.post_timing_checks_passed = active[i];
         m.sampling_status = Some(
             if capped {
-                "quick budget reached / wall-budget cap; complete earlier rounds retained"
+                "evaluation budget reached; complete earlier rounds retained"
             } else if matches!(mode, Mode::Quick) {
                 "quick exploratory range"
             } else {
@@ -4017,6 +4030,75 @@ mod tests {
         let estimate = report.pre_run_estimate.as_ref().unwrap();
         assert!(estimate.min_estimated_ms > estimate.limit_ms as f64);
         assert_eq!(report.decision.reason, initial_decision);
+    }
+
+    #[test]
+    fn postgres_workload_cutoff_before_first_primary_lap_has_no_estimate() {
+        let _database_lock = database_test_lock();
+        let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+            eprintln!("SKIP PostgreSQL workload cutoff: disposable server URL unset");
+            return;
+        };
+        let mut parsed = crate::manifest::parse(
+            br#"{
+                "version":1,"language":"sql",
+                "original":{"code":"SELECT $1::int AS n"},
+                "candidates":[{"id":"copy","code":"SELECT ($1 + 0)::int AS n","source":"agent"}],
+                "inputs":{"cases":[{"args":[1]},{"args":[2]}]},
+                "postgres":{"template":"fixture","parameters":[{"type":"int"}],
+                    "scales":[{"size":1,"args":[1],"jitter":[1]},
+                        {"size":2,"args":[2],"jitter":[1]},{"size":3,"args":[3],"jitter":[1]}]}
+            }"#,
+        )
+        .unwrap();
+        parsed.active_workload = true;
+        let pg = parsed.manifest.postgres.as_mut().unwrap();
+        pg.active_workload = Some(vec![vec![Value::from(1)], vec![Value::from(2)]]);
+        let mode = Mode::Precise;
+        let pg = parsed.manifest.postgres.as_ref().unwrap();
+        let mut report = Report::step1(&parsed, mode);
+        report.postgres = Some(SqlDetails::new(pg, mode, parsed.generation_seed, false));
+        let cache = crate::cache::Session::new(None, &parsed, "test", None, mode);
+        let mut client = Client::connect(&url, NoTls).unwrap();
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(60);
+        evaluate_queries(
+            &mut client,
+            &parsed,
+            mode,
+            pg,
+            &[
+                &parsed.manifest.original.code,
+                &parsed.manifest.candidates[0].code,
+            ],
+            &BTreeSet::new(),
+            &mut report,
+            start,
+            deadline,
+            &cache,
+            // Advance the admission clock at the primary lap boundary only.
+            // Real SQL calibration and reserved post-checks still run.
+            || deadline,
+        )
+        .unwrap();
+        assert!(report.pre_run_estimate.is_none());
+        assert_eq!(report.decision.winner, "original");
+        assert_eq!(report.decision.reason, "baseline_timing_incomplete");
+        assert!(!report.quick_budget_reached);
+        for m in [
+            &report.original_measurements,
+            &report.candidates[0].measurements,
+        ] {
+            assert!(
+                m.sampling_status
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("evaluation budget reached")
+            );
+            assert_eq!(m.samples_per_size, [0, 0, 0]);
+            assert_eq!(m.timed_calls_checked, 6);
+            assert!(m.post_timing_checks_passed);
+        }
     }
 
     #[test]

@@ -448,6 +448,56 @@ mod tests {
         assert!(!first.same_context(&capture(&report)));
     }
     #[test]
+    fn workload_cannot_qualify_against_original_with_failed_finish() {
+        use crate::selection::{ConfidenceRange, Timing};
+        let parsed = crate::manifest::parse(
+            br#"{
+            "version":1,"language":"js",
+            "original":{"code":"function f(){return 0}","entry":"f"},
+            "candidates":[{"id":"alternative","code":"function f(){return (0)}","source":"agent"}],
+            "inputs":{"cases":[{"args":[]}]}
+        }"#,
+        )
+        .unwrap();
+        let mut report = Report::step1(&parsed, Mode::Precise);
+        let timing = |us| Timing {
+            samples: 16,
+            size: 1,
+            median_us: us,
+            confidence_us: ConfidenceRange {
+                lower: us,
+                upper: us,
+            },
+        };
+        report.original_measurements.post_timing_checks_passed = true;
+        report.original_measurements.timings_per_size = vec![timing(100.0)];
+        report.candidates[0].status = "passed";
+        report.candidates[0].measurements.post_timing_checks_passed = true;
+        report.candidates[0].measurements.timings_per_size = vec![timing(50.0)];
+        let capture = |report: &Report<'_>| {
+            InputSetReport::capture(
+                "named",
+                "workload",
+                Some(1),
+                report,
+                parsed.manifest.thresholds,
+                Mode::Precise,
+                &["alternative".into()],
+            )
+        };
+        assert!(capture(&report).candidates[0].qualified);
+        let error = "protocol integrity: unsolicited trailing reply";
+        crate::execution::record_primary_finish_failure(&mut report, 0, error.into());
+        let captured = capture(&report);
+        assert_eq!(
+            captured.original_measurements.sampling_status.as_deref(),
+            Some(error)
+        );
+        assert!(!captured.original_measurements.post_timing_checks_passed);
+        assert!(!captured.candidates[0].qualified);
+    }
+
+    #[test]
     fn every_batch_is_an_equal_weight_complete_cycle() {
         let cases: Vec<_> = (0..7)
             .map(|i| TestCase {

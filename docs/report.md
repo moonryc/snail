@@ -27,6 +27,15 @@ in a successful report with original retention if needed.
 ## Fields
 
 - `tool_version`: compiled package version.
+- `timing_method`: method family used to collect the timing evidence. Older
+  reports omit the field; infer it from `tool_version`.
+
+  | Tool version | Timing method |
+  |---|---|
+  | 1.8.0 and earlier | `legacy` |
+  | 1.9.0 | `symmetric-1` |
+  | 1.9.1 onward (until the method changes) | `symmetric-2` |
+
 - `manifest_hash`: lowercase SHA-256 of compact canonical input JSON: recursively
   sorted object keys, arrays/code bytes preserved, serde_json rendering (not
   RFC 8785/JCS). Explicit defaults/nulls differ from omitted fields. Duplicate
@@ -236,8 +245,10 @@ summaries in `smaller_sizes` when applicable. A confirmed
 comparison has at least 8 measured pairs per size in precise or 3 in quick,
 with the gain and regression guards evaluated on those pairs alone. Each timing
 point carries its actual sample count. Historical counts cannot substitute for
-fresh confirmation, including when only the baseline was cached. A failed or
-budget-limited confirmation is labelled `not selected: unconfirmed cached timing`.
+fresh confirmation, including when only the baseline was cached. A confirmation
+that lacks required evidence because the budget ran out is labelled
+`not selected: cache confirmation incomplete (budget reached …)`. The primary
+correctness status may still be `passed`; the candidate remains ineligible.
 See [cache policy](cache.md).
 
 A cached/unconfirmed hint can be discarded before it enters the measurement
@@ -285,7 +296,8 @@ allowlist has empty arrays/null lockfile fields. These paths stay in the report,
 never the usage journal or unhashed cache metadata.
 
 `not selected: unconfirmed cached timing` applies to a nomination that did not
-confirm. If the largest-size hint did not nominate the candidate, its reason
+confirm, unless a more specific reason applies (such as an incomplete budget-limited
+confirmation). If the largest-size hint did not nominate the candidate, its reason
 explains that hint. Cached smaller-size medians are not used for rejection; a
 fresh regression is reported in `measurements.cache_confirmation.reason`.
 
