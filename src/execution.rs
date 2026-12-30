@@ -2166,7 +2166,9 @@ fn evaluate_with<'a>(
         let mut non_repeatable_case = None;
         let evaluated = (|| {
             if Instant::now() >= deadline {
-                return Err("quick budget reached before correctness checks".to_owned());
+                return Err(ExecutionFailure::Budget(
+                    "evaluation budget reached before correctness checks".into(),
+                ));
             }
             let startup_reason = |reason| {
                 format!(
@@ -2180,7 +2182,9 @@ fn evaluate_with<'a>(
                 worker.timeout_kind = Arc::clone(&original_timed_out);
             }
             worker.request_cap = request_cap;
-            let ready = worker.receive(deadline).map_err(startup_reason)?;
+            let ready = worker
+                .receive_typed(deadline)
+                .map_err(|failure| failure.with_context(startup_reason))?;
             if ready["unsupported"] == true
                 || ready["unavailable"] == true
                 || ready["invalid"] == true
@@ -2188,10 +2192,7 @@ fn evaluate_with<'a>(
                 return Ok((None, None, Some(backend.startup_error(&ready))));
             }
             if ready["ready"] != true {
-                return Err(ready["error"]
-                    .as_str()
-                    .unwrap_or("worker not ready")
-                    .to_owned());
+                return Err(ready["error"].as_str().unwrap_or("worker not ready").into());
             }
             if backend.sqlite() {
                 // Library, limits, layout and comparison policy must be the
@@ -2203,7 +2204,7 @@ fn evaluate_with<'a>(
                 if index == 0 {
                     settings["connection"] = ready["sqlite"].clone();
                 } else if settings["connection"] != ready["sqlite"] {
-                    return Err("SQLite connection settings differ across variants".to_owned());
+                    return Err("SQLite connection settings differ across variants".into());
                 }
             }
             #[cfg(snail_python_native)]
@@ -2224,12 +2225,14 @@ fn evaluate_with<'a>(
                     .ok_or("missing Python runtime identity")?["interpreter_settings"]
                     != ready["interpreter_settings"]
                 {
-                    return Err("Python interpreter settings differ across variants".to_owned());
+                    return Err("Python interpreter settings differ across variants".into());
                 }
             }
             startup_elapsed = Some(worker_start.elapsed());
             if Instant::now() >= deadline {
-                return Err("quick budget reached before correctness checks".to_owned());
+                return Err(ExecutionFailure::Budget(
+                    "evaluation budget reached before correctness checks".into(),
+                ));
             }
             if index == 0 {
                 runtime_identity = ready.clone();
@@ -2238,12 +2241,14 @@ fn evaluate_with<'a>(
             checks_started = true;
             let validation_start = Instant::now();
             let checked = worker
-                .request(json!({"op":"check"}), deadline)
-                .map_err(|reason| {
-                    format!(
-                        "edge checks, variant {}: {reason}",
-                        variant_name(parsed, index)
-                    )
+                .request_typed(json!({"op":"check"}), deadline)
+                .map_err(|failure| {
+                    failure.with_context(|reason| {
+                        format!(
+                            "edge checks, variant {}: {reason}",
+                            variant_name(parsed, index)
+                        )
+                    })
                 });
             let primary_cost = validation_start.elapsed();
             primary_check_costs[index] = primary_cost;
@@ -2275,7 +2280,7 @@ fn evaluate_with<'a>(
                     secondary.unresolved_name = Arc::clone(&original_unresolved);
                     secondary.timeout_kind = Arc::clone(&original_timed_out);
                 }
-                let secondary_ready = secondary.receive(deadline)?;
+                let secondary_ready = secondary.receive_typed(deadline)?;
                 if secondary_ready["unsupported"] == true
                     || secondary_ready["unavailable"] == true
                     || secondary_ready["invalid"] == true
@@ -2283,16 +2288,16 @@ fn evaluate_with<'a>(
                     return Ok((None, None, Some(backend.startup_error(&secondary_ready))));
                 }
                 if secondary_ready["ready"] != true {
-                    return Err("Python secondary correctness worker not ready".to_owned());
+                    return Err("Python secondary correctness worker not ready".into());
                 }
                 if secondary_ready["interpreter_settings"] != ready["interpreter_settings"] {
-                    return Err("Python interpreter settings depend on hash seed".to_owned());
+                    return Err("Python interpreter settings depend on hash seed".into());
                 }
                 if let Some(details) = &mut report.execution {
                     details.startup_ms += secondary_start.elapsed().as_secs_f64() * 1000.0;
                 }
                 let seed_start = Instant::now();
-                let repeated = secondary.request(json!({"op":"check"}), deadline);
+                let repeated = secondary.request_typed(json!({"op":"check"}), deadline);
                 checks_exhausted_budget |=
                     matches!(mode, Mode::Quick) && Instant::now() >= deadline;
                 let repeated = repeated?;
@@ -2301,7 +2306,7 @@ fn evaluate_with<'a>(
                 }
                 secondary.finish()?;
                 if repeated["checks"] != result["checks"] {
-                    return Err("Python outcome depends on hash seed".to_owned());
+                    return Err("Python outcome depends on hash seed".into());
                 }
             }
             if index == 0
@@ -2352,27 +2357,29 @@ fn evaluate_with<'a>(
                 reference.request_cap = request_cap;
                 reference.unresolved_name = Arc::clone(&original_unresolved);
                 reference.timeout_kind = Arc::clone(&original_timed_out);
-                let reference_ready = reference.receive(deadline)?;
+                let reference_ready = reference.receive_typed(deadline)?;
                 if reference_ready["ready"] != true {
                     return Ok((None, None, Some(backend.startup_error(&reference_ready))));
                 }
                 if reference_ready["sqlite"] != ready["sqlite"]
                     || reference_ready["interpreter_settings"] != ready["interpreter_settings"]
                 {
-                    return Err("original replay runtime settings differ".to_owned());
+                    return Err("original replay runtime settings differ".into());
                 }
                 let reference_startup_cost = reference_start.elapsed();
                 let repeat_start = Instant::now();
                 reference.trace = crate::timing_trace::actor("oracle", None, 0);
-                let repeated = reference.request(json!({"op":"check"}), deadline);
+                let repeated = reference.request_typed(json!({"op":"check"}), deadline);
                 checks_exhausted_budget |=
                     matches!(mode, Mode::Quick) && Instant::now() >= deadline;
                 if let Some(details) = &mut report.execution {
                     details.startup_ms += reference_startup_cost.as_secs_f64() * 1000.0;
                     details.validation_ms += repeat_start.elapsed().as_secs_f64() * 1000.0;
                 }
-                let repeated = repeated.map_err(|reason| {
-                    format!("repeatability checks, variant original: {reason}")
+                let repeated = repeated.map_err(|failure| {
+                    failure.with_context(|reason| {
+                        format!("repeatability checks, variant original: {reason}")
+                    })
                 })?;
                 let repeated = repeated["checks"]
                     .as_array()
@@ -2392,13 +2399,13 @@ fn evaluate_with<'a>(
         let startup_expired = matches!(manifest.language.as_str(), "python" | "sqlite")
             && matches!(mode, Mode::Quick)
             && !checks_started
-            && Instant::now() >= deadline;
+            && matches!(&evaluated, Err(ExecutionFailure::Budget(_)));
         interpreter_startup_exhausted |= startup_expired;
-        let evaluated = evaluated.map_err(|reason| {
+        let evaluated = evaluated.map_err(|failure| {
             if startup_expired {
-                format!("{INTERPRETER_STARTUP_EXHAUSTED}: {reason}")
+                failure.with_context(|reason| format!("{INTERPRETER_STARTUP_EXHAUSTED}: {reason}"))
             } else {
-                reason
+                failure
             }
         });
         match evaluated {
@@ -2432,7 +2439,35 @@ fn evaluate_with<'a>(
                 workers.push(worker);
                 checks.push(values);
             }
-            Err(reason) if index == 0 => {
+            Err(ExecutionFailure::Budget(reason)) => {
+                if index == 0 {
+                    report.quick_budget_reached = matches!(mode, Mode::Quick);
+                    let context = pre_sampling_budget_reason(
+                        checks_exhausted_budget,
+                        interpreter_startup_exhausted,
+                    ).unwrap_or("evaluation budget reached: correctness checks incomplete; original retained");
+                    report.decision = selection::Decision::original(context);
+                    report.original_measurements.sampling_status =
+                        Some(format!("{context}: {reason}"));
+                    for c in &mut report.candidates {
+                        c.reason = Some(context.to_owned());
+                        c.not_selected_reason = c.reason.clone();
+                    }
+                    if let Some(details) = &mut report.execution {
+                        details.total_wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    report.validate_runtime_sources()?;
+                    return Ok(report);
+                }
+                let candidate = &mut report.candidates[index - 1];
+                let reason = format!("evaluation budget reached: {reason}");
+                candidate.measurements.sampling_status = Some(reason.clone());
+                candidate.reason = Some(reason);
+                workers.push(None);
+                checks.push(None);
+            }
+            Err(failure) if index == 0 => {
+                let reason = failure.into_reason();
                 if reason.contains("Python outcome depends on hash seed") {
                     return Err(Error::new(ExitCode::Unsupported, reason));
                 }
@@ -2442,30 +2477,22 @@ fn evaluate_with<'a>(
                 {
                     return Err(unavailable(reason));
                 }
-                report.quick_budget_reached =
-                    matches!(mode, Mode::Quick) && Instant::now() >= deadline;
                 let unresolved = original_unresolved.load(Ordering::Relaxed);
-                report.decision = if !unresolved
-                    && !report.quick_budget_reached
-                    && original_timed_out.load(Ordering::SeqCst) != TIMEOUT_NONE
-                {
-                    baseline_timeout(
-                        parsed,
-                        mode,
-                        &reason,
-                        original_timed_out.load(Ordering::SeqCst),
-                    )
-                } else {
-                    selection::Decision::original(if unresolved {
-                        "original has an unresolved name: the measured context is incomplete"
-                    } else if report.quick_budget_reached {
-                        pre_sampling_budget_reason(checks_exhausted_budget, interpreter_startup_exhausted).unwrap_or(
-                            "quick budget reached: correctness checks incomplete; original retained",
+                report.decision =
+                    if !unresolved && original_timed_out.load(Ordering::SeqCst) != TIMEOUT_NONE {
+                        baseline_timeout(
+                            parsed,
+                            mode,
+                            &reason,
+                            original_timed_out.load(Ordering::SeqCst),
                         )
                     } else {
-                        "baseline_execution_failed"
-                    })
-                };
+                        selection::Decision::original(if unresolved {
+                            "original has an unresolved name: the measured context is incomplete"
+                        } else {
+                            "baseline_execution_failed"
+                        })
+                    };
                 report.original_measurements.edge_cases_failed.push(reason);
                 let not_evaluated = if report.decision.reason == BASELINE_TIMEOUT {
                     "baseline timed out"
@@ -2483,7 +2510,8 @@ fn evaluate_with<'a>(
                 report.validate_runtime_sources()?;
                 return Ok(report);
             }
-            Err(reason) => {
+            Err(failure) => {
+                let reason = failure.into_reason();
                 let candidate = &mut report.candidates[index - 1];
                 candidate.status = "failed";
                 candidate.reason = Some(reason.clone());
@@ -2960,7 +2988,13 @@ fn evaluate_with<'a>(
     // checks/timing cannot silently turn into a later wrong result.
     for index in 0..workers.len() {
         if let Some(worker) = &mut workers[index] {
-            let response = worker.request(json!({"op":"check"}), deadline);
+            let response = if Instant::now() >= deadline {
+                Err(ExecutionFailure::Budget(
+                    "evaluation wall-clock budget exhausted".into(),
+                ))
+            } else {
+                worker.request_typed(json!({"op":"check"}), deadline)
+            };
             let repeated = response.and_then(|v| {
                 if v["checks"].as_array() == Some(baseline) {
                     Ok(())
@@ -2992,24 +3026,15 @@ fn evaluate_with<'a>(
                         format!("mutates its arguments differently; {preview}")
                     } else {
                         preview
-                    })
+                    }
+                    .into())
                 }
             });
             if let Err(reason) = repeated {
-                let reason = format!(
-                    "post-timing checks, variant {}: {reason}",
-                    variant_name(parsed, index)
-                );
-                workers[index] = None;
-                if index == 0 {
-                    report.original_measurements.sampling_status = Some(reason);
+                if record_primary_postcheck_failure(&mut report, index, reason) {
+                    budget_capped = true;
                 } else {
-                    report.candidates[index - 1].status = "failed";
-                    report.candidates[index - 1].reason = Some(reason.clone());
-                    report.candidates[index - 1]
-                        .measurements
-                        .edge_cases_failed
-                        .push(reason);
+                    workers[index] = None;
                 }
             } else if index == 0 {
                 report.original_measurements.post_timing_checks_passed = true;
@@ -3381,6 +3406,45 @@ fn evaluate_with<'a>(
     report.validate_runtime_sources()?;
     cache.store(&report);
     Ok(report)
+}
+
+// A shared cutoff leaves checks incomplete; it is not an observed difference
+// (or a worker's own request/CPU timeout). All three still preclude a winner
+// for this actor, and the caller finalizes even actors which ran out of time.
+fn record_primary_postcheck_failure(
+    report: &mut Report<'_>,
+    index: usize,
+    failure: ExecutionFailure,
+) -> bool {
+    let budget = matches!(failure, ExecutionFailure::Budget(_));
+    let variant = if index == 0 {
+        "original"
+    } else {
+        report.candidates[index - 1].id
+    };
+    let context = if budget {
+        "evaluation budget reached: "
+    } else {
+        ""
+    };
+    let reason = format!(
+        "post-timing checks, variant {variant}: {context}{}",
+        failure.into_reason()
+    );
+    if index == 0 {
+        report.original_measurements.sampling_status = Some(reason);
+    } else {
+        let candidate = &mut report.candidates[index - 1];
+        candidate.reason = Some(reason.clone());
+        if budget {
+            candidate.status = "not evaluated";
+            candidate.measurements.sampling_status = Some(reason);
+        } else {
+            candidate.status = "failed";
+            candidate.measurements.edge_cases_failed.push(reason);
+        }
+    }
+    budget
 }
 
 fn original_timing_eligible(report: &Report<'_>) -> bool {
@@ -5240,6 +5304,70 @@ mod timeout_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn primary_postcheck_budget_is_incomplete_not_a_failed_edge_case() {
+        let parsed = crate::manifest::parse(
+            br#"{
+                "version":1,"language":"js",
+                "original":{"entry":"f","code":"function f(x){return x;}"},
+                "candidates":[{"id":"copy","code":"function f(x){return x;}","source":"agent"}],
+                "inputs":{"cases":[{"args":[1]}],"types":[{"type":"number"}]}
+            }"#,
+        )
+        .unwrap();
+        let mut report = Report::step1(&parsed, Mode::Quick);
+        assert!(record_primary_postcheck_failure(
+            &mut report,
+            0,
+            ExecutionFailure::Budget("evaluation wall-clock budget exhausted".into()),
+        ));
+        assert!(!original_timing_eligible(&report));
+        assert!(report.original_measurements.edge_cases_failed.is_empty());
+        assert!(
+            report
+                .original_measurements
+                .sampling_status
+                .as_deref()
+                .unwrap()
+                .contains("budget")
+        );
+
+        report.candidates[0].status = "passed";
+        let location = "size index 2, case size:100000";
+        assert!(record_primary_postcheck_failure(
+            &mut report,
+            1,
+            ExecutionFailure::Budget(format!(
+                "{location}: sandbox worker wall-clock timeout (evaluation budget)"
+            )),
+        ));
+        let candidate = &report.candidates[0];
+        assert_eq!(candidate.status, "not evaluated");
+        assert!(candidate.measurements.edge_cases_failed.is_empty());
+        assert!(!candidate.measurements.post_timing_checks_passed);
+        assert!(candidate.reason.as_deref().unwrap().contains(location));
+
+        for error in [
+            "sandbox worker wall-clock timeout (2000 ms request timeout)",
+            "output/error/mock-call mismatch",
+        ] {
+            let mut report = Report::step1(&parsed, Mode::Quick);
+            assert!(!record_primary_postcheck_failure(
+                &mut report,
+                1,
+                ExecutionFailure::Error(format!("{location}: {error}")),
+            ));
+            let candidate = &report.candidates[0];
+            assert_eq!(candidate.status, "failed");
+            assert_eq!(
+                candidate.measurements.edge_cases_failed,
+                [format!(
+                    "post-timing checks, variant copy: {location}: {error}"
+                )]
+            );
+        }
+    }
+
     #[test]
     fn confirmation_original_failures_are_not_budget_refusals() {
         let parsed = crate::manifest::parse(
