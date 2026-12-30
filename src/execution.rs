@@ -249,7 +249,9 @@ impl Worker {
                         Err("worker response exceeded 8 MiB".to_owned())
                     }
                     Ok(_) if bytes.last() != Some(&b'\n') => {
-                        if parent_terminating.load(Ordering::SeqCst) {
+                        if parent_terminating.load(Ordering::SeqCst)
+                            && (!startup_reply_seen || expected.lock().unwrap().is_some())
+                        {
                             break;
                         }
                         Err("invalid worker protocol: incomplete frame".into())
@@ -381,6 +383,15 @@ impl Worker {
         request: Option<&Value>,
         stopped: Result<(), String>,
     ) -> Result<Value, ExecutionFailure> {
+        self.complete_reply_checked(result, request, stopped, None)
+    }
+    fn complete_reply_checked(
+        &mut self,
+        result: Result<Value, ReplyFailure>,
+        request: Option<&Value>,
+        stopped: Result<(), String>,
+        expected: Option<(&str, &[Value])>,
+    ) -> Result<Value, ExecutionFailure> {
         match result {
             Ok(value) => stopped.map(|()| value).map_err(Into::into),
             Err(ReplyFailure::Observed(failure)) => Err(failure),
@@ -390,7 +401,7 @@ impl Worker {
             }) => {
                 // STOP and the reply reader race with the wait. End this worker's
                 // session and inspect the bounded queue before calling it a timeout.
-                self.finish_after_wait(request)?;
+                self.finish_after_wait(request, expected)?;
                 stopped?;
                 if request_cap {
                     self.timeout_kind.store(TIMEOUT_REQUEST, Ordering::SeqCst);
@@ -435,8 +446,16 @@ impl Worker {
     }
     fn request_typed(
         &mut self,
+        request: Value,
+        deadline: Instant,
+    ) -> Result<Value, ExecutionFailure> {
+        self.request_typed_checked(request, deadline, None)
+    }
+    fn request_typed_checked(
+        &mut self,
         mut request: Value,
         deadline: Instant,
+        expected: Option<(&str, &[Value])>,
     ) -> Result<Value, ExecutionFailure> {
         if let Err(signal_error) = group_signal(&self.child, libc::SIGCONT) {
             let reason = match self.child.try_wait() {
@@ -467,7 +486,7 @@ impl Worker {
                     .map_err(ReplyFailure::Observed)
             });
         let stopped = group_signal(&self.child, libc::SIGSTOP);
-        self.complete_reply(result, Some(&request), stopped)
+        self.complete_reply_checked(result, Some(&request), stopped, expected)
             .map_err(|failure| {
                 failure.with_context(|reason| {
                     format!(
@@ -480,6 +499,15 @@ impl Worker {
                     )
                 })
             })
+    }
+    fn request_checked(
+        &mut self,
+        request: Value,
+        deadline: Instant,
+        field: &'static str,
+        expected: &[Value],
+    ) -> Result<Value, ExecutionFailure> {
+        self.request_typed_checked(request, deadline, Some((field, expected)))
     }
     fn send_request(&mut self, request: &mut Value) -> Result<Instant, ExecutionFailure> {
         if let Some(reason) = self.reader_failure.get() {
@@ -721,15 +749,26 @@ impl Worker {
         let _ = (signalled, killed);
         Err(self.exited(status))
     }
-    fn finish_after_wait(&mut self, request: Option<&Value>) -> Result<(), String> {
+    fn finish_after_wait(
+        &mut self,
+        request: Option<&Value>,
+        expected: Option<(&str, &[Value])>,
+    ) -> Result<(), ExecutionFailure> {
         let exit = self.stop();
         // Never accept a success after expiry, but retain a whole error frame
         // (or malformed envelope), including one read during termination.
         for reply in self.responses.try_iter() {
             match (request, reply) {
                 (Some(request), Ok(response)) => {
-                    self.validate_reply(response, request, None)
-                        .map_err(ExecutionFailure::into_reason)?;
+                    let response = self.validate_reply(response, request, None)?;
+                    if let Some((field, expected)) = expected
+                        && response[field].as_array().map(Vec::as_slice) != Some(expected)
+                    {
+                        return Err(ExecutionFailure::Mismatch {
+                            reason: format!("late {field} correctness mismatch"),
+                            diagnostic: None,
+                        });
+                    }
                 }
                 (None, Ok(response)) if response["ready"] != true => {
                     return Err(response["error"]
@@ -740,7 +779,7 @@ impl Worker {
                 _ => (),
             }
         }
-        self.finish_result(exit)
+        self.finish_result(exit).map_err(Into::into)
     }
     fn finish_result(&self, exit: Result<(), String>) -> Result<(), String> {
         match self.reader_failure.get() {
@@ -3142,7 +3181,7 @@ fn evaluate_with<'a>(
                         .into(),
                 ))
             } else {
-                worker.request_typed(json!({"op":"check"}), deadline)
+                worker.request_checked(json!({"op":"check"}), deadline, "checks", baseline)
             };
             let repeated = response.and_then(|v| {
                 if v["checks"].as_array() == Some(baseline) {
@@ -3902,7 +3941,7 @@ fn measure_cached_pair(
             )
         };
         let check = worker
-            .request_typed(json!({"op":"check"}), deadline)
+            .request_checked(json!({"op":"check"}), deadline, "checks", baseline)
             .map_err(error)?;
         let results = check["checks"]
             .as_array()
@@ -4194,7 +4233,7 @@ fn retain_complete_rounds(samples: &mut [Vec<Vec<f64>>], active: &[bool]) {
         }
     }
 }
-fn native_wall_qualifies(
+pub(crate) fn native_wall_qualifies(
     original: &[Timing],
     candidate: &Evaluation,
     thresholds: crate::manifest::Thresholds,
@@ -4355,7 +4394,11 @@ fn sample_batch_if(
     } else {
         json!({"op":"sample","index":index,"batch":batch})
     };
-    let timing = worker.request_typed(request, deadline)?;
+    let timing = if phased {
+        worker.request_typed(request, deadline)?
+    } else {
+        worker.request_checked(request, deadline, "hashes", expected)?
+    };
     let rpc_ns = parent_start
         .elapsed()
         .as_nanos()
@@ -4372,9 +4415,11 @@ fn sample_batch_if(
     };
     // Native replies carry timing metadata only. Hash transfer/parsing is untimed.
     let result = if phased {
-        worker.request_typed(
+        worker.request_checked(
             json!({"op":"batch_result","count":expected.len()}),
             deadline,
+            "hashes",
+            expected,
         )?
     } else {
         timing
@@ -5490,6 +5535,70 @@ mod timeout_tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn deadline_drain_checks_late_results_but_never_accepts_success() {
+        for mismatch in [false, true] {
+            let mut command = shell_worker_command(
+                "read -r phase; printf '%s\\n' '{\"op\":\"check\",\"nonce\":\"test-nonce\",\"checks\":[],\"input_types\":[],\"scaling\":{},\"violation\":null,\"unresolved_name\":false}'; printf 'written\\n' >&2; read -r phase",
+            );
+            command.stderr(Stdio::piped());
+            let mut worker = Worker::spawn(command).unwrap();
+            *worker.pending_nonce.lock().unwrap() = Some("test-nonce".into());
+            let baseline = if mismatch {
+                vec![json!({"name":"baseline"})]
+            } else {
+                vec![]
+            };
+            let expired = worker.wait_for_reply(Instant::now());
+            worker.input.write_all(b"go\n").unwrap();
+            let mut marker = String::new();
+            BufReader::new(worker.child.stderr.take().unwrap())
+                .read_line(&mut marker)
+                .unwrap();
+            assert_eq!(marker, "written\n");
+            let stopped = group_signal(&worker.child, libc::SIGSTOP);
+            let failure = worker
+                .complete_reply_checked(
+                    expired,
+                    Some(&json!({"op":"check","nonce":"test-nonce"})),
+                    stopped,
+                    Some(("checks", &baseline)),
+                )
+                .unwrap_err();
+            if mismatch {
+                assert!(matches!(failure, ExecutionFailure::Mismatch { .. }));
+            } else {
+                assert!(matches!(failure, ExecutionFailure::Budget(_)));
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unsolicited_partial_frame_after_startup_is_not_excused() {
+        let mut command = shell_worker_command(
+            "printf '{\"ready\":true}\\n{'; printf 'written\\n' >&2; read -r phase",
+        );
+        command.stderr(Stdio::piped());
+        let mut worker = Worker::spawn(command).unwrap();
+        assert_eq!(
+            worker
+                .receive(Instant::now() + Duration::from_secs(5))
+                .unwrap()["ready"],
+            true
+        );
+        let mut marker = String::new();
+        BufReader::new(worker.child.stderr.take().unwrap())
+            .read_line(&mut marker)
+            .unwrap();
+        assert_eq!(marker, "written\n");
+        assert_eq!(
+            worker.finish().unwrap_err(),
+            "invalid worker protocol: incomplete frame"
+        );
+    }
+
+    #[test]
     fn a_cpu_time_limit_kill_is_named_and_flagged() {
         // Real RLIMIT_CPU: the shell spins until the kernel sends SIGXCPU.
         let mut worker = shell_worker("ulimit -t 1; while :; do :; done", Duration::from_secs(10));
@@ -5630,6 +5739,32 @@ mod tests {
             }"#,
         )
         .unwrap();
+        // Produce the mismatch through the real expired-wait drain, then feed
+        // that exact failure into selection with an already confirmed finalist.
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "read -r phase; printf '%s\\n' '{\"op\":\"check\",\"nonce\":\"test-nonce\",\"checks\":[],\"input_types\":[],\"scaling\":{},\"violation\":null,\"unresolved_name\":false}'; printf 'written\\n' >&2; read -r phase"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut worker = Worker::spawn(command).unwrap();
+        *worker.pending_nonce.lock().unwrap() = Some("test-nonce".into());
+        let expired = worker.wait_for_reply(Instant::now());
+        worker.input.write_all(b"go\n").unwrap();
+        let mut marker = String::new();
+        BufReader::new(worker.child.stderr.take().unwrap())
+            .read_line(&mut marker)
+            .unwrap();
+        assert_eq!(marker, "written\n");
+        let stopped = group_signal(&worker.child, libc::SIGSTOP);
+        let late_failure = worker
+            .complete_reply_checked(
+                expired,
+                Some(&json!({"op":"check", "nonce":"test-nonce"})),
+                stopped,
+                Some(("checks", &[json!({"name":"baseline"})])),
+            )
+            .unwrap_err();
+        assert!(matches!(late_failure, ExecutionFailure::Mismatch { .. }));
         let cases = [
             (
                 ExecutionFailure::Error("protocol integrity: extra reply".into()),
@@ -5637,12 +5772,8 @@ mod tests {
                 ConfirmationFailureAction::BaselineInvalid,
             ),
             (
-                ExecutionFailure::Mismatch {
-                    reason: "post-timing checks, variant original: correctness mismatch at edge:0"
-                        .into(),
-                    diagnostic: None,
-                },
-                "post-timing checks, variant original: correctness mismatch at edge:0",
+                late_failure,
+                "late checks correctness mismatch",
                 ConfirmationFailureAction::BaselineInvalid,
             ),
             (

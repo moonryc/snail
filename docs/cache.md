@@ -90,9 +90,11 @@ all-size rounds count. Qualified finalists can be ranked by fresh medians from
 the same seeded batch prefix (3 samples in quick, 8 in precise) and the same
 batch counts. When evidence is not comparable, including fresh primary vs.
 confirmation timings, the first qualified candidate in manifest order wins.
-Edited cache medians never rank a winner. Disagreement, incomplete
-confirmation or budget exhaustion gives `not selected: unconfirmed cached timing`;
-original or another fully confirmed/qualified candidate is retained.
+Edited cache medians never rank a winner. When the budget prevents confirmation
+from completing, `not_selected_reason` is
+`not selected: cache confirmation incomplete (<budget detail>)`. Other
+unconfirmed comparisons keep `not selected: unconfirmed cached timing`. In
+both cases, the original or another fully confirmed/qualified candidate is retained.
 
 Per-candidate `timings` is `measured`, `cached (confirmed)` or
 `cached (unconfirmed, not selected)`. `measurements.cache_confirmation` contains

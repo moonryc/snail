@@ -4039,48 +4039,76 @@ mod tests {
             eprintln!("SKIP PostgreSQL workload cutoff: disposable server URL unset");
             return;
         };
-        let mut parsed = crate::manifest::parse(
+        let base = crate::manifest::parse(
             br#"{
                 "version":1,"language":"sql",
                 "original":{"code":"SELECT $1::int AS n"},
                 "candidates":[{"id":"copy","code":"SELECT ($1 + 0)::int AS n","source":"agent"}],
-                "inputs":{"cases":[{"args":[1]},{"args":[2]}]},
+                "inputs":{"cases":[{"args":[3]}]},
                 "postgres":{"template":"fixture","parameters":[{"type":"int"}],
                     "scales":[{"size":1,"args":[1],"jitter":[1]},
-                        {"size":2,"args":[2],"jitter":[1]},{"size":3,"args":[3],"jitter":[1]}]}
+                        {"size":2,"args":[2],"jitter":[1]},{"size":3,"args":[3],"jitter":[1]}]},
+                "workload":[{"name":"mixed","cases":[{"args":[1]},{"args":[2]}]}]
             }"#,
         )
         .unwrap();
-        parsed.active_workload = true;
-        let pg = parsed.manifest.postgres.as_mut().unwrap();
-        pg.active_workload = Some(vec![vec![Value::from(1)], vec![Value::from(2)]]);
+        let parsed = crate::workload::activate(&base, &base.manifest.workload[0]).unwrap();
         let mode = Mode::Precise;
         let pg = parsed.manifest.postgres.as_ref().unwrap();
+        assert_eq!(pg.scales.len(), 1);
+        assert_eq!(pg.scales[0].size, 2);
+        assert_eq!(
+            pg.active_workload.as_ref().unwrap(),
+            &vec![vec![Value::from(1)], vec![Value::from(2)]]
+        );
         let mut report = Report::step1(&parsed, mode);
         report.postgres = Some(SqlDetails::new(pg, mode, parsed.generation_seed, false));
         let cache = crate::cache::Session::new(None, &parsed, "test", None, mode);
         let mut client = Client::connect(&url, NoTls).unwrap();
         let start = Instant::now();
         let deadline = start + Duration::from_secs(60);
-        evaluate_queries(
-            &mut client,
-            &parsed,
-            mode,
-            pg,
-            &[
-                &parsed.manifest.original.code,
-                &parsed.manifest.candidates[0].code,
-            ],
-            &BTreeSet::new(),
-            &mut report,
-            start,
-            deadline,
-            &cache,
-            // Advance the admission clock at the primary lap boundary only.
-            // Real SQL calibration and reserved post-checks still run.
-            || deadline,
-        )
-        .unwrap();
+        let clock_reads = std::cell::Cell::new(0);
+        let (result, trace) = crate::timing_trace::collect(true, || {
+            evaluate_queries(
+                &mut client,
+                &parsed,
+                mode,
+                pg,
+                &[
+                    &parsed.manifest.original.code,
+                    &parsed.manifest.candidates[0].code,
+                ],
+                &BTreeSet::new(),
+                &mut report,
+                start,
+                deadline,
+                &cache,
+                // Advance only the primary lap admission clock. Real SQL
+                // calibration and reserved post-checks still run.
+                || {
+                    clock_reads.set(clock_reads.get() + 1);
+                    deadline
+                },
+            )
+        });
+        result.unwrap();
+        assert_eq!(clock_reads.get(), 1);
+        let trace = serde_json::to_value(trace.unwrap()).unwrap();
+        assert_eq!(trace["truncated"], false);
+        let actors = trace["actors"].as_array().unwrap();
+        assert!(
+            actors
+                .iter()
+                .all(|actor| actor["operations"].get("sample").is_none()),
+            "primary sampling dispatched after the admission cutoff: {trace:#}"
+        );
+        for (role, variant) in [("oracle", 0), ("primary", 0), ("primary", 1)] {
+            let actor = actors
+                .iter()
+                .find(|a| a["role"] == role && a["variant"] == variant)
+                .expect("missing SQL timing actor");
+            assert_eq!(actor["operations"]["calibration"], 2, "{actor:#}");
+        }
         assert!(report.pre_run_estimate.is_none());
         assert_eq!(report.decision.winner, "original");
         assert_eq!(report.decision.reason, "baseline_timing_incomplete");
@@ -4095,8 +4123,8 @@ mod tests {
                     .unwrap()
                     .starts_with("evaluation budget reached")
             );
-            assert_eq!(m.samples_per_size, [0, 0, 0]);
-            assert_eq!(m.timed_calls_checked, 6);
+            assert_eq!(m.samples_per_size, [0]);
+            assert_eq!(m.timed_calls_checked, 2);
             assert!(m.post_timing_checks_passed);
         }
     }
