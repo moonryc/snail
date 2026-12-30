@@ -324,22 +324,25 @@ fn explicit_marker_overrides_default_and_false_disables_scaling() {
 
 #[test]
 fn incomplete_baseline_always_has_calibration_or_timing_context() {
+    // Size 100000 hits the one-call batch cap. Each actor sees one large
+    // preflight call and exactly two calibration calls before adaptive timing.
     for (limit, phase) in [(1, "calibration"), (3, "timing")] {
         let code = format!(
             "let n=0; function f(xs) {{ if(xs.length===100000 && ++n>{limit}) while(true) {{}} return xs.length; }}"
         );
-        let report = run(
+        let (report, _) = run_many_mode(
             &code,
-            &code,
+            json!([]),
             json!([{"type":"array","items":{"type":"boolean"}}]),
             None,
+            "precise",
         );
         // An original request that hits its per-request timeout is a
         // distinct baseline_timeout; its guidance keeps the full context.
         assert_eq!(report["decision"]["reason"], "baseline_timeout");
         let reason = report["decision"]["guidance"].as_str().unwrap();
         for part in [
-            "2000 ms per-request timeout",
+            "5000 ms per-request timeout",
             phase,
             "variant original",
             "size index 2",
@@ -353,13 +356,32 @@ fn incomplete_baseline_always_has_calibration_or_timing_context() {
 
 #[test]
 fn post_timing_timeout_keeps_its_exact_size_and_case() {
-    // Each actor sees one preflight size check and one invocation per round. Five rounds finish before the timed original’s post-check.
-    let code = "let n=0; function f(xs) { if(xs.length===100000 && ++n>6) while(true) {} return xs.length; }";
-    let report = run(
+    // Only the correctness suite enters New York. Timed batches stay in UTC,
+    // so a second New York pass arms the timeout regardless of sample count.
+    let code = r#"
+let wasInNewYork = false;
+let newYorkPasses = 0;
+function f(xs) {
+  const inNewYork = process.env.TZ === 'America/New_York';
+  if (inNewYork && !wasInNewYork) ++newYorkPasses;
+  wasInNewYork = inNewYork;
+  if (xs.length === 100000 && newYorkPasses === 2) while (true) {}
+  return xs.length;
+}"#;
+    // Leave room for the per-request timeout to expire before the shared
+    // evaluation budget, even when the runner is busy.
+    let (report, _) = run_many_mode(
         code,
-        code,
+        json!([]),
         json!([{"type":"array","items":{"type":"boolean"}}]),
         None,
+        "precise",
+    );
+    assert!(
+        report["original_measurements"]["timed_calls_checked"]
+            .as_u64()
+            .is_some_and(|calls| calls > 0),
+        "{report:#}"
     );
     let reason = report["original_measurements"]["sampling_status"]
         .as_str()
