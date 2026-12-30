@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.9.3
+
+Stricter qualification at deadlines and in workload runs, and a `timing_method` report field.
 
 - Require clean worker teardown before timing can qualify a candidate on any
   workload input set. Preserve observed worker errors at the wall cutoff, but
@@ -8,6 +10,10 @@
 - Distinguish budget-incomplete cache confirmations from completed rejections
   and report the location where the evaluation stopped.
 - Identify the timing method in JSON reports with `timing_method`.
+- Apply the parent-wall qualification to every native backend (Python and SQLite)
+  in workload runs, as standalone selection already does.
+- Check late replies read after a deadline: a late mismatch fails the variant, and
+  a late success never counts as timing.
 
 ## 1.9.2
 
