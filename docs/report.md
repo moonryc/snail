@@ -179,6 +179,19 @@ when keys are reconstructible, otherwise `order not total: peers compared exactl
 This grouping relaxes only peer order, never exact metadata/NULL/cell equality.
 
 
+## Timing dispatch trace
+
+`--timing-trace` adds `timing_trace` for diagnostics. Each actor has a `role`,
+`pair` identifying the finalist when in a confirmation pair, `variant`
+(the original is 0 and candidates start at 1), total `events`, an
+`operations` count map, and a SHA-256 fingerprint of the ordered dispatch
+names and trusted scheduler coordinates. Compare fingerprints and operation
+counts between timed actors in the same input set and phase. The trace omits
+source, argument values, replies, and protocol nonces. It is not correctness
+or timing evidence; omit the flag when collecting performance measurements.
+If `truncated` is true, a trace limit was reached and actor comparisons are
+incomplete. Workload runs can report multiple actor groups in input-set order.
+
 ## Known fixes and readable mismatches
 
 `known_fixes` is an ordered array of `{rule,status,reason,candidate_id}`. All five

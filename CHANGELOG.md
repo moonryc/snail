@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Isolate PostgreSQL oracle and diagnostic executions from timed prepared
+  statements. Confirm cached hints with fresh, equally primed timing actors.
+- Keep diagnostic reruns from advancing the worker oracle. Reserve post-check
+  time for surviving variants and project PostgreSQL runs from representative
+  batches, with a second observation before refusing an over-limit estimate.
+- Preserve the same-source selection reason for native variants. Add optional
+  scheduler dispatch fingerprints for timing diagnostics.
+
 ## 1.9.0
 
 Safer timing runs, and a fix for a timing bias. Versions up to 1.8.0 gave the timed original worker extra untimed check work that candidates did not get. In serial A/A runs, a candidate that behaved exactly like the original could be selected (6 of 10 runs on 1.8.0; 0 of 10 on 1.9.0). Re-run earlier wins that were close to the selection threshold.

@@ -231,12 +231,13 @@ limit). Resource failures never qualify a candidate.
 
 ## Equality, timing and reports
 
-During preflight the original is also replayed using a separate prepared
-statement on the same scratch connection. Every replay uses the ordinary
-transaction guards and rollback. This does not add replay calls to the measured
-original's prepared-statement history; other database state, including caches,
-is still shared, and the primary timing oracle still uses the original's
-measured statement. A candidate with byte-identical SQL and the same parameter
+The original and every surviving candidate get the same primary preflight,
+calibration (if needed), fresh timing inputs (unless served from cache), and
+post-checks. The untimed repeatability replay, timing oracle, and any mismatch
+rerun use separate prepared statements. This keeps those executions out of the
+measured original's custom/generic plan history. They still share a scratch
+connection and database caches. Every execution uses the ordinary transaction
+guards and rollback. A candidate with byte-identical SQL and the same parameter
 binding is checked and timed normally but cannot win; the report explains why
 in `not_selected_reason`.
 
@@ -278,17 +279,33 @@ Every timed call, including the
 original and calibration, is compared with an independently run original oracle
 for the same fresh parameters. The same parameters go to all variants in a round.
 
-Calibration targets 2 ms quick / 20 ms precise measured time per sample, clamped to 1–64 calls and
-remaining wall budget. The client timer includes query dispatch, execution,
-network transfer, row decoding/collection; excludes BEGIN/SET/ROLLBACK, input
-generation, state snapshots, sorting/digest and comparison. Round order rotates
-A/B/C, B/C/A, C/A/B. Quick uses three exploratory rounds and an eight-second
-evaluation budget plus two seconds reserved for report/cleanup; precise uses adaptive
-8–128 rounds (until a bound decision, precision target, or cap) and 60 seconds. Reserve budget
-for postchecks/EXPLAIN; retain only complete rounds on sampling exhaustion.
-Fewer than three samples at any scale cannot win. A slow/unreachable server,
-connection/cleanup and OS scheduling mean these are not hard real-time process
-limits (TCP connect timeout is one second per address).
+Calibration targets 2 ms quick / 20 ms precise measured time per sample, clamped
+to 1–64 calls and remaining wall budget for generated inputs. For a workload,
+calibration covers the whole case set, and each sample runs complete cycles so
+every case has equal weight. The precise runtime estimate uses measured wall
+costs of whole checked batches, not the cost of an individual input multiplied
+by the batch length. It includes the oracle and only the surviving statements
+that actually need fresh samples. An over-limit estimate must be confirmed in a
+second checked lap; neither lap then counts as a sample. If a second lap does
+not fit, normal wall-budget handling applies.
+
+The client timer includes query dispatch, execution, network transfer, and row
+decoding/collection; it excludes BEGIN/SET/ROLLBACK, input generation, state
+snapshots, sorting/digest, and comparison. Round order rotates A/B/C, B/C/A,
+C/A/B. Quick uses three exploratory rounds and an eight-second evaluation budget
+plus two seconds reserved for report/cleanup; precise uses adaptive 8–128 rounds
+(until a bound decision, precision target, or cap) and 60 seconds. The reserve
+for post-checks follows the surviving statements; there is also a reserve for
+EXPLAIN. Only complete rounds are kept on sampling exhaustion. Fewer than three
+samples at any scale cannot win. A slow/unreachable server, connection/cleanup,
+and OS scheduling mean these are not hard real-time process limits (TCP connect
+timeout is one second per address).
+
+Cached timing summaries only nominate finalists. Each finalist gets a newly
+prepared original/candidate pair with the same preflight cases, two discarded
+alternating warm-up batches, and fresh alternating confirmation samples against
+the untimed oracle. Both new statements must pass a final check before the
+confirmation can authorize a winner; the primary post-checks still run.
 
 Median and the same order-statistic median interval used by adaptive stopping
 are reported: quick three-sample min/max has 75% fixed-n IID coverage; precise

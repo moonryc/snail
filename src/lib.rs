@@ -15,6 +15,8 @@ pub mod query_count;
 pub mod report;
 pub mod selection;
 pub mod sql;
+#[doc(hidden)]
+pub mod timing_trace;
 pub mod usage;
 pub mod workload;
 

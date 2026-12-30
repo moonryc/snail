@@ -264,8 +264,9 @@ first differing case. This can detect cross-process variation, including random
 values memoized per process. It does not guarantee purity or detect state that
 starts identically and advances identically in both processes. Timed checks and
 same-worker post-checks still check for drift. All timed workers start with one
-ordinary correctness pass; the untimed original supplies oracle fingerprints
-and original-side diagnostics. Existing Python cross-hash-seed checks are
+ordinary correctness pass; the untimed oracle supplies expected fingerprints
+and never runs mismatch diagnostics. Supplemental diagnostic reruns use fresh
+processes, never the measured workers or the oracle. Existing Python cross-hash-seed checks are
 separate. PostgreSQL checks repeated executions under its transaction and
 ordering rules, including permitted peer/row reorderings.
 

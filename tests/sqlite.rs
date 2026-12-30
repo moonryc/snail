@@ -11,6 +11,9 @@ use std::sync::Mutex;
 
 static EXECUTION: Mutex<()> = Mutex::new(());
 
+#[path = "support/timing_trace.rs"]
+mod timing_trace;
+
 const ORIGINAL: &str = "SELECT id, label FROM items WHERE code + 0 = ?";
 const INDEXED: &str = "SELECT id, label FROM items WHERE code = ?";
 
@@ -45,6 +48,10 @@ struct Run {
 }
 
 fn run_with(mode: &str, manifest: Value, prepare: impl FnOnce(&Path)) -> Run {
+    run_with_flags(mode, manifest, &[], prepare)
+}
+
+fn run_with_flags(mode: &str, manifest: Value, flags: &[&str], prepare: impl FnOnce(&Path)) -> Run {
     let _serial = EXECUTION.lock().unwrap_or_else(|error| error.into_inner());
     let root = tempfile::tempdir().unwrap();
     template(&root.path().join("template.db"));
@@ -56,6 +63,7 @@ fn run_with(mode: &str, manifest: Value, prepare: impl FnOnce(&Path)) -> Run {
         .arg(&file)
         .arg("--workdir")
         .arg(root.path().join("run"))
+        .args(flags)
         .env("SNAIL_USAGE_LOG", "off")
         .output()
         .unwrap();
@@ -159,6 +167,34 @@ fn index_seek_wins_on_generated_and_workload_sets_of_one_fixed_template() {
         assert!(indexed * 2.0 < original, "{clock}: {indexed} vs {original}");
         assert!(winner[clock][0]["samples"].as_u64().unwrap() >= 3);
     }
+}
+
+#[test]
+fn sqlite_timed_requests_match_with_cache_enabled() {
+    let run = run_with_flags(
+        "quick",
+        manifest(INDEXED, &[("copy", INDEXED)]),
+        &["--cache-timings", "--timing-trace"],
+        |_| (),
+    );
+    assert_eq!(run.output.status.code(), Some(0), "{}", stderr(&run.output));
+    let report = &run.report;
+    let copy = candidate(report, "copy");
+    assert_eq!(report["decision"]["winner"], "original", "{report}");
+    assert_eq!(
+        copy["not_selected_reason"], "same executable source as original",
+        "{report}"
+    );
+    for measurements in [&report["original_measurements"], &copy["measurements"]] {
+        assert_eq!(measurements["from_cache"], false, "{report}");
+        assert_eq!(measurements["post_timing_checks_passed"], true, "{report}");
+        assert_eq!(measurements["samples_per_size"], json!([3]), "{report}");
+    }
+    let original = timing_trace::actor(report, "primary", None, 0);
+    let copy = timing_trace::actor(report, "primary", None, 1);
+    let batches = timing_trace::assert_measured_pair(original, copy, true);
+    let oracle = timing_trace::actor(report, "oracle", None, 0);
+    assert_eq!(timing_trace::count(oracle, "oracle"), batches, "{oracle}");
 }
 
 #[test]

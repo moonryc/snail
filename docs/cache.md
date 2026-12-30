@@ -79,8 +79,10 @@ Cache files are editable and are not a speed authority. Imported summaries may
 order or prune candidates only. If either the candidate **or baseline** uses
 cached timing, selection requires at least 8 fresh alternating candidate /
 baseline measured rounds in precise, or 3 exploratory rounds in quick, at the largest timed size (the single point for unscaled runs),
-using the same gain floors. Fresh inputs and every timed outcome are checked;
-all same-context post-checks run after confirmation. Finalists are ranked by
+using the same gain floors. Every finalist gets a fresh original and candidate
+worker or prepared statement, checked and warmed on the same inputs. The
+primary actors and each confirmation pair must pass their own same-context
+post-checks. The oracle is not timed. Finalists are ranked by
 fresh candidate medians, never edited cache medians. Disagreement, incomplete
 confirmation or budget exhaustion gives `not selected: unconfirmed cached timing`;
 original or another fully confirmed/qualified candidate is retained.
