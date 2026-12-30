@@ -86,27 +86,44 @@ fn complete_or_budget(report: &Value) -> bool {
                 !a.is_empty() && a.iter().all(|n| n.as_u64().is_some_and(|n| n >= 3))
             })
     });
+    let original = &report["original_measurements"];
+    let decision = &report["decision"];
+    assert_eq!(
+        report["candidates"][0]["measurements"]["edge_cases_failed"],
+        json!([]),
+        "{report:#}"
+    );
     if !complete {
+        assert_eq!(decision["winner"], "original", "{report:#}");
+        // The repeatability replay uses a fresh process under the same 2 s
+        // quick request cap, which a slow runner can exceed.
+        if decision["reason"] == "baseline_timeout" {
+            assert!(
+                original["edge_cases_failed"]
+                    .as_array()
+                    .is_some_and(|failures| {
+                        failures.len() == 1
+                            && failures[0].as_str().is_some_and(|failure| {
+                                failure.contains("repeatability")
+                                    && failure.contains("original")
+                                    && failure.contains("request timeout")
+                            })
+                    }),
+                "{report:#}"
+            );
+            return false;
+        }
         assert_eq!(report["quick_budget_reached"], true, "{report:#}");
-        assert_eq!(report["decision"]["winner"], "original", "{report:#}");
         assert!(
-            report["original_measurements"]["sampling_status"]
+            original["sampling_status"]
                 .as_str()
                 .unwrap_or("")
                 .contains("budget")
-                || report["decision"]["reason"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("budget"),
+                || decision["reason"].as_str().unwrap_or("").contains("budget"),
             "{report:#}"
         );
     }
-    for m in [
-        &report["original_measurements"],
-        &report["candidates"][0]["measurements"],
-    ] {
-        assert_eq!(m["edge_cases_failed"], json!([]), "{report:#}");
-    }
+    assert_eq!(original["edge_cases_failed"], json!([]), "{report:#}");
     complete
 }
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Require clean worker teardown before timing can qualify a candidate on any
+  workload input set. Preserve observed worker errors at the wall cutoff, but
+  do not count a reply truncated by parent termination as a protocol error.
+- Distinguish budget-incomplete cache confirmations from completed rejections
+  and report the location where the evaluation stopped.
+- Identify the timing method in JSON reports with `timing_method`.
+
 ## 1.9.2
 
 Cached timings are confirmed with fresh samples at every size, and deadline handling keeps real errors decisive.

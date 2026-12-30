@@ -366,6 +366,24 @@ fn postgres_mixed_workload_projection(url: &str, template: &str) {
     let report = traced_run(url, &m, work.path(), &["--no-cache"]);
     let mixed = &report["input_sets"][1];
     assert_eq!(mixed["name"], "mixed", "{report:#}");
+    if mixed["pre_run_estimate"].is_null() {
+        assert!(
+            mixed["original_measurements"]["sampling_status"]
+                .as_str()
+                .is_some_and(|status| status.starts_with("evaluation budget reached")),
+            "missing mixed-workload projection without a budget cutoff: {report:#}"
+        );
+        // An exhausted shared budget can skip the workload entirely. That
+        // must not pass as a cutoff after this workload began timing calls.
+        assert!(
+            mixed["original_measurements"]["timed_calls_checked"]
+                .as_u64()
+                .is_some_and(|calls| calls > 0),
+            "mixed workload did not check any timing calls: {report:#}"
+        );
+        assert_eq!(mixed["decision"]["winner"], "original", "{report:#}");
+        return;
+    }
     assert!(mixed["pre_run_estimate"]["round_ms"].as_f64().unwrap() > 0.);
     assert_ne!(
         mixed["decision"]["reason"], "estimated_runtime_exceeded",

@@ -15,6 +15,7 @@ pub struct Report<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub input_sets: Vec<crate::workload::InputSetReport>,
     pub tool_version: &'static str,
+    pub timing_method: &'static str,
     #[serde(skip_serializing_if = "<[crate::code_file::Record]>::is_empty")]
     pub code_files: &'a [crate::code_file::Record],
     pub manifest_hash: &'a str,
@@ -75,6 +76,21 @@ pub struct CandidateReport<'a> {
     pub style_checks: Vec<StyleCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub formatting: Option<&'a crate::execution::Formatting>,
+}
+
+impl CandidateReport<'_> {
+    pub(crate) fn record_cache_confirmation(
+        &mut self,
+        mut confirmation: CacheConfirmation,
+        budget_incomplete: bool,
+    ) {
+        debug_assert!(!budget_incomplete || !confirmation.confirmed);
+        confirmation.budget_incomplete = budget_incomplete;
+        if let Some(reason) = confirmation.budget_rejection_reason() {
+            self.reason = Some(reason);
+        }
+        self.measurements.cache_confirmation = Some(confirmation);
+    }
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -203,8 +219,19 @@ pub struct CacheConfirmation {
     pub(crate) common_batch_rank: Option<(Vec<usize>, f64)>,
     pub confirmed: bool,
     pub reason: Option<String>,
+    #[serde(skip)]
+    budget_incomplete: bool,
 }
 impl CacheConfirmation {
+    fn budget_rejection_reason(&self) -> Option<String> {
+        self.budget_incomplete.then(|| {
+            format!(
+                "not selected: cache confirmation incomplete ({})",
+                self.reason.as_deref().unwrap_or("budget reached"),
+            )
+        })
+    }
+
     pub fn measured(
         sizes: &[u64],
         baseline: &[Vec<f64>],
@@ -278,6 +305,7 @@ impl CacheConfirmation {
             common_batch_rank: None,
             confirmed: reason.is_none(),
             reason,
+            budget_incomplete: false,
         }
     }
 
@@ -309,6 +337,7 @@ impl CacheConfirmation {
             common_batch_rank: None,
             confirmed: false,
             reason: Some(reason),
+            budget_incomplete: false,
         }
     }
 }
@@ -343,12 +372,14 @@ impl<'a> Report<'a> {
             } else {
                 "cached (unconfirmed, not selected)"
             };
-            if c.measurements
-                .cache_confirmation
-                .as_ref()
-                .is_some_and(|v| !v.confirmed)
+            if let Some(confirmation) = &c.measurements.cache_confirmation
+                && !confirmation.confirmed
             {
-                c.not_selected_reason = Some("not selected: unconfirmed cached timing".into());
+                c.not_selected_reason = Some(
+                    confirmation
+                        .budget_rejection_reason()
+                        .unwrap_or_else(|| "not selected: unconfirmed cached timing".into()),
+                );
             }
         }
     }
@@ -450,7 +481,12 @@ impl<'a> Report<'a> {
     pub fn budget_reached(parsed: &'a ParsedManifest, mode: Mode, context: &str) -> Self {
         let mut report = Self::step1(parsed, mode);
         report.quick_budget_reached = true;
-        let reason = format!("quick budget reached: {context}; original retained");
+        let budget = if matches!(mode, Mode::Quick) {
+            "quick budget reached"
+        } else {
+            "evaluation budget reached"
+        };
+        let reason = format!("{budget}: {context}; original retained");
         report.decision = Decision::original(&reason);
         report.original_measurements.sampling_status = Some(reason);
         report
@@ -460,6 +496,7 @@ impl<'a> Report<'a> {
             known_fixes: parsed.known_fix_rules.clone(),
             input_sets: Vec::new(),
             tool_version: env!("CARGO_PKG_VERSION"),
+            timing_method: "symmetric-2",
             manifest_hash: &parsed.hash,
             code_files: &parsed.code_files,
             mode,
@@ -819,6 +856,47 @@ mod tests {
             }"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn refresh_serializes_budget_specific_cache_confirmation_rejection() {
+        let parsed = estimate_manifest();
+        let mut cache = crate::cache::Session::new(None, &parsed, "node", None, Mode::Quick);
+        cache.hits[1] = Some(
+            serde_json::from_value(serde_json::json!({
+                "key": "test-key",
+                "passed": true,
+                "check_digest": "0".repeat(64),
+                "timings": [],
+                "samples": []
+            }))
+            .unwrap(),
+        );
+        // Identical detail strings: only the explicit budget outcome changes
+        // the rejection. An ordinary unconfirmed comparison still uses the old text.
+        let detail = "budget reached: fresh SQL calibration incomplete";
+        for (budget_incomplete, expected) in [
+            (
+                true,
+                "not selected: cache confirmation incomplete (budget reached: fresh SQL calibration incomplete)",
+            ),
+            (false, "not selected: unconfirmed cached timing"),
+        ] {
+            let mut report = Report::step1(&parsed, Mode::Quick);
+            report.candidates[0].record_cache_confirmation(
+                super::CacheConfirmation::incomplete(detail.into()),
+                budget_incomplete,
+            );
+            report.refresh_timing_sources(&cache);
+
+            let report = serde_json::to_value(&report).unwrap();
+            let candidate = &report["candidates"][0];
+            assert_eq!(candidate["timings"], "cached (unconfirmed, not selected)");
+            assert_eq!(candidate["not_selected_reason"], expected);
+            let confirmation = &candidate["measurements"]["cache_confirmation"];
+            assert_eq!(confirmation["reason"], detail);
+            assert!(confirmation.get("budget_incomplete").is_none());
+        }
     }
 
     #[test]

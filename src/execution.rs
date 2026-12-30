@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use std::thread;
@@ -191,12 +191,18 @@ impl From<&str> for ExecutionFailure {
     }
 }
 
+enum ReplyFailure {
+    Observed(ExecutionFailure),
+    WaitExpired { request_cap: bool, reason: String },
+}
+
 struct Worker {
     child: Child,
     input: ChildStdin,
     responses: Receiver<Result<Value, String>>,
     pending_nonce: Arc<Mutex<Option<String>>>,
-    protocol_bad: Arc<AtomicBool>,
+    reader_failure: Arc<OnceLock<String>>,
+    terminating: Arc<AtomicBool>,
     reader: Option<thread::JoinHandle<()>>,
     request_cap: Duration,
     unresolved_name: Arc<AtomicBool>,
@@ -217,13 +223,16 @@ impl Worker {
         let output = child.stdout.take().ok_or("missing child stdout")?;
         let (tx, responses) = mpsc::sync_channel(2);
         let pending_nonce = Arc::new(Mutex::new(None::<String>));
-        let protocol_bad = Arc::new(AtomicBool::new(false));
+        let reader_failure = Arc::new(OnceLock::new());
+        let terminating = Arc::new(AtomicBool::new(false));
         let expected = Arc::clone(&pending_nonce);
-        let bad = Arc::clone(&protocol_bad);
+        let failure = Arc::clone(&reader_failure);
+        let parent_terminating = Arc::clone(&terminating);
         let last_progress = Arc::new(Mutex::new(None));
         let progress = Arc::clone(&last_progress);
         let reader = thread::spawn(move || {
             let mut authenticated = false;
+            let mut startup_reply_seen = false;
             let mut reader = BufReader::new(output);
             loop {
                 // Take bounds allocation even if hostile code floods stdout
@@ -233,11 +242,19 @@ impl Worker {
                     .by_ref()
                     .take((MAX_RESPONSE + 1) as u64)
                     .read_until(b'\n', &mut bytes);
-                let eof = matches!(&read, Ok(0));
                 let mut result = match read {
+                    Ok(0) if parent_terminating.load(Ordering::SeqCst) => break,
                     Ok(0) => Err(EXITED_UNEXPECTEDLY.to_owned()),
                     Ok(_) if bytes.len() > MAX_RESPONSE => {
                         Err("worker response exceeded 8 MiB".to_owned())
+                    }
+                    Ok(_) if bytes.last() != Some(&b'\n') => {
+                        if parent_terminating.load(Ordering::SeqCst)
+                            && (!startup_reply_seen || expected.lock().unwrap().is_some())
+                        {
+                            break;
+                        }
+                        Err("invalid worker protocol: incomplete frame".into())
                     }
                     Ok(_) => serde_json::from_slice::<Value>(&bytes)
                         .map_err(|_| "invalid worker protocol".to_owned()),
@@ -252,13 +269,16 @@ impl Worker {
                         if nonce.as_deref().is_none()
                             || value.get("nonce").and_then(Value::as_str) != nonce.as_deref()
                         {
-                            bad.store(true, Ordering::SeqCst);
                             result =
                                 Err("protocol integrity: unsolicited or wrong-nonce reply"
                                     .to_owned());
                         } else if value["op"] != "progress" {
                             *nonce = None;
                         }
+                    } else if startup_reply_seen {
+                        result = Err("protocol integrity: unsolicited startup reply".into());
+                    } else {
+                        startup_reply_seen = true;
                     }
                 }
                 if let Ok(value) = &result
@@ -283,12 +303,12 @@ impl Worker {
                     }
                 }
                 let failed = result.is_err();
-                if failed && authenticated && !eof {
-                    bad.store(true, Ordering::SeqCst);
+                if let Err(reason) = &result {
+                    let _ = failure.set(reason.clone());
                 }
                 // A flood cannot block the reader or accumulate unbounded frames.
                 if tx.try_send(result).is_err() {
-                    bad.store(true, Ordering::SeqCst);
+                    let _ = failure.set("protocol integrity: unsolicited trailing reply".into());
                     break;
                 }
                 if failed {
@@ -301,7 +321,8 @@ impl Worker {
             input,
             responses,
             pending_nonce,
-            protocol_bad,
+            reader_failure,
+            terminating,
             reader: Some(reader),
             request_cap: REQUEST_CAP,
             unresolved_name: Arc::new(AtomicBool::new(false)),
@@ -315,36 +336,81 @@ impl Worker {
             .map_err(ExecutionFailure::into_reason)
     }
     fn receive_typed(&mut self, deadline: Instant) -> Result<Value, ExecutionFailure> {
+        let result = self.wait_for_reply(deadline);
+        self.complete_reply(result, None, Ok(()))
+    }
+    fn wait_for_reply(&mut self, deadline: Instant) -> Result<Value, ReplyFailure> {
         let budget = deadline.saturating_duration_since(Instant::now());
         let remaining = budget.min(self.request_cap);
         let received = match self.responses.recv_timeout(remaining) {
             Ok(received) => received,
-            Err(mpsc::RecvTimeoutError::Timeout) if self.request_cap < budget => {
-                self.timeout_kind.store(TIMEOUT_REQUEST, Ordering::SeqCst);
-                return Err(format!(
-                    "sandbox worker wall-clock timeout ({} ms request timeout)",
-                    self.request_cap.as_millis()
-                )
-                .into());
-            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let reason = if remaining.is_zero() {
-                    "evaluation wall-clock budget exhausted"
+                let request_cap = self.request_cap < budget;
+                let reason = if request_cap {
+                    format!(
+                        "sandbox worker wall-clock timeout ({} ms request timeout)",
+                        self.request_cap.as_millis()
+                    )
+                } else if remaining.is_zero() {
+                    "evaluation wall-clock budget exhausted".into()
                 } else {
-                    "sandbox worker wall-clock timeout (evaluation budget)"
+                    "sandbox worker wall-clock timeout (evaluation budget)".into()
                 };
-                return Err(ExecutionFailure::Budget(reason.to_owned()));
+                return Err(ReplyFailure::WaitExpired {
+                    request_cap,
+                    reason,
+                });
             }
             // The reader stopped (EOF, protocol error or flood): never a timeout.
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(EXITED_UNEXPECTEDLY.to_owned()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(self
+                .reader_failure
+                .get()
+                .cloned()
+                .unwrap_or_else(|| EXITED_UNEXPECTEDLY.to_owned())),
         };
         received.map_err(|reason| {
-            if reason == EXITED_UNEXPECTEDLY {
-                self.exit_reason().into()
+            let reason = if reason == EXITED_UNEXPECTEDLY {
+                self.exit_reason()
             } else {
-                reason.into()
-            }
+                reason
+            };
+            ReplyFailure::Observed(reason.into())
         })
+    }
+    fn complete_reply(
+        &mut self,
+        result: Result<Value, ReplyFailure>,
+        request: Option<&Value>,
+        stopped: Result<(), String>,
+    ) -> Result<Value, ExecutionFailure> {
+        self.complete_reply_checked(result, request, stopped, None)
+    }
+    fn complete_reply_checked(
+        &mut self,
+        result: Result<Value, ReplyFailure>,
+        request: Option<&Value>,
+        stopped: Result<(), String>,
+        expected: Option<(&str, &[Value])>,
+    ) -> Result<Value, ExecutionFailure> {
+        match result {
+            Ok(value) => stopped.map(|()| value).map_err(Into::into),
+            Err(ReplyFailure::Observed(failure)) => Err(failure),
+            Err(ReplyFailure::WaitExpired {
+                request_cap,
+                reason,
+            }) => {
+                // STOP and the reply reader race with the wait. End this worker's
+                // session and inspect the bounded queue before calling it a timeout.
+                self.finish_after_wait(request, expected)?;
+                stopped?;
+                if request_cap {
+                    self.timeout_kind.store(TIMEOUT_REQUEST, Ordering::SeqCst);
+                    Err(reason.into())
+                } else {
+                    Err(ExecutionFailure::Budget(reason))
+                }
+            }
+        }
     }
     /// Name a CPU-time-limit kill (SIGXCPU) instead of a generic exit.
     fn exit_reason(&mut self) -> String {
@@ -357,20 +423,22 @@ impl Worker {
                 _ => break None,
             }
         };
+        status.map_or_else(
+            || "sandbox worker reply stream closed".to_owned(),
+            |s| self.exited(s),
+        )
+    }
+    fn exited(&self, status: ExitStatus) -> String {
         #[cfg(unix)]
         {
             use std::os::unix::process::ExitStatusExt;
-            // SIGXCPU is 24 on Darwin and Linux.
-            if status.and_then(|s| s.signal()) == Some(24) {
+            if status.signal() == Some(libc::SIGXCPU) {
                 self.timeout_kind.store(TIMEOUT_CPU, Ordering::SeqCst);
                 return "sandbox worker killed by its CPU-time limit (SIGXCPU)".to_owned();
             }
         }
-        if status.is_some() {
-            EXITED_UNEXPECTEDLY.to_owned()
-        } else {
-            "sandbox worker reply stream closed".to_owned()
-        }
+        let _ = status;
+        EXITED_UNEXPECTEDLY.to_owned()
     }
     fn request(&mut self, request: Value, deadline: Instant) -> Result<Value, String> {
         self.request_typed(request, deadline)
@@ -381,8 +449,21 @@ impl Worker {
         request: Value,
         deadline: Instant,
     ) -> Result<Value, ExecutionFailure> {
-        // Darwin SIGCONT=19 and SIGSTOP=17. Execution refuses other platforms.
-        group_signal(&self.child, 19)?;
+        self.request_typed_checked(request, deadline, None)
+    }
+    fn request_typed_checked(
+        &mut self,
+        mut request: Value,
+        deadline: Instant,
+        expected: Option<(&str, &[Value])>,
+    ) -> Result<Value, ExecutionFailure> {
+        if let Err(signal_error) = group_signal(&self.child, libc::SIGCONT) {
+            let reason = match self.child.try_wait() {
+                Ok(Some(status)) => self.exited(status),
+                _ => signal_error,
+            };
+            return Err(reason.into());
+        }
         if let Some(trace) = &self.trace {
             trace.record_worker_request(&request);
         }
@@ -395,30 +476,48 @@ impl Worker {
                 request["index"], request["batch"]
             )
         };
-        let result = self.active_request(request, deadline).map_err(|failure| {
-            failure.with_context(|reason| {
-                format!(
-                    "{}: {reason}",
-                    self.last_progress
-                        .lock()
-                        .unwrap()
-                        .as_deref()
-                        .unwrap_or(&label)
-                )
+        let result = self
+            .send_request(&mut request)
+            .map_err(ReplyFailure::Observed)
+            .and_then(|started| {
+                let response = self.wait_for_reply(deadline)?;
+                let wall_us = started.elapsed().as_secs_f64() * 1_000_000.0;
+                self.validate_reply(response, &request, Some(wall_us))
+                    .map_err(ReplyFailure::Observed)
+            });
+        let stopped = group_signal(&self.child, libc::SIGSTOP);
+        self.complete_reply_checked(result, Some(&request), stopped, expected)
+            .map_err(|failure| {
+                failure.with_context(|reason| {
+                    format!(
+                        "{}: {reason}",
+                        self.last_progress
+                            .lock()
+                            .unwrap()
+                            .as_deref()
+                            .unwrap_or(&label)
+                    )
+                })
             })
-        });
-        let stopped = group_signal(&self.child, 17);
-        result.and_then(|value| {
-            stopped?;
-            Ok(value)
-        })
     }
-    fn active_request(
+    fn request_checked(
         &mut self,
-        mut request: Value,
+        request: Value,
         deadline: Instant,
+        field: &'static str,
+        expected: &[Value],
     ) -> Result<Value, ExecutionFailure> {
-        if self.protocol_bad.load(Ordering::SeqCst) || self.responses.try_recv().is_ok() {
+        self.request_typed_checked(request, deadline, Some((field, expected)))
+    }
+    fn send_request(&mut self, request: &mut Value) -> Result<Instant, ExecutionFailure> {
+        if let Some(reason) = self.reader_failure.get() {
+            return Err(if reason == EXITED_UNEXPECTEDLY {
+                self.exit_reason().into()
+            } else {
+                reason.clone().into()
+            });
+        }
+        if self.responses.try_recv().is_ok() {
             return Err("protocol integrity: extra reply".into());
         }
         let mut random = [0_u8; 16];
@@ -428,16 +527,22 @@ impl Worker {
         let nonce: String = random.iter().map(|b| format!("{b:02x}")).collect();
         request["nonce"] = json!(nonce);
         *self.pending_nonce.lock().unwrap() = Some(nonce.clone());
-        let mut bytes = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+        let mut bytes = serde_json::to_vec(request).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
         let started = Instant::now();
         self.input
             .write_all(&bytes)
             .map_err(|e| format!("worker stdin closed: {e}"))?;
-        let response = self.receive_typed(deadline)?;
-        let wall_us = started.elapsed().as_secs_f64() * 1_000_000.0;
+        Ok(started)
+    }
+    fn validate_reply(
+        &self,
+        response: Value,
+        request: &Value,
+        wall_us: Option<f64>,
+    ) -> Result<Value, ExecutionFailure> {
         let op = request["op"].as_str().ok_or("invalid request op")?;
-        if response["nonce"] != nonce
+        if response["nonce"] != request["nonce"]
             || response["op"] != op
             || !response.is_object()
             || !response["unresolved_name"].is_boolean()
@@ -591,43 +696,109 @@ impl Worker {
                 .is_some_and(|us| us.is_finite() && us > 0.0),
             _ => false,
         };
-        if !valid || self.protocol_bad.load(Ordering::SeqCst) {
-            return Err("protocol integrity: invalid reply body or extra reply".into());
+        if !valid {
+            return Err("protocol integrity: invalid reply body".into());
         }
-        if op == "call" {
-            check_timing_integrity(response["us"].as_f64().unwrap(), wall_us)?;
-        }
-        if op == "sample" {
-            check_timing_integrity(response["total_us"].as_f64().unwrap(), wall_us)?;
-        }
-        if op == "native_sample" {
-            check_timing_integrity(
-                response["total_ns"].as_u64().unwrap() as f64 / 1000.0,
-                wall_us,
-            )?;
+        if let Some(wall_us) = wall_us {
+            if let Some(reason) = self
+                .reader_failure
+                .get()
+                .filter(|s| *s != EXITED_UNEXPECTEDLY)
+            {
+                return Err(reason.clone().into());
+            }
+            if op == "call" {
+                check_timing_integrity(response["us"].as_f64().unwrap(), wall_us)?;
+            }
+            if op == "sample" {
+                check_timing_integrity(response["total_us"].as_f64().unwrap(), wall_us)?;
+            }
+            if op == "native_sample" {
+                check_timing_integrity(
+                    response["total_ns"].as_u64().unwrap() as f64 / 1000.0,
+                    wall_us,
+                )?;
+            }
         }
         Ok(response)
     }
-    fn stop(&mut self) {
-        let _ = group_signal(&self.child, 9);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+    fn stop(&mut self) -> Result<(), String> {
+        let Some(reader) = self.reader.take() else {
+            return Ok(());
+        };
+        let before = self.child.try_wait();
+        // After this boundary, EOF alone cannot distinguish the parent's kill
+        // from a concurrent stdout close. Leave already observed reader errors
+        // intact and use the exit status to catch an independent child exit.
+        self.terminating.store(true, Ordering::SeqCst);
+        let signalled = group_signal(&self.child, libc::SIGKILL).is_ok();
+        let killed = self.child.kill().is_ok();
+        let waited = self.child.wait();
+        reader.join().map_err(|_| "worker reply reader panicked")?;
+        if let Some(status) = before.map_err(|e| format!("cannot inspect worker: {e}"))? {
+            return Err(self.exited(status));
+        }
+        let status = waited.map_err(|e| format!("cannot wait for worker: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if (signalled || killed) && status.signal() == Some(libc::SIGKILL) {
+                return Ok(());
+            }
+        }
+        let _ = (signalled, killed);
+        Err(self.exited(status))
+    }
+    fn finish_after_wait(
+        &mut self,
+        request: Option<&Value>,
+        expected: Option<(&str, &[Value])>,
+    ) -> Result<(), ExecutionFailure> {
+        let exit = self.stop();
+        // Never accept a success after expiry, but retain a whole error frame
+        // (or malformed envelope), including one read during termination.
+        for reply in self.responses.try_iter() {
+            match (request, reply) {
+                (Some(request), Ok(response)) => {
+                    let response = self.validate_reply(response, request, None)?;
+                    if let Some((field, expected)) = expected
+                        && response[field].as_array().map(Vec::as_slice) != Some(expected)
+                    {
+                        return Err(ExecutionFailure::Mismatch {
+                            reason: format!("late {field} correctness mismatch"),
+                            diagnostic: None,
+                        });
+                    }
+                }
+                (None, Ok(response)) if response["ready"] != true => {
+                    return Err(response["error"]
+                        .as_str()
+                        .unwrap_or("worker not ready")
+                        .into());
+                }
+                _ => (),
+            }
+        }
+        self.finish_result(exit).map_err(Into::into)
+    }
+    fn finish_result(&self, exit: Result<(), String>) -> Result<(), String> {
+        match self.reader_failure.get() {
+            // Prefer the child's exit reason (including SIGXCPU) if it is known.
+            Some(reason) if reason == EXITED_UNEXPECTEDLY => {
+                exit.and(Err("sandbox worker reply stream closed".into()))
+            }
+            Some(reason) => Err(reason.clone()),
+            None => exit,
         }
     }
     fn finish(mut self) -> Result<(), String> {
-        self.stop();
-        if self.protocol_bad.load(Ordering::SeqCst) {
-            Err("protocol integrity: unsolicited trailing reply".to_owned())
-        } else {
-            Ok(())
-        }
+        let exit = self.stop();
+        self.finish_result(exit)
     }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.stop();
     }
 }
 
@@ -2725,6 +2896,10 @@ fn evaluate_with<'a>(
         }
         for size_index in 0..size_count {
             if Instant::now() >= sampling_deadline {
+                sampling_location = format!(
+                    "{}, variant original, size index {size_index}, case batch:{round} (before dispatch)",
+                    if round < 2 { "calibration" } else { "timing" }
+                );
                 budget_capped = true;
                 break 'sampling;
             }
@@ -2742,18 +2917,25 @@ fn evaluate_with<'a>(
             // The soft cutoff stops new work. Finish admitted protocol exchanges
             // within the unchanged hard deadline, avoiding a late reply poisoning
             // the reserved post-timing checks.
-            let oracle = reference_worker.as_mut();
-            let expected = match oracle.ok_or("baseline worker unavailable".to_owned()).and_then(|w| {
-                w.request(json!({"op":"oracle","index":size_index,"batch":round,"count":iterations[size_index]}),deadline)
-            }) {
+            let expected = match reference_worker
+                .as_mut()
+                .ok_or_else(|| ExecutionFailure::from("baseline worker unavailable"))
+                .and_then(|worker| {
+                    worker.request_typed(
+                        json!({"op":"oracle","index":size_index,"batch":round,"count":calls}),
+                        deadline,
+                    )
+                }) {
                 Ok(value) => value["hashes"].as_array().unwrap().clone(),
-                Err(reason) => {
-                    if Instant::now() >= deadline {
-                        budget_capped = true;
-                        break 'sampling;
-                    }
-                    report.original_measurements.sampling_status = Some(format!("{sampling_location}: {reason}"));
+                Err(ExecutionFailure::Budget(_)) => {
+                    budget_capped = true;
+                    break 'sampling;
+                }
+                Err(failure) => {
+                    report.original_measurements.sampling_status =
+                        Some(format!("{sampling_location}: {}", failure.into_reason()));
                     workers[0] = None;
+                    reference_worker = None;
                     break 'sampling;
                 }
             };
@@ -2781,9 +2963,7 @@ fn evaluate_with<'a>(
                         &expected,
                         deadline,
                         parent_samples.is_some(),
-                    )
-                    .map_err(|reason| format!("{sampling_location}: {reason}"))
-                    {
+                    ) {
                         Ok(measured) => {
                             let us = measured.body_us;
                             let wall_per_call = measured.work_wall_us;
@@ -2830,12 +3010,19 @@ fn evaluate_with<'a>(
                                     .timed_calls_checked += expected.len() as u64;
                             }
                         }
-                        Err(reason) => {
-                            let mismatch = timed_mismatch_name(&reason, size_index, round);
-                            if Instant::now() >= deadline && mismatch.is_none() {
-                                budget_capped = true;
-                                break 'sampling;
-                            }
+                        Err(ExecutionFailure::Budget(_)) => {
+                            budget_capped = true;
+                            break 'sampling;
+                        }
+                        Err(failure) => {
+                            let failure = failure
+                                .with_context(|reason| format!("{sampling_location}: {reason}"));
+                            let (reason, mismatch) = match failure {
+                                ExecutionFailure::Mismatch { reason, diagnostic } => {
+                                    (reason, diagnostic)
+                                }
+                                other => (other.into_reason(), None),
+                            };
                             workers[index] = None;
                             surviving[index] = false;
                             sampling_deadline =
@@ -2990,10 +3177,11 @@ fn evaluate_with<'a>(
         if let Some(worker) = &mut workers[index] {
             let response = if Instant::now() >= deadline {
                 Err(ExecutionFailure::Budget(
-                    "evaluation wall-clock budget exhausted".into(),
+                    "size index n/a, case initialization: evaluation wall-clock budget exhausted"
+                        .into(),
                 ))
             } else {
-                worker.request_typed(json!({"op":"check"}), deadline)
+                worker.request_checked(json!({"op":"check"}), deadline, "checks", baseline)
             };
             let repeated = response.and_then(|v| {
                 if v["checks"].as_array() == Some(baseline) {
@@ -3050,17 +3238,11 @@ fn evaluate_with<'a>(
     }
     // Join the bounded reader after killing the worker, so trailing unsolicited
     // frames are checked too, not ignored after the final useful response.
-    for index in 0..workers.len() {
-        if let Some(worker) = workers[index].take() {
-            let successful = worker.finish();
-            if let Err(reason) = successful {
-                if index == 0 {
-                    report.original_measurements.sampling_status = Some(reason);
-                } else {
-                    report.candidates[index - 1].status = "failed";
-                    report.candidates[index - 1].reason = Some(reason);
-                }
-            }
+    for (index, slot) in workers.iter_mut().enumerate() {
+        if let Some(worker) = slot.take()
+            && let Err(reason) = worker.finish()
+        {
+            record_primary_finish_failure(&mut report, index, reason);
         }
     }
     // Complete the primary actors' same-context checks before spending the
@@ -3128,7 +3310,9 @@ fn evaluate_with<'a>(
         if progress.calibrated {
             confirmation.calibrated_iterations_per_size = progress.iterations;
         }
-        candidate.measurements.cache_confirmation = Some(confirmation);
+        let budget_incomplete =
+            progress.budget_capped && confirmation.samples < selection::minimum_samples(mode);
+        candidate.record_cache_confirmation(confirmation, budget_incomplete);
     }
     // Diagnostic reruns are optional/report-only and run last: they cannot
     // shift the oracle's state, warm the measured actors, or use their budget.
@@ -3382,9 +3566,7 @@ fn evaluate_with<'a>(
             } else if checks_exhausted_budget {
                 CHECKS_EXHAUSTED.to_owned()
             } else {
-                format!(
-                    "{sampling_location}: quick budget reached / wall budget cap; retained complete rounds"
-                )
+                format!("{sampling_location}: evaluation budget reached; retained complete rounds")
             });
         }
         for candidate in &mut report.candidates {
@@ -3393,7 +3575,7 @@ fn evaluate_with<'a>(
                     CHECKS_EXHAUSTED.to_owned()
                 } else {
                     format!(
-                        "{sampling_location}: quick budget reached / wall budget cap; retained complete rounds"
+                        "{sampling_location}: evaluation budget reached; retained complete rounds"
                     )
                 });
             }
@@ -3445,6 +3627,18 @@ fn record_primary_postcheck_failure(
         }
     }
     budget
+}
+
+pub(crate) fn record_primary_finish_failure(report: &mut Report<'_>, index: usize, reason: String) {
+    if index == 0 {
+        report.original_measurements.post_timing_checks_passed = false;
+        report.original_measurements.sampling_status = Some(reason);
+    } else {
+        let candidate = &mut report.candidates[index - 1];
+        candidate.measurements.post_timing_checks_passed = false;
+        candidate.status = "failed";
+        candidate.reason = Some(reason);
+    }
 }
 
 fn original_timing_eligible(report: &Report<'_>) -> bool {
@@ -3521,16 +3715,7 @@ impl AuxiliaryWorkers<'_> {
             .env("TMPDIR", self.root);
         let mut worker = self.backend.spawn(index, command)?;
         worker.request_cap = self.request_cap;
-        let ready = match worker.receive_typed(deadline) {
-            Ok(ready) => ready,
-            Err(failure) => {
-                let completion = worker.finish().err();
-                return Err(match (failure, completion) {
-                    (ExecutionFailure::Budget(_), Some(reason)) => reason.into(),
-                    (failure, _) => failure,
-                });
-            }
-        };
+        let ready = worker.receive_typed(deadline)?;
         if ready["ready"] != true {
             return Err(self.backend.startup_error(&ready).message.into());
         }
@@ -3578,7 +3763,7 @@ fn record_confirmation_failure(
     };
     let mut confirmation = crate::report::CacheConfirmation::incomplete(reason.clone());
     confirmation.calibrated_iterations_per_size = iterations.unwrap_or_default();
-    candidate.measurements.cache_confirmation = Some(confirmation);
+    candidate.record_cache_confirmation(confirmation, budget);
     if budget {
         return ConfirmationFailureAction::Budget;
     }
@@ -3756,7 +3941,7 @@ fn measure_cached_pair(
             )
         };
         let check = worker
-            .request_typed(json!({"op":"check"}), deadline)
+            .request_checked(json!({"op":"check"}), deadline, "checks", baseline)
             .map_err(error)?;
         let results = check["checks"]
             .as_array()
@@ -3888,14 +4073,6 @@ fn measure_cached_pair(
         confirmation.reason = Some("budget reached".into());
     }
     Ok(confirmation)
-}
-
-fn timed_mismatch_name(reason: &str, size_index: usize, batch: usize) -> Option<String> {
-    if !reason.contains("timed output/error/mock-call mismatch") {
-        return None;
-    }
-    let call = reason.rsplit_once("call ")?.1.parse::<usize>().ok()?;
-    Some(format!("timed:{size_index}:{batch}:{call}"))
 }
 
 struct MismatchDiagnostic {
@@ -4056,7 +4233,7 @@ fn retain_complete_rounds(samples: &mut [Vec<Vec<f64>>], active: &[bool]) {
         }
     }
 }
-fn native_wall_qualifies(
+pub(crate) fn native_wall_qualifies(
     original: &[Timing],
     candidate: &Evaluation,
     thresholds: crate::manifest::Thresholds,
@@ -4174,7 +4351,7 @@ fn sample_batch(
     expected: &[Value],
     deadline: Instant,
     phased: bool,
-) -> Result<BatchMeasurement, String> {
+) -> Result<BatchMeasurement, ExecutionFailure> {
     sample_batch_if(
         worker,
         index,
@@ -4185,7 +4362,6 @@ fn sample_batch(
         &mut || true,
     )
     .map(|point| point.expect("unconditional sample admission"))
-    .map_err(ExecutionFailure::into_reason)
 }
 
 fn sample_batch_if(
@@ -4218,7 +4394,11 @@ fn sample_batch_if(
     } else {
         json!({"op":"sample","index":index,"batch":batch})
     };
-    let timing = worker.request_typed(request, deadline)?;
+    let timing = if phased {
+        worker.request_typed(request, deadline)?
+    } else {
+        worker.request_checked(request, deadline, "hashes", expected)?
+    };
     let rpc_ns = parent_start
         .elapsed()
         .as_nanos()
@@ -4235,9 +4415,11 @@ fn sample_batch_if(
     };
     // Native replies carry timing metadata only. Hash transfer/parsing is untimed.
     let result = if phased {
-        worker.request_typed(
+        worker.request_checked(
             json!({"op":"batch_result","count":expected.len()}),
             deadline,
+            "hashes",
+            expected,
         )?
     } else {
         timing
@@ -5193,7 +5375,7 @@ fn copy_tree(
 mod timeout_tests {
     use super::*;
 
-    fn shell_worker(script: &str, cap: Duration) -> Worker {
+    fn shell_worker_command(script: &str) -> Command {
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", script])
@@ -5202,7 +5384,10 @@ mod timeout_tests {
             .stderr(Stdio::null());
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        let mut worker = Worker::spawn(command).unwrap();
+        command
+    }
+    fn shell_worker(script: &str, cap: Duration) -> Worker {
+        let mut worker = Worker::spawn(shell_worker_command(script)).unwrap();
         worker.request_cap = cap;
         worker
     }
@@ -5231,7 +5416,8 @@ mod timeout_tests {
         );
         assert_eq!(kind(&worker), TIMEOUT_NONE);
         // A closed reply stream (exit, protocol error, flood) is never a timeout.
-        let mut worker = shell_worker("exit 0", Duration::from_millis(50));
+        let mut worker = shell_worker("exit 0", Duration::from_secs(10));
+        assert!(worker.child.wait().unwrap().success());
         assert_eq!(worker.receive(budget()).unwrap_err(), EXITED_UNEXPECTEDLY);
         let error = worker.receive(budget()).unwrap_err();
         assert_eq!(
@@ -5239,6 +5425,177 @@ mod timeout_tests {
             "Disconnected after the reader stopped"
         );
         assert_eq!(kind(&worker), TIMEOUT_NONE);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn deadline_cleanup_keeps_a_failed_stop_and_late_worker_errors() {
+        let request = json!({"op":"check","nonce":"test-nonce"});
+        // No reply can race the zero-duration receive: the child is waiting
+        // for a phase marker. Release it only after the actual wait expires.
+        for (reply, expected) in [
+            ("", EXITED_UNEXPECTEDLY),
+            ("not-json", "invalid worker protocol"),
+            (
+                r#"{"op":"check","nonce":"test-nonce","violation":null,"unresolved_name":false,"error":"check failed"}"#,
+                "check failed",
+            ),
+        ] {
+            let mut worker = shell_worker(
+                &format!(
+                    "read -r phase && printf '%s' '{reply}' && if [ -n '{reply}' ]; then printf '\\n'; fi"
+                ),
+                Duration::from_secs(10),
+            );
+            *worker.pending_nonce.lock().unwrap() = Some("test-nonce".into());
+            let expired = worker.wait_for_reply(Instant::now());
+            assert!(matches!(
+                expired,
+                Err(ReplyFailure::WaitExpired {
+                    request_cap: false,
+                    ..
+                })
+            ));
+            worker.input.write_all(b"postcheck\n").unwrap();
+            assert!(worker.child.wait().unwrap().success());
+            let stopped = group_signal(&worker.child, libc::SIGSTOP);
+            assert!(stopped.is_err());
+            let failure = worker
+                .complete_reply(expired, Some(&request), stopped)
+                .unwrap_err();
+            assert!(matches!(failure, ExecutionFailure::Error(_)));
+            assert_eq!(failure.into_reason(), expected);
+        }
+        // A reader can observe an independent stream failure even when the
+        // child is alive and SIGSTOP succeeds.
+        let mut worker = shell_worker(
+            "read -r phase; exec 1>&-; read -r stay_alive",
+            Duration::from_secs(10),
+        );
+        let expired = worker.wait_for_reply(Instant::now());
+        worker.input.write_all(b"postcheck\n").unwrap();
+        assert_eq!(
+            worker
+                .responses
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap_err(),
+            EXITED_UNEXPECTEDLY
+        );
+        let stopped = group_signal(&worker.child, libc::SIGSTOP);
+        assert!(stopped.is_ok());
+        let failure = worker
+            .complete_reply(expired, Some(&request), stopped)
+            .unwrap_err();
+        assert!(matches!(failure, ExecutionFailure::Error(_)));
+        assert_eq!(failure.into_reason(), "sandbox worker reply stream closed");
+        let mut worker = shell_worker("read -r phase", Duration::from_secs(10));
+        let expired = worker.wait_for_reply(Instant::now());
+        let failure = worker
+            .complete_reply(expired, Some(&request), Err("could not stop worker".into()))
+            .unwrap_err();
+        assert!(matches!(failure, ExecutionFailure::Error(_)));
+        assert_eq!(failure.into_reason(), "could not stop worker");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn parent_termination_ignores_only_the_truncated_frame() {
+        for (ending, error) in [
+            ("", None),
+            ("; printf '\\n'", Some("invalid worker protocol")),
+        ] {
+            let mut command = shell_worker_command(&format!(
+                "printf '{{' {ending}; printf 'written\\n' >&2; read -r phase"
+            ));
+            command.stderr(Stdio::piped());
+            let mut worker = Worker::spawn(command).unwrap();
+            // A marker on a separate pipe proves the bytes were written before
+            // parent termination, without depending on reader scheduling.
+            let mut marker = String::new();
+            BufReader::new(worker.child.stderr.take().unwrap())
+                .read_line(&mut marker)
+                .unwrap();
+            assert_eq!(marker, "written\n");
+            if let Some(error) = error {
+                assert_eq!(worker.finish().unwrap_err(), error);
+            } else {
+                let failure = worker.receive_typed(Instant::now()).unwrap_err();
+                assert!(matches!(failure, ExecutionFailure::Budget(_)));
+                worker.finish().unwrap();
+            }
+        }
+        let mut worker = shell_worker("printf '{'", Duration::from_secs(10));
+        assert_eq!(
+            worker
+                .receive(Instant::now() + Duration::from_secs(5))
+                .unwrap_err(),
+            "invalid worker protocol: incomplete frame"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn deadline_drain_checks_late_results_but_never_accepts_success() {
+        for mismatch in [false, true] {
+            let mut command = shell_worker_command(
+                "read -r phase; printf '%s\\n' '{\"op\":\"check\",\"nonce\":\"test-nonce\",\"checks\":[],\"input_types\":[],\"scaling\":{},\"violation\":null,\"unresolved_name\":false}'; printf 'written\\n' >&2; read -r phase",
+            );
+            command.stderr(Stdio::piped());
+            let mut worker = Worker::spawn(command).unwrap();
+            *worker.pending_nonce.lock().unwrap() = Some("test-nonce".into());
+            let baseline = if mismatch {
+                vec![json!({"name":"baseline"})]
+            } else {
+                vec![]
+            };
+            let expired = worker.wait_for_reply(Instant::now());
+            worker.input.write_all(b"go\n").unwrap();
+            let mut marker = String::new();
+            BufReader::new(worker.child.stderr.take().unwrap())
+                .read_line(&mut marker)
+                .unwrap();
+            assert_eq!(marker, "written\n");
+            let stopped = group_signal(&worker.child, libc::SIGSTOP);
+            let failure = worker
+                .complete_reply_checked(
+                    expired,
+                    Some(&json!({"op":"check","nonce":"test-nonce"})),
+                    stopped,
+                    Some(("checks", &baseline)),
+                )
+                .unwrap_err();
+            if mismatch {
+                assert!(matches!(failure, ExecutionFailure::Mismatch { .. }));
+            } else {
+                assert!(matches!(failure, ExecutionFailure::Budget(_)));
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unsolicited_partial_frame_after_startup_is_not_excused() {
+        let mut command = shell_worker_command(
+            "printf '{\"ready\":true}\\n{'; printf 'written\\n' >&2; read -r phase",
+        );
+        command.stderr(Stdio::piped());
+        let mut worker = Worker::spawn(command).unwrap();
+        assert_eq!(
+            worker
+                .receive(Instant::now() + Duration::from_secs(5))
+                .unwrap()["ready"],
+            true
+        );
+        let mut marker = String::new();
+        BufReader::new(worker.child.stderr.take().unwrap())
+            .read_line(&mut marker)
+            .unwrap();
+        assert_eq!(marker, "written\n");
+        assert_eq!(
+            worker.finish().unwrap_err(),
+            "invalid worker protocol: incomplete frame"
+        );
     }
 
     #[test]
@@ -5382,6 +5739,32 @@ mod tests {
             }"#,
         )
         .unwrap();
+        // Produce the mismatch through the real expired-wait drain, then feed
+        // that exact failure into selection with an already confirmed finalist.
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "read -r phase; printf '%s\\n' '{\"op\":\"check\",\"nonce\":\"test-nonce\",\"checks\":[],\"input_types\":[],\"scaling\":{},\"violation\":null,\"unresolved_name\":false}'; printf 'written\\n' >&2; read -r phase"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut worker = Worker::spawn(command).unwrap();
+        *worker.pending_nonce.lock().unwrap() = Some("test-nonce".into());
+        let expired = worker.wait_for_reply(Instant::now());
+        worker.input.write_all(b"go\n").unwrap();
+        let mut marker = String::new();
+        BufReader::new(worker.child.stderr.take().unwrap())
+            .read_line(&mut marker)
+            .unwrap();
+        assert_eq!(marker, "written\n");
+        let stopped = group_signal(&worker.child, libc::SIGSTOP);
+        let late_failure = worker
+            .complete_reply_checked(
+                expired,
+                Some(&json!({"op":"check", "nonce":"test-nonce"})),
+                stopped,
+                Some(("checks", &[json!({"name":"baseline"})])),
+            )
+            .unwrap_err();
+        assert!(matches!(late_failure, ExecutionFailure::Mismatch { .. }));
         let cases = [
             (
                 ExecutionFailure::Error("protocol integrity: extra reply".into()),
@@ -5389,12 +5772,8 @@ mod tests {
                 ConfirmationFailureAction::BaselineInvalid,
             ),
             (
-                ExecutionFailure::Mismatch {
-                    reason: "post-timing checks, variant original: correctness mismatch at edge:0"
-                        .into(),
-                    diagnostic: None,
-                },
-                "post-timing checks, variant original: correctness mismatch at edge:0",
+                late_failure,
+                "late checks correctness mismatch",
                 ConfirmationFailureAction::BaselineInvalid,
             ),
             (
@@ -5464,6 +5843,11 @@ mod tests {
                     &mut Vec::new()
                 ),
                 action
+            );
+            assert_eq!(
+                report.candidates[1].reason.as_deref(),
+                (action == ConfirmationFailureAction::Budget)
+                    .then_some("not selected: cache confirmation incomplete (budget reached)")
             );
             let expected_status = (action == ConfirmationFailureAction::BaselineInvalid)
                 .then(|| format!("cache confirmation: {reason}"));

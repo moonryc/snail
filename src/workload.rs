@@ -132,10 +132,16 @@ impl InputSetReport {
                     let qualified = qualifies(
                         &report.original_measurements.timings_per_size,
                         &c.measurements.timings_per_size,
-                    ) && (report.python.is_none()
-                        || qualifies(
+                    ) && (report.python.is_none() && report.sqlite.is_none()
+                        || crate::execution::native_wall_qualifies(
                             &report.original_measurements.parent_wall_timings_per_size,
-                            &c.measurements.parent_wall_timings_per_size,
+                            &Evaluation {
+                                id: c.id.to_owned(),
+                                passed,
+                                timings: c.measurements.parent_wall_timings_per_size.clone(),
+                            },
+                            thresholds,
+                            mode,
                         ));
                     SetCandidate {
                         id: c.id.to_owned(),
@@ -178,7 +184,10 @@ impl InputSetReport {
     }
 }
 
-fn activate(base: &ParsedManifest, workload: &Workload) -> Result<ParsedManifest, Error> {
+pub(crate) fn activate(
+    base: &ParsedManifest,
+    workload: &Workload,
+) -> Result<ParsedManifest, Error> {
     let mut parsed = base.clone();
     parsed.active_workload = true;
     parsed.manifest.inputs.cases = workload.cases.clone();
@@ -435,6 +444,13 @@ mod tests {
             )
         };
         assert!(!capture(&report).candidates[0].qualified);
+        // SQLite is native too: a body-clock win cannot override a wall-clock loss.
+        report.sqlite = report.python.take();
+        assert!(!capture(&report).candidates[0].qualified);
+        // Non-native workloads do not use the native parent-wall gate.
+        let sqlite = report.sqlite.take();
+        assert!(capture(&report).candidates[0].qualified);
+        report.sqlite = sqlite;
         report.candidates[0]
             .measurements
             .parent_wall_timings_per_size = vec![timing(70.0)];
@@ -444,9 +460,59 @@ mod tests {
         report.candidates[0].selection_ineligible_reason = Some("identical to original");
         assert!(!capture(&report).candidates[0].qualified);
         assert_eq!(report.candidates[0].status, "passed");
-        report.python = Some(serde_json::json!({"runtime":"second"}));
+        report.sqlite = Some(serde_json::json!({"runtime":"second"}));
         assert!(!first.same_context(&capture(&report)));
     }
+    #[test]
+    fn workload_cannot_qualify_against_original_with_failed_finish() {
+        use crate::selection::{ConfidenceRange, Timing};
+        let parsed = crate::manifest::parse(
+            br#"{
+            "version":1,"language":"js",
+            "original":{"code":"function f(){return 0}","entry":"f"},
+            "candidates":[{"id":"alternative","code":"function f(){return (0)}","source":"agent"}],
+            "inputs":{"cases":[{"args":[]}]}
+        }"#,
+        )
+        .unwrap();
+        let mut report = Report::step1(&parsed, Mode::Precise);
+        let timing = |us| Timing {
+            samples: 16,
+            size: 1,
+            median_us: us,
+            confidence_us: ConfidenceRange {
+                lower: us,
+                upper: us,
+            },
+        };
+        report.original_measurements.post_timing_checks_passed = true;
+        report.original_measurements.timings_per_size = vec![timing(100.0)];
+        report.candidates[0].status = "passed";
+        report.candidates[0].measurements.post_timing_checks_passed = true;
+        report.candidates[0].measurements.timings_per_size = vec![timing(50.0)];
+        let capture = |report: &Report<'_>| {
+            InputSetReport::capture(
+                "named",
+                "workload",
+                Some(1),
+                report,
+                parsed.manifest.thresholds,
+                Mode::Precise,
+                &["alternative".into()],
+            )
+        };
+        assert!(capture(&report).candidates[0].qualified);
+        let error = "protocol integrity: unsolicited trailing reply";
+        crate::execution::record_primary_finish_failure(&mut report, 0, error.into());
+        let captured = capture(&report);
+        assert_eq!(
+            captured.original_measurements.sampling_status.as_deref(),
+            Some(error)
+        );
+        assert!(!captured.original_measurements.post_timing_checks_passed);
+        assert!(!captured.candidates[0].qualified);
+    }
+
     #[test]
     fn every_batch_is_an_equal_weight_complete_cycle() {
         let cases: Vec<_> = (0..7)
