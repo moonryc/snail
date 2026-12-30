@@ -2984,7 +2984,6 @@ fn evaluate_with<'a>(
     let confirmed_input = ConfirmationInputs {
         sizes: &sizes,
         mode,
-        deadline,
         workload_batch,
         baseline,
         original_unresolved: &original_unresolved,
@@ -3001,34 +3000,47 @@ fn evaluate_with<'a>(
             && candidate.selection_ineligible_reason.is_none()
     }))
     .collect::<Vec<_>>();
-    for index in cache.confirmation_order(&eligible, &samples, &sizes, manifest.thresholds) {
-        if Instant::now() >= deadline {
-            budget_capped = true;
-            break;
-        }
+    let order = cache.confirmation_order(&eligible, &samples, &sizes, manifest.thresholds);
+    let deadlines = crate::cache::confirmation_deadlines(Instant::now(), deadline, order.len());
+    for (index, pair_deadline) in order.into_iter().zip(deadlines) {
         let mut progress = ConfirmationProgress {
             iterations: sizes
                 .iter()
                 .map(|size| 8_usize.min((100_000 / size).max(1) as usize))
                 .collect(),
+            calibrated: false,
             checked: [0, 0],
             budget_capped: false,
             mismatch: None,
         };
-        let result = confirm_cached_pair(&auxiliary, index, &confirmed_input, &mut progress);
-        iterations = progress.iterations;
+        let result = confirm_cached_pair(
+            &auxiliary,
+            index,
+            &confirmed_input,
+            pair_deadline,
+            &mut progress,
+        );
         budget_capped |= progress.budget_capped;
         report.original_measurements.timed_calls_checked += progress.checked[0];
         let candidate = &mut report.candidates[index - 1];
         candidate.measurements.timed_calls_checked += progress.checked[1];
-        match result {
-            Ok(confirmation) => candidate.measurements.cache_confirmation = Some(confirmation),
+        let mut confirmation = match result {
+            Ok(confirmation) => confirmation,
             Err((i, reason)) => {
-                candidate.measurements.cache_confirmation =
-                    Some(crate::report::CacheConfirmation::incomplete(reason.clone()));
-                if Instant::now() >= deadline && progress.mismatch.is_none() {
+                let pair_budget = Instant::now() >= pair_deadline && progress.mismatch.is_none();
+                let mut confirmation =
+                    crate::report::CacheConfirmation::incomplete(if pair_budget {
+                        "budget reached".into()
+                    } else {
+                        reason.clone()
+                    });
+                if progress.calibrated {
+                    confirmation.calibrated_iterations_per_size = progress.iterations;
+                }
+                candidate.measurements.cache_confirmation = Some(confirmation);
+                if pair_budget {
                     budget_capped = true;
-                    break;
+                    continue;
                 }
                 if i == 0 {
                     report.original_measurements.sampling_status =
@@ -3045,14 +3057,14 @@ fn evaluate_with<'a>(
                     ));
                 }
                 candidate.measurements.edge_cases_failed.push(reason);
+                continue;
             }
+        };
+        if progress.calibrated {
+            confirmation.calibrated_iterations_per_size = progress.iterations;
         }
+        candidate.measurements.cache_confirmation = Some(confirmation);
     }
-    report
-        .execution
-        .as_mut()
-        .unwrap()
-        .calibrated_iterations_per_size = iterations;
     // Diagnostic reruns are optional/report-only and run last: they cannot
     // shift the oracle's state, warm the measured actors, or use their budget.
     for diagnostic in diagnostics {
@@ -3393,7 +3405,6 @@ impl AuxiliaryWorkers<'_> {
 struct ConfirmationInputs<'a> {
     sizes: &'a [u64],
     mode: Mode,
-    deadline: Instant,
     workload_batch: Option<crate::workload::Batch>,
     baseline: &'a [Value],
     original_unresolved: &'a Arc<AtomicBool>,
@@ -3401,20 +3412,54 @@ struct ConfirmationInputs<'a> {
 }
 struct ConfirmationProgress {
     iterations: Vec<usize>,
+    calibrated: bool,
     checked: [u64; 2],
     budget_capped: bool,
     mismatch: Option<String>,
 }
+/// Stage a whole all-size lap; a cutoff between any two dispatches returns
+/// no measurements for that lap, even if earlier sizes have finished.
+fn confirmation_lap<T, H, E, A: FnMut() -> bool>(
+    size_count: usize,
+    round: usize,
+    mut admit: A,
+    mut oracle: impl FnMut(usize) -> Result<H, E>,
+    mut measure: impl FnMut(usize, usize, &H, &mut A) -> Result<Option<T>, E>,
+) -> Result<Option<Vec<[T; 2]>>, E> {
+    let mut points = Vec::with_capacity(size_count);
+    for size in 0..size_count {
+        if !admit() {
+            return Ok(None);
+        }
+        let expected = oracle(size)?;
+        let first = round % 2;
+        if !admit() {
+            return Ok(None);
+        }
+        let Some(a) = measure(size, first, &expected, &mut admit)? else {
+            return Ok(None);
+        };
+        if !admit() {
+            return Ok(None);
+        }
+        let Some(b) = measure(size, 1 - first, &expected, &mut admit)? else {
+            return Ok(None);
+        };
+        points.push(if first == 0 { [a, b] } else { [b, a] });
+    }
+    Ok(Some(points))
+}
+
 fn confirm_cached_pair(
     auxiliary: &AuxiliaryWorkers<'_>,
     index: usize,
     input: &ConfirmationInputs<'_>,
+    deadline: Instant,
     progress: &mut ConfirmationProgress,
 ) -> Result<crate::report::CacheConfirmation, (usize, String)> {
     let ConfirmationInputs {
         sizes,
         mode,
-        deadline,
         workload_batch,
         baseline,
         ..
@@ -3481,81 +3526,98 @@ fn confirm_cached_pair(
     let rounds = 2 + selection::maximum_samples(mode);
     let planned_rounds = 2 + if matches!(mode, Mode::Quick) { 3 } else { 28 };
     let mut previous_lap = Duration::ZERO;
-    'sampling: for round in 0..rounds {
-        if Instant::now() >= sample_deadline
-            || sample_deadline.saturating_duration_since(Instant::now()) < previous_lap.mul_f64(1.4)
-        {
+    let mut schedule_counts = Vec::with_capacity(3 * sizes.len());
+    for round in 0..rounds {
+        if sample_deadline.saturating_duration_since(Instant::now()) <= previous_lap.mul_f64(1.4) {
             progress.budget_capped = true;
             break;
         }
         let lap_start = Instant::now();
-        let batch = 100_000 + index * (selection::maximum_samples(Mode::Precise) + 2) + round;
-        for (size_index, (&size, iterations)) in
-            sizes.iter().zip(&mut progress.iterations).enumerate()
-        {
-            if Instant::now() >= sample_deadline {
-                progress.budget_capped = true;
-                break 'sampling;
-            }
+        // Every pair sees identical seeds at the same round and size. Rank
+        // pairs together only if their calibrated counts also match.
+        let batch = 100_000 + round;
+        for count in &mut progress.iterations {
             if let Some(workload) = workload_batch {
-                *iterations = workload.iterations(*iterations);
+                *count = workload.iterations(*count);
             }
-            let expected = oracle
-                .request(
-                    json!({"op":"oracle","index":size_index,"batch":batch,"count":*iterations}),
-                    deadline,
-                )
-                .map_err(|reason| {
-                    (
-                        0,
-                        format!("oracle, size index {size_index}, case batch:{batch}: {reason}"),
+        }
+        if round <= 2 {
+            schedule_counts.extend_from_slice(&progress.iterations);
+        }
+        let points = confirmation_lap(
+            sizes.len(),
+            round,
+            || Instant::now() < sample_deadline,
+            |size_index| {
+                oracle
+                    .request(
+                        json!({"op":"oracle","index":size_index,"batch":batch,
+                            "count":progress.iterations[size_index]}),
+                        deadline,
                     )
-                })?;
-            let hashes = expected["hashes"]
-                .as_array()
-                .expect("validated oracle results");
-            let mut pair_times = [0.0_f64; 2];
-            let mut slowest_wall = 0.0_f64;
-            for which in [round % 2, 1 - round % 2] {
+                    .map_err(|reason| {
+                        (
+                            0,
+                            format!(
+                                "oracle, size index {size_index}, case batch:{batch}: {reason}"
+                            ),
+                        )
+                    })
+            },
+            |size_index, which, expected, admit| {
                 let variant = [0, index][which];
-                let measured = sample_batch(
+                let hashes = expected["hashes"]
+                    .as_array()
+                    .expect("validated oracle results");
+                let result = sample_batch_if(
                     &mut pair[which],
                     size_index,
                     batch,
                     hashes,
                     deadline,
                     auxiliary.backend.native(),
-                )
-                .map_err(|reason| {
-                    progress.mismatch = timed_mismatch_name(&reason, size_index, batch);
-                    (variant, reason)
-                })?;
-                pair_times[which] = measured.body_us;
-                slowest_wall = slowest_wall.max(measured.work_wall_us);
-                progress.checked[which] += hashes.len() as u64;
-            }
-            if round >= 2 {
-                for (points, value) in fresh.iter_mut().zip(pair_times) {
-                    points[size_index].push(value);
+                    admit,
+                );
+                match result {
+                    Ok(Some(_)) => progress.checked[which] += hashes.len() as u64,
+                    Ok(None) => (),
+                    Err(ref reason) => {
+                        progress.mismatch = timed_mismatch_name(reason, size_index, batch);
+                    }
                 }
+                result.map_err(|reason| (variant, reason))
+            },
+        )?;
+        let Some(points) = points else {
+            progress.budget_capped = true;
+            break;
+        };
+        for (size_index, [original, candidate]) in points.into_iter().enumerate() {
+            if round >= 2 {
+                fresh[0][size_index].push(original.body_us);
+                fresh[1][size_index].push(candidate.body_us);
             } else {
+                let size = sizes[size_index];
+                let slowest_wall = original.work_wall_us.max(candidate.work_wall_us);
                 let wall_cap = sample_deadline
                     .saturating_duration_since(Instant::now())
                     .as_secs_f64()
                     * 1e6
                     / ((planned_rounds - round) * sizes.len() * 3) as f64
                     * 0.6;
-                let calibrated = calibrate_iterations(pair_times[0], slowest_wall, size, wall_cap);
-                *iterations = amortize_iterations(
+                let calibrated =
+                    calibrate_iterations(original.body_us, slowest_wall, size, wall_cap);
+                progress.iterations[size_index] = amortize_iterations(
                     calibrated,
                     MIN_FAST_SAMPLE_WORK_US,
-                    pair_times[0].min(pair_times[1]),
+                    original.body_us.min(candidate.body_us),
                     slowest_wall,
                     size,
                     wall_cap,
                 );
             }
         }
+        progress.calibrated |= round == 1;
         previous_lap = lap_start.elapsed();
         let size = *sizes.last().expect("at least one confirmation size");
         let baseline = fresh[0].last().unwrap();
@@ -3568,11 +3630,6 @@ fn confirm_cached_pair(
             break;
         }
     }
-    // A deadline may leave the final lap unfinished. Use only complete laps.
-    let complete_laps = fresh[0].last().unwrap().len();
-    for points in fresh.iter_mut().flatten() {
-        points.truncate(complete_laps);
-    }
     let original_check = check(&mut pair[0], 0, "post-timing checks");
     let candidate_check = check(&mut pair[1], index, "post-timing checks");
     original_check.and(candidate_check)?;
@@ -3582,6 +3639,7 @@ fn confirm_cached_pair(
     }
     let mut confirmation =
         crate::report::CacheConfirmation::measured(sizes, &fresh[0], &fresh[1], thresholds, mode);
+    confirmation.set_common_batches(&fresh[1], &schedule_counts, mode);
     if progress.budget_capped && confirmation.samples < selection::minimum_samples(mode) {
         confirmation.reason = Some("budget reached".into());
     }
@@ -3869,6 +3927,30 @@ fn sample_batch(
     deadline: Instant,
     phased: bool,
 ) -> Result<BatchMeasurement, String> {
+    sample_batch_if(
+        worker,
+        index,
+        batch,
+        expected,
+        deadline,
+        phased,
+        &mut || true,
+    )
+    .map(|point| point.expect("unconditional sample admission"))
+}
+
+fn sample_batch_if(
+    worker: &mut Worker,
+    index: usize,
+    batch: usize,
+    expected: &[Value],
+    deadline: Instant,
+    phased: bool,
+    admit: &mut impl FnMut() -> bool,
+) -> Result<Option<BatchMeasurement>, String> {
+    if !admit() {
+        return Ok(None);
+    }
     if expected.is_empty() {
         return Err("empty measured batch".to_owned());
     }
@@ -3877,6 +3959,9 @@ fn sample_batch(
         json!({"op":"prepare","index":index,"batch":batch,"count":expected.len()}),
         deadline,
     )?;
+    if !admit() {
+        return Ok(None);
+    }
     // One RPC covers the whole prepared batch, not one round trip per call.
     let parent_start = Instant::now();
     let request = if phased {
@@ -3933,7 +4018,7 @@ fn sample_batch(
         calls: expected.len(),
         phases_ns,
     };
-    Ok(measured)
+    Ok(Some(measured))
 }
 
 /// Reject overlap before creating a workdir or copying a repository. Resolve
@@ -4967,6 +5052,81 @@ mod timeout_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn confirmation_dispatch_alternates_ab_then_ba_at_every_size() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        for round in 0..2 {
+            let points = confirmation_lap(
+                2,
+                round,
+                || true,
+                |size| {
+                    events.borrow_mut().push((size, "oracle"));
+                    Ok::<_, ()>(size)
+                },
+                |size, actor, expected, _| {
+                    assert_eq!(size, *expected);
+                    events.borrow_mut().push((size, ["A", "B"][actor]));
+                    Ok(Some(actor))
+                },
+            )
+            .unwrap();
+            assert_eq!(points, Some(vec![[0, 1]; 2]));
+        }
+        assert_eq!(
+            events.into_inner(),
+            [
+                (0, "oracle"),
+                (0, "A"),
+                (0, "B"),
+                (1, "oracle"),
+                (1, "A"),
+                (1, "B"),
+                (0, "oracle"),
+                (0, "B"),
+                (0, "A"),
+                (1, "oracle"),
+                (1, "B"),
+                (1, "A"),
+            ]
+        );
+    }
+
+    #[test]
+    fn confirmation_cutoff_between_dispatches_discards_the_entire_lap() {
+        use std::cell::RefCell;
+        let schedule = [
+            (0, "oracle"),
+            (0, "A"),
+            (0, "B"),
+            (1, "oracle"),
+            (1, "A"),
+            (1, "B"),
+        ];
+        // Exercise cutoff before every dispatch, including after a finished
+        // size and between the actors in a later size, with no real clock.
+        for cutoff in 0..schedule.len() {
+            let events = RefCell::new(Vec::new());
+            let points = confirmation_lap(
+                2,
+                0,
+                || events.borrow().len() < cutoff,
+                |size| {
+                    events.borrow_mut().push((size, "oracle"));
+                    Ok::<_, ()>(())
+                },
+                |size, actor, _, _| {
+                    events.borrow_mut().push((size, ["A", "B"][actor]));
+                    Ok(Some(actor))
+                },
+            )
+            .unwrap();
+            assert!(points.is_none(), "partial lap was admitted at {cutoff}");
+            assert_eq!(events.into_inner(), schedule[..cutoff]);
+        }
+    }
+
     #[test]
     fn native_parent_walls_charge_extra_candidate_phase_work() {
         let original = BatchMeasurement {

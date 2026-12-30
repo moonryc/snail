@@ -15,6 +15,20 @@ use std::{
 };
 
 pub const CAP: usize = 1000;
+
+/// Partition the current remaining budget, not the original run budget. A
+/// pair may use time an earlier pair left unused, but not a later pair's share.
+pub(crate) fn confirmation_deadlines(now: Instant, cutoff: Instant, count: usize) -> Vec<Instant> {
+    if count == 0 {
+        return vec![];
+    }
+    let slot = cutoff.saturating_duration_since(now) / count as u32;
+    (1..count)
+        .map(|pair| (now + slot * pair as u32).min(cutoff))
+        .chain(std::iter::once(cutoff))
+        .collect()
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Options {
     pub disabled: bool,
@@ -295,8 +309,28 @@ impl Session {
         thresholds: crate::manifest::Thresholds,
         decision: &selection::Decision,
     ) -> Option<String> {
-        if !self.needs_confirmation(index) || decision.winner == candidate.id {
+        if decision.winner == candidate.id {
             return None;
+        }
+        if !self.needs_confirmation(index) {
+            // The winner may come from a separate confirmation cohort. Do
+            // not describe a qualifying primary candidate as slower.
+            return (decision.winner != "original"
+                && self.hits.iter().any(Option::is_some)
+                && selection::select(
+                    original,
+                    std::slice::from_ref(candidate),
+                    thresholds,
+                    self.mode,
+                )
+                .winner
+                    == candidate.id)
+                .then(|| {
+                    format!(
+                        "another qualifying candidate was selected: {}",
+                        decision.winner
+                    )
+                });
         }
         if let Some(confirmation) = &measurements.cache_confirmation {
             return Some(if confirmation.confirmed {
@@ -304,7 +338,7 @@ impl Session {
                     format!("selection unavailable: {}", decision.reason)
                 } else {
                     format!(
-                        "slower than winner {} at largest size, or tied and later in manifest order",
+                        "another qualifying candidate was selected: {}",
                         decision.winner
                     )
                 }
@@ -331,18 +365,26 @@ impl Session {
         measurements: &[&Measurements],
         thresholds: crate::manifest::Thresholds,
     ) -> selection::Decision {
-        let mut winner = None;
-        let mut best = f64::INFINITY;
+        // Do not compare independently calibrated or adaptively stopped
+        // timings, nor primary-run evidence with a later confirmation pair.
+        // If the qualified field is incomparable, retain its manifest order.
+        let mut qualified = Vec::new();
         for (offset, (evaluation, m)) in evaluations.iter().zip(measurements).enumerate() {
             if !evaluation.passed {
                 continue;
             }
-            let median = if self.needs_confirmation(offset + 1) {
-                m.cache_confirmation
+            if self.needs_confirmation(offset + 1) {
+                if let Some(confirmation) = m
+                    .cache_confirmation
                     .as_ref()
                     .filter(|c| c.confirmed && c.samples >= selection::minimum_samples(self.mode))
-                    .and_then(|c| c.candidate.as_ref())
-                    .map(|t| t.median_us)
+                {
+                    let rank = confirmation
+                        .common_batch_rank
+                        .as_ref()
+                        .map(|(counts, median)| (Some(counts.as_slice()), *median));
+                    qualified.push((evaluation, rank));
+                }
             } else if selection::select(
                 original,
                 std::slice::from_ref(evaluation),
@@ -352,17 +394,26 @@ impl Session {
             .winner
                 == evaluation.id
             {
-                evaluation.timings.last().map(|t| t.median_us)
-            } else {
-                None
-            };
-            if let Some(median) = median
-                && median < best
-            {
-                best = median;
-                winner = Some(evaluation.id.clone());
+                let rank = evaluation.timings.last().map(|t| (None, t.median_us));
+                qualified.push((evaluation, rank));
             }
         }
+        let winner = qualified.first().map(|(first, rank)| {
+            let rankable = rank.is_some_and(|(schedule, _)| {
+                qualified
+                    .iter()
+                    .all(|(_, rank)| rank.is_some_and(|(counts, _)| schedule == counts))
+            });
+            let best = if rankable {
+                qualified
+                    .iter()
+                    .min_by(|a, b| a.1.unwrap().1.total_cmp(&b.1.unwrap().1))
+                    .map_or(*first, |(evaluation, _)| *evaluation)
+            } else {
+                first
+            };
+            best.id.clone()
+        });
         match winner {
             Some(winner) => selection::Decision {
                 winner,
@@ -626,6 +677,19 @@ mod tests {
         assert!(!incomplete.confirmed);
     }
     #[test]
+    fn confirmation_budget_protects_later_pairs() {
+        let start = Instant::now();
+        let after = |ms| start + std::time::Duration::from_millis(ms);
+        assert_eq!(
+            confirmation_deadlines(start, after(90), 3),
+            [after(30), after(60), after(90)]
+        );
+        assert_eq!(confirmation_deadlines(start, after(90), 1), [after(90)]);
+        assert_eq!(confirmation_deadlines(after(90), start, 2), [start; 2]);
+        assert!(confirmation_deadlines(start, after(90), 0).is_empty());
+    }
+
+    #[test]
     fn cached_finalists_require_complete_fresh_evidence_and_rank_by_it() {
         let timing = |median| Timing {
             samples: 8,
@@ -694,7 +758,7 @@ mod tests {
                 .winner,
             "next"
         );
-        // Even after both confirm, use fresh medians, not the forged order.
+        // Both pairs qualify, but without common batches nothing ranks them.
         first.cache_confirmation = Some(CacheConfirmation::measured(
             &[1],
             &[vec![100.; 3]],
@@ -706,7 +770,74 @@ mod tests {
             session
                 .select(&[timing(100.)], &candidates, &[&first, &next], thresholds)
                 .winner,
-            "next"
+            "first"
+        );
+        let first_points = [vec![50.; 8]];
+        let next_points = [vec![10., 10., 10., 70., 70., 70., 70., 70.]];
+        let evidence = |points: &[Vec<f64>], count| {
+            let mut confirmation = CacheConfirmation::measured(
+                &[1],
+                &[vec![100.; 8]],
+                points,
+                thresholds,
+                Mode::Quick,
+            );
+            assert!(confirmation.confirmed);
+            confirmation.set_common_batches(points, &[count], Mode::Quick);
+            Some(confirmation)
+        };
+        first.cache_confirmation = evidence(&first_points, 8);
+        next.cache_confirmation = evidence(&next_points, 8);
+        assert_eq!(
+            session
+                .select(&[timing(100.)], &candidates, &[&first, &next], thresholds)
+                .winner,
+            "next", // Same three batches: 10 < 50, despite the adaptive tail's median of 70.
+        );
+        next.cache_confirmation = evidence(&next_points, 1);
+        assert_eq!(
+            session
+                .select(&[timing(100.)], &candidates, &[&first, &next], thresholds)
+                .winner,
+            "first", // Same seeds, different counts: no timing comparison.
+        );
+        let mixed = Session {
+            mode: Mode::Quick,
+            dir: None,
+            keys: vec![],
+            hits: vec![None, entry(0.002), None],
+        };
+        let mixed_candidates = [
+            Evaluation {
+                id: "first".into(),
+                passed: true,
+                timings: vec![timing(0.002)],
+            },
+            Evaluation {
+                id: "next".into(),
+                passed: true,
+                timings: vec![timing(10.)],
+            },
+        ];
+        let decision = mixed.select(
+            &[timing(100.)],
+            &mixed_candidates,
+            &[&first, &next],
+            thresholds,
+        );
+        assert_eq!(decision.winner, "first"); // No numeric rank across primary/finalist data.
+        assert_eq!(
+            mixed
+                .cached_not_selected_reason(
+                    2,
+                    &next,
+                    &[timing(100.)],
+                    &mixed_candidates[1],
+                    thresholds,
+                    &decision,
+                )
+                .as_deref(),
+            Some("another qualifying candidate was selected: first")
         );
         // Three samples and both unchanged floors are mandatory.
         assert!(

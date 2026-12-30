@@ -311,9 +311,11 @@ confirmation can authorize a winner; the primary post-checks still run.
 
 A timed output mismatch fails the candidate immediately. An optional diagnostic
 rerun uses fresh statements after timing, post-checks and EXPLAIN, under a
-separate 100 ms allowance. Workload runs omit these reruns to preserve the shared
-budget for all input sets. If the rerun is skipped or does not finish, the
-original mismatch remains the basis for rejection.
+separate 100 ms allowance. This allowance is best-effort, not a hard wall-clock
+deadline: cancellation and cleanup can take longer. Workload runs omit these
+reruns to preserve the shared budget for all input sets. The diagnostic cannot
+change selection; if it is skipped or does not finish, the original mismatch
+remains the basis for rejection.
 
 Median and the same order-statistic median interval used by adaptive stopping
 are reported: quick three-sample min/max has 75% fixed-n IID coverage; precise

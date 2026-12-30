@@ -195,6 +195,11 @@ pub struct CacheConfirmation {
     pub confidence_level: Option<f64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub smaller_sizes: Vec<CacheConfirmationSize>,
+    /// Calls per measured batch, in ascending size order.
+    pub calibrated_iterations_per_size: Vec<usize>,
+    // Only usable against another finalist with the same seeded schedule.
+    #[serde(skip)]
+    pub(crate) common_batch_rank: Option<(Vec<usize>, f64)>,
     pub confirmed: bool,
     pub reason: Option<String>,
 }
@@ -268,9 +273,28 @@ impl CacheConfirmation {
             confidence_level: crate::selection::median_interval_parameters(largest.samples)
                 .map(|(_, level)| level),
             smaller_sizes: points,
+            calibrated_iterations_per_size: vec![],
+            common_batch_rank: None,
             confirmed: reason.is_none(),
             reason,
         }
+    }
+
+    /// Record the median of the same minimum-length prefix, not a median
+    /// over different adaptively stopped sets of seeded batches. Callers
+    /// supply the counts that define their full common batch schedule.
+    pub(crate) fn set_common_batches(
+        &mut self,
+        candidate: &[Vec<f64>],
+        schedule_counts: &[usize],
+        mode: crate::Mode,
+    ) {
+        let minimum = crate::selection::minimum_samples(mode);
+        self.common_batch_rank = self.candidate.as_ref().and_then(|timing| {
+            let prefix = candidate.last()?.get(..minimum)?;
+            let median = crate::execution::summarize(timing.size, prefix)?.median_us;
+            Some((schedule_counts.to_vec(), median))
+        });
     }
 
     pub fn incomplete(reason: String) -> Self {
@@ -280,6 +304,8 @@ impl CacheConfirmation {
             samples: 0,
             confidence_level: None,
             smaller_sizes: vec![],
+            calibrated_iterations_per_size: vec![],
+            common_batch_rank: None,
             confirmed: false,
             reason: Some(reason),
         }

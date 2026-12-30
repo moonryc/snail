@@ -161,7 +161,7 @@ in a successful report with original retention if needed.
   keys, or null), `collection` (array/string or null), the selection rule,
   `memo_sensitive`, and `correctness_nested_array_lengths` (`[9,17,64]`).
   `iterations_per_sample` is the initial maximum (8);
-  `calibrated_iterations_per_size` gives actual measured calls per batch;
+  `calibrated_iterations_per_size` gives the primary run's calls per batch;
   `target_sample_us` is 2000 in quick mode and 20000 in precise mode (subject to memory/wall clamps). Startup
   includes setup/probe plus variant startup. Validation measures completed
   correctness requests. Total covers evaluation and worker cleanup, not parsing,
@@ -226,7 +226,8 @@ See [diagnostic limits and rules](known-fixes.md).
 Each candidate has `timings: measured`, `cached (confirmed)` or
 `cached (unconfirmed, not selected)`. For imported comparisons,
 `measurements.cache_confirmation` exposes the fresh alternating largest-size
-comparison and paired summaries in `smaller_sizes` when applicable. A confirmed
+comparison, pair-specific fresh `calibrated_iterations_per_size` and paired
+summaries in `smaller_sizes` when applicable. A confirmed
 comparison has at least 8 measured pairs per size in precise or 3 in quick,
 with the gain and regression guards evaluated on those pairs alone. Each timing
 point carries its actual sample count. Historical counts cannot substitute for

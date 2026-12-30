@@ -2630,6 +2630,25 @@ fn fail_variant(report: &mut Report<'_>, index: usize, reason: String) {
     }
 }
 
+// Confirmation errors are correctness/execution failures, regardless of the
+// sampling clock. Only explicit BatchFailure::Budget is a budget outcome.
+fn record_confirmation_failure(
+    report: &mut Report<'_>,
+    active: &mut [bool],
+    finalist: usize,
+    failed: usize,
+    reason: String,
+    iterations: &[usize],
+) {
+    let mut confirmation = crate::report::CacheConfirmation::incomplete(reason.clone());
+    confirmation.calibrated_iterations_per_size = iterations.to_vec();
+    report.candidates[finalist - 1]
+        .measurements
+        .cache_confirmation = Some(confirmation);
+    active[failed] = false;
+    fail_variant(report, failed, reason);
+}
+
 fn prepare_timing_statement(
     client: &mut Client,
     code: &str,
@@ -3255,14 +3274,33 @@ fn evaluate_queries(
     let mut capped = false;
     let all_cached = |active: &[bool]| active.iter().enumerate().all(|(i, a)| !*a || cache.hit(i));
     let sizes = pg.scales.iter().map(|s| s.size).collect::<Vec<_>>();
+    let eligible: Vec<_> = std::iter::once(true)
+        .chain(
+            report
+                .candidates
+                .iter()
+                .map(|candidate| candidate.selection_ineligible_reason.is_none()),
+        )
+        .collect();
+    let finalists = |active: &[bool], samples: &[Vec<Vec<f64>>]| {
+        let eligible_active: Vec<_> = active
+            .iter()
+            .zip(&eligible)
+            .map(|(&active, &eligible)| active && eligible)
+            .collect();
+        cache.confirmation_order(
+            &eligible_active,
+            samples,
+            &sizes,
+            parsed.manifest.thresholds,
+        )
+    };
+    // Cache hits can skip primary samples, but a nominated pair must use the
+    // same freshly calibrated batch contract as primary sampling.
+    let needs_calibration = !all_cached(&active) || !finalists(&active, &samples).is_empty();
     // Use a separate prepared object even on the same connection: PostgreSQL
     // can choose custom vs generic plans based on each statement's executions.
-    let oracle = if (!all_cached(&active)
-        || !cache
-            .confirmation_order(&active, &samples, &sizes, parsed.manifest.thresholds)
-            .is_empty())
-        && Instant::now() < sampling_cutoff(&active)
-    {
+    let oracle = if needs_calibration && Instant::now() < sampling_cutoff(&active) {
         match prepare_timing_statement(
             client,
             codes[0],
@@ -3284,8 +3322,9 @@ fn evaluate_queries(
     // The pilot takes one full workload cycle (one call for generated sizes).
     // Every surviving primary statement gets the exact same warm-up arguments,
     // including cache hits that will later skip primary sampling.
+    let mut calibrated_scales = 0;
     'calibrate: for (scale, count) in iterations.iter_mut().enumerate() {
-        if all_cached(&active) {
+        if !needs_calibration {
             break;
         }
         let Some(oracle) = &oracle else {
@@ -3391,6 +3430,7 @@ fn evaluate_queries(
         if let Some(batch) = workload_batch {
             *count = batch.iterations(*count);
         }
+        calibrated_scales += 1;
     }
     report
         .postgres
@@ -3523,22 +3563,26 @@ fn evaluate_queries(
     }
     // Cache hints nominate finalists only. No confirmation inherits another
     // variant's primary history or an earlier finalist's original statement.
-    for index in cache.confirmation_order(&active, &samples, &sizes, parsed.manifest.thresholds) {
-        if report.candidates[index - 1]
-            .selection_ineligible_reason
-            .is_some()
-        {
+    let order = finalists(&active, &samples);
+    let deadlines =
+        crate::cache::confirmation_deadlines(Instant::now(), sampling_cutoff(&active), order.len());
+    for (index, pair_deadline) in order.into_iter().zip(deadlines) {
+        let pair_check_wall = check_walls[0].saturating_add(check_walls[index]);
+        let measure_deadline =
+            sql_sampling_deadline(pair_deadline, start, pair_check_wall, Duration::ZERO);
+        if calibrated_scales != sizes.len() || Instant::now() >= measure_deadline {
+            capped = true;
+            let reason = if calibrated_scales != sizes.len() {
+                "budget reached: fresh SQL calibration incomplete"
+            } else {
+                "budget reached"
+            };
+            let mut confirmation = crate::report::CacheConfirmation::incomplete(reason.into());
+            confirmation.calibrated_iterations_per_size = iterations[..calibrated_scales].to_vec();
+            report.candidates[index - 1].measurements.cache_confirmation = Some(confirmation);
             continue;
         }
-        let Some(oracle) = &oracle else {
-            capped = true;
-            break;
-        };
-        let pair_deadline = sampling_cutoff(&active);
-        if Instant::now() >= pair_deadline {
-            capped = true;
-            break;
-        }
+        let oracle = oracle.as_ref().expect("SQL calibration requires an oracle");
         let result = (|| -> Result<(crate::report::CacheConfirmation, bool), (usize, String)> {
             let packed = statements[index].as_ref().unwrap().packed;
             let candidate_types = variant_types(pg, packed).map_err(|e| (index, e))?;
@@ -3556,10 +3600,14 @@ fn evaluate_queries(
             let original = make_statement(client, 0, &types, false)?;
             let candidate = make_statement(client, index, &candidate_types, packed)?;
             let pair = [&original, &candidate];
-            calls.check_confirmation_pair(client, pair, &cases, pair_deadline, "prime", index)?;
-            let pair_check_wall = check_walls[0].saturating_add(check_walls[index]);
-            let measure_deadline =
-                sql_sampling_deadline(pair_deadline, start, pair_check_wall, Duration::ZERO);
+            calls.check_confirmation_pair(
+                client,
+                pair,
+                &cases,
+                measure_deadline,
+                "prime",
+                index,
+            )?;
             let largest = sizes.len() - 1;
             let mut fresh = [vec![Vec::new(); sizes.len()], vec![Vec::new(); sizes.len()]];
             let mut previous_pair_round = Duration::ZERO;
@@ -3567,7 +3615,7 @@ fn evaluate_queries(
             const WARMUP_BATCHES: usize = 2;
             'pairs: for round in 0..(WARMUP_BATCHES + selection::maximum_samples(mode)) {
                 if measure_deadline.saturating_duration_since(Instant::now())
-                    < previous_pair_round.mul_f64(1.4)
+                    <= previous_pair_round.mul_f64(1.4)
                 {
                     confirmation_budget = true;
                     break;
@@ -3580,11 +3628,14 @@ fn evaluate_queries(
                 };
                 let mut round_times = Vec::with_capacity(sizes.len());
                 for (scale, &count) in iterations.iter().enumerate() {
+                    // Identical parameter batches at each round/scale for every
+                    // finalist, in a separate domain from primary sampling.
+                    let ordinal = (1u64 << 63) | (round * sizes.len() + scale) as u64;
                     let batch = match calls.checked_batch(
                         client,
                         oracle,
                         scale,
-                        batch_ordinal,
+                        ordinal,
                         count,
                         phase,
                         measure_deadline,
@@ -3598,7 +3649,6 @@ fn evaluate_queries(
                         Err(BatchFailure::Execution(reason)) => return Err((0, reason)),
                         Err(BatchFailure::Mismatch(..)) => unreachable!(),
                     };
-                    batch_ordinal += 1;
                     let mut times = [0.; 2];
                     for position in [round % 2, (round + 1) % 2] {
                         let i = if position == 0 { 0 } else { index };
@@ -3661,6 +3711,8 @@ fn evaluate_queries(
                 parsed.manifest.thresholds,
                 mode,
             );
+            confirmation.calibrated_iterations_per_size = iterations.clone();
+            confirmation.set_common_batches(&fresh[1], &iterations, mode);
             if confirmation_budget && confirmation.samples < selection::minimum_samples(mode) {
                 confirmation.reason = Some("budget reached".into());
             }
@@ -3672,14 +3724,11 @@ fn evaluate_queries(
                 report.candidates[index - 1].measurements.cache_confirmation = Some(confirmation);
             }
             Err((i, reason)) => {
-                report.candidates[index - 1].measurements.cache_confirmation =
-                    Some(crate::report::CacheConfirmation::incomplete(reason.clone()));
-                if Instant::now() >= pair_deadline {
-                    capped = true;
-                    break;
-                }
-                active[i] = false;
-                fail_variant(report, i, reason);
+                // A postcheck deliberately runs beyond the sampling cutoff.
+                // Its mismatch or execution failure must never be reclassified
+                // from the clock: only explicit BatchFailure::Budget above
+                // denotes an incomplete sampling lap.
+                record_confirmation_failure(report, &mut active, index, i, reason, &iterations);
                 if i == 0 {
                     break;
                 }
@@ -3852,6 +3901,53 @@ fn evaluate_queries(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn confirmation_failure_invalidates_variant_even_after_sampling_cutoff() {
+        let parsed = crate::manifest::parse(
+            br#"{
+                "version":1,"language":"sql",
+                "original":{"code":"SELECT $1::int AS n"},
+                "candidates":[{"id":"copy","code":"SELECT ($1::int) AS n","source":"agent"}],
+                "inputs":{"cases":[{"args":[1]}]},
+                "postgres":{"template":"fixture","parameters":[{"type":"int"}],
+                    "scales":[{"size":1,"args":[1],"jitter":[1]},
+                        {"size":2,"args":[2],"jitter":[1]},{"size":3,"args":[3],"jitter":[1]}]}
+            }"#,
+        )
+        .unwrap();
+        // Simulate the error path after the soft cutoff, while a postcheck's
+        // separate deadline is still open. Neither failure can be budgeted away.
+        let now = Instant::now();
+        let cutoff = now - Duration::from_millis(1);
+        let postcheck_deadline = now + Duration::from_secs(1);
+        assert!(cutoff < now && now < postcheck_deadline);
+        for (failed, reason) in [(0, "baseline execution failure"), (1, "postcheck mismatch")] {
+            let mut report = Report::step1(&parsed, Mode::Precise);
+            let mut active = [true, true];
+            record_confirmation_failure(
+                &mut report,
+                &mut active,
+                1,
+                failed,
+                reason.into(),
+                &[4, 5, 6],
+            );
+            assert!(!active[failed]);
+            assert_eq!(
+                measurements(&mut report, failed).edge_cases_failed,
+                [reason]
+            );
+            let confirmation = report.candidates[0]
+                .measurements
+                .cache_confirmation
+                .as_ref()
+                .unwrap();
+            assert_eq!(confirmation.reason.as_deref(), Some(reason));
+            assert_eq!(confirmation.calibrated_iterations_per_size, [4, 5, 6]);
+            assert!(!confirmation.confirmed);
+        }
+    }
+
     #[test]
     fn runtime_estimate_counts_only_sql_oracle_and_sampled_survivors() {
         let ms = super::Duration::from_millis;

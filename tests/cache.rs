@@ -575,11 +575,12 @@ fn cached_winner_report_distinguishes_fresh_confirmation() {
         assert_eq!(primary["events"], 2, "{primary}");
         assert_eq!(timing_trace::count(primary, "check"), 2, "{primary}");
     }
+    assert_eq!(hit["execution"]["calibrated_iterations_per_size"][0], 8);
     assert!(
-        hit["execution"]["calibrated_iterations_per_size"][0]
-            .as_u64()
-            .unwrap()
-            > 8,
+        hit["candidates"][0]["measurements"]["cache_confirmation"]["calibrated_iterations_per_size"]
+            [0]
+        .as_u64()
+        .unwrap() > 8,
         "fresh confirmation must calibrate rather than sample eight calls: {hit:#}"
     );
     assert_eq!(
