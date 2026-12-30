@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.9.2
+
+Cached timings are confirmed with fresh samples at every size, and deadline handling keeps real errors decisive.
 
 - Cached timings only nominate finalists. Recheck the largest-size gain and
   every smaller-size regression guard with fresh, matched samples.
@@ -8,6 +10,12 @@
   budget governs sampling. Give optional mismatch reruns a separate, short
   budget after timing and required checks.
 - Clarify that dispatch fingerprints are maintainer test diagnostics.
+- Calibrate fully cached PostgreSQL runs fresh at every scale and confirm them with
+  normal batches; retain the original if that does not fit.
+- Keep correctness and integrity errors of the original decisive after a deadline;
+  only a real deadline cut counts as budget reached.
+- Report a post-timing check cut short by the shared budget as not evaluated, not
+  as a failed edge case. It still never counts as passed.
 
 ## 1.9.1
 
