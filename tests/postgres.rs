@@ -18,17 +18,27 @@ fn run(url: &str, m: &Value) -> (Output, Option<Value>, f64) {
     run_mode(url, m, "quick")
 }
 fn run_mode(url: &str, m: &Value, mode: &str) -> (Output, Option<Value>, f64) {
-    let start = Instant::now();
     let work = tempfile::tempdir().unwrap();
+    run_in_workdir(url, m, mode, work.path(), &[])
+}
+fn run_in_workdir(
+    url: &str,
+    m: &Value,
+    mode: &str,
+    work: &std::path::Path,
+    extra: &[&str],
+) -> (Output, Option<Value>, f64) {
+    let start = Instant::now();
     let mut child = Command::new(env!("CARGO_BIN_EXE_snail"))
         .args([
             "--workdir",
-            work.path().to_str().unwrap(),
+            work.to_str().unwrap(),
             "--mode",
             mode,
             "--pg-url",
             url,
         ])
+        .args(extra)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -41,7 +51,7 @@ fn run_mode(url: &str, m: &Value, mode: &str) -> (Output, Option<Value>, f64) {
         .write_all(m.to_string().as_bytes())
         .unwrap();
     let output = child.wait_with_output().unwrap();
-    let report = std::fs::read(work.path().join("report.json"))
+    let report = std::fs::read(work.join("report.json"))
         .ok()
         .map(|b| serde_json::from_slice(&b).unwrap());
     (output, report, start.elapsed().as_secs_f64())
@@ -155,6 +165,216 @@ fn assert_no_scratch(admin: &mut Client) {
     assert_eq!(n, 0, "scratch database leaked");
 }
 
+fn traced_run(url: &str, m: &Value, work: &std::path::Path, flags: &[&str]) -> Value {
+    let mut extra = vec!["--timing-trace", "--known-fixes", "off"];
+    extra.extend_from_slice(flags);
+    let (out, report, wall) = run_in_workdir(url, m, "precise", work, &extra);
+    assert!(out.status.success(), "{out:?}");
+    let report = report.unwrap();
+    assert_eq!(report["timing_trace"]["truncated"], false, "{report:#}");
+    assert_eq!(report["postgres"]["scratch_cleaned"], true);
+    eprintln!("PG statement trace: {wall:.3}s");
+    report
+}
+
+fn actor<'a>(report: &'a Value, role: &str, pair: Option<usize>, variant: usize) -> &'a Value {
+    let mut matches = report["timing_trace"]["actors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["role"] == role && a["pair"] == json!(pair) && a["variant"] == variant);
+    let found = matches.next().expect("missing statement trace");
+    assert!(matches.next().is_none(), "reused statement trace slot");
+    found
+}
+
+fn statements_agree(base: &Value, candidate: &Value) {
+    assert_eq!(
+        base["sha256"], candidate["sha256"],
+        "{base:#} vs {candidate:#}"
+    );
+    assert_eq!(base["operations"], candidate["operations"]);
+}
+
+fn postgres_primary_statement_history(url: &str, template: &str) {
+    // Same operation with different SQL text. The planted mismatch is not in
+    // the preflight or pilot: seed 42, the first timed (batch 4) call at scale
+    // zero uses 100849, while the preflight and scale-zero pilot use 100493 and
+    // 100769. This makes the diagnostic path observable independently.
+    let mut m = manifest(
+        template,
+        "SELECT $1 AS n",
+        &[
+            ("equivalent", "SELECT ($1 + 0) AS n"),
+            (
+                "wrong",
+                "SELECT CASE WHEN $1 = 100849 THEN 7 ELSE $1 END AS n",
+            ),
+        ],
+    );
+    m["postgres"]["scales"][0] = json!({"size":10,"args":[100000],"jitter":[1999]});
+    let work = tempfile::tempdir().unwrap();
+    let report = traced_run(url, &m, work.path(), &["--no-cache"]);
+    let base = actor(&report, "primary", None, 0);
+    let same = actor(&report, "primary", None, 1);
+    statements_agree(base, same);
+    assert_eq!(base["operations"]["preflight"], 17);
+    assert_eq!(base["operations"]["postcheck"], 17);
+    assert_eq!(base["operations"]["calibration"], 3);
+    assert!(base["operations"]["sample"].as_u64().unwrap() >= 3 * 8);
+    let oracle = actor(&report, "oracle", None, 0);
+    assert_eq!(
+        oracle["operations"]["calibration"],
+        base["operations"]["calibration"]
+    );
+    assert_eq!(oracle["operations"]["sample"], base["operations"]["sample"]);
+    assert!(oracle["operations"]["preflight"].is_null());
+    assert!(oracle["operations"]["postcheck"].is_null());
+    let replay = actor(&report, "replay", None, 0);
+    assert_eq!(replay["operations"], json!({"preflight":17}));
+    let wrong = actor(&report, "primary", None, 2);
+    assert_eq!(wrong["operations"]["preflight"], 17);
+    assert_eq!(wrong["operations"]["calibration"], 3);
+    assert_eq!(wrong["operations"]["sample"], 1);
+    assert!(wrong["operations"]["postcheck"].is_null());
+    let diagnostic = actor(&report, "diagnostic", None, 0);
+    assert_eq!(diagnostic["operations"], json!({"timed":1}));
+    assert_eq!(report["candidates"][1]["status"], "failed", "{report:#}");
+    assert!(
+        report["candidates"][1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("diagnostic rerun: $.rows")
+    );
+    let trace = report["timing_trace"].to_string();
+    for private in ["SELECT", "equivalent", "100849", template] {
+        assert!(
+            !trace.contains(private),
+            "trace contains query, input, or identity text"
+        );
+    }
+}
+
+fn postgres_cached_pair_statement_histories(url: &str, template: &str) {
+    let mut m = manifest(
+        template,
+        "SELECT id FROM orders ORDER BY id OFFSET greatest(0,least($1,99000)) LIMIT 10",
+        &[
+            (
+                "keyset-gt",
+                "SELECT id FROM orders WHERE id > greatest(0,least($1,99000)) ORDER BY id LIMIT 10",
+            ),
+            (
+                "keyset-ge",
+                "SELECT id FROM orders WHERE id >= greatest(0,least($1,99000))+1 ORDER BY id LIMIT 10",
+            ),
+        ],
+    );
+    for (s, n) in m["postgres"]["scales"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip([30000, 60000, 90000])
+    {
+        s["args"] = json!([n]);
+    }
+    let work = tempfile::tempdir().unwrap();
+    let seed = traced_run(url, &m, work.path(), &[]);
+    let uncached = &seed["candidates"][1]["measurements"]["timings_per_size"];
+    let mut removed = 0;
+    for entry in std::fs::read_dir(work.path().join("cache")).unwrap() {
+        let path = entry.unwrap().path();
+        let cached: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        if &cached["timings"] == uncached {
+            std::fs::remove_file(path).unwrap();
+            removed += 1;
+        }
+    }
+    assert_eq!(removed, 1);
+    let report = traced_run(url, &m, work.path(), &["--cache-timings"]);
+    assert_eq!(
+        report["original_measurements"]["from_cache"], true,
+        "{report:#}"
+    );
+    assert_eq!(
+        report["candidates"][0]["measurements"]["from_cache"], true,
+        "{report:#}"
+    );
+    assert_eq!(
+        report["candidates"][1]["measurements"]["from_cache"], false,
+        "{report:#}"
+    );
+    assert_ne!(report["decision"]["winner"], "original", "{report:#}");
+    let baseline = actor(&report, "primary", None, 0);
+    let cached = actor(&report, "primary", None, 1);
+    let fresh = actor(&report, "primary", None, 2);
+    statements_agree(baseline, cached);
+    assert!(baseline["operations"]["sample"].is_null());
+    assert!(fresh["operations"]["sample"].as_u64().unwrap() >= 3 * 8);
+    for i in [1, 2] {
+        let base = actor(&report, "confirmation", Some(i), 0);
+        let rewrite = actor(&report, "confirmation", Some(i), i);
+        statements_agree(base, rewrite);
+        let operations = &base["operations"];
+        let count = report["postgres"]["calibrated_iterations_per_size"][2]
+            .as_u64()
+            .unwrap();
+        let c = &report["candidates"][i - 1]["measurements"]["cache_confirmation"];
+        let fresh_samples = c["samples"].as_u64().unwrap();
+        assert!(fresh_samples >= 8 && c["confirmed"] == true, "{report:#}");
+        assert_eq!(
+            operations,
+            &json!({"prime":17,"warmup":2*count,"confirm":fresh_samples*count,"pair_postcheck":17})
+        );
+        assert_eq!(
+            report["candidates"][i - 1]["measurements"]["post_timing_checks_passed"],
+            true
+        );
+    }
+    assert_eq!(
+        baseline["operations"],
+        json!({"preflight":17,"calibration":3,"postcheck":17})
+    );
+}
+
+fn postgres_mixed_workload_projection(url: &str, template: &str) {
+    let mut m = manifest(
+        template,
+        "SELECT CASE WHEN $1 = 1977 THEN (SELECT count(*) FROM orders WHERE id + 0 > 0) ELSE 0::bigint END AS n",
+        &[(
+            "rewrite",
+            "SELECT CASE WHEN $1 = 1977 THEN (SELECT count(*) FROM orders) ELSE 0::bigint END AS n",
+        )],
+    );
+    // Pilot batch one starts at the slow input, but all rounds must price and
+    // execute the whole mix, not multiply its cost by the input count.
+    const CASES: u64 = 32;
+    m["workload"] = json!([{"name":"mixed","cases":(0..CASES).map(|i| json!({"args":[if i == 1 {1977} else {i}]})).collect::<Vec<_>>()}]);
+    let work = tempfile::tempdir().unwrap();
+    let report = traced_run(url, &m, work.path(), &["--no-cache"]);
+    let mixed = &report["input_sets"][1];
+    assert_eq!(mixed["name"], "mixed", "{report:#}");
+    assert!(mixed["pre_run_estimate"]["round_ms"].as_f64().unwrap() > 0.);
+    assert_ne!(
+        mixed["decision"]["reason"], "estimated_runtime_exceeded",
+        "{report:#}"
+    );
+    let actors = report["timing_trace"]["actors"].as_array().unwrap();
+    let oracle = actors
+        .iter()
+        .find(|a| a["role"] == "oracle" && a["operations"]["calibration"] == CASES)
+        .unwrap();
+    let mut primary = actors
+        .iter()
+        .filter(|a| a["role"] == "primary" && a["operations"]["calibration"] == CASES);
+    let base = primary.next().unwrap();
+    let candidate = primary.next().unwrap();
+    assert!(primary.next().is_none());
+    statements_agree(base, candidate);
+    assert_eq!(base["operations"]["sample"], oracle["operations"]["sample"]);
+    assert!(base["operations"]["sample"].as_u64().unwrap() >= 8 * CASES);
+}
+
 #[test]
 fn real_postgres_contract() {
     let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
@@ -189,6 +409,10 @@ fn real_postgres_contract() {
         100000
     );
     drop(tpl);
+
+    postgres_primary_statement_history(&url, &template.name);
+    postgres_cached_pair_statement_histories(&url, &template.name);
+    postgres_mixed_workload_projection(&url, &template.name);
 
     // Correlated N+1 scans vs a single aggregate + JOIN. Largest input sees 60+
     // customers before the explicit workload cap. Both have identical columns,

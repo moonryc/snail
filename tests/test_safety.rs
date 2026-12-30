@@ -7,7 +7,15 @@ use std::sync::Mutex;
 #[cfg(target_os = "macos")]
 static SERIAL: Mutex<()> = Mutex::new(());
 
+#[cfg(target_os = "macos")]
+#[path = "support/timing_trace.rs"]
+mod timing_trace;
+
 fn execute(input: &Value, mode: &str) -> (Output, Value) {
+    execute_with(input, mode, &[])
+}
+
+fn execute_with(input: &Value, mode: &str, flags: &[&str]) -> (Output, Value) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("manifest.json");
     let workdir = dir.path().join("work");
@@ -24,6 +32,7 @@ fn execute(input: &Value, mode: &str) -> (Output, Value) {
         .arg(file)
         .arg("--workdir")
         .arg(&workdir)
+        .args(flags)
         .env("SNAIL_USAGE_LOG", "off")
         .output()
         .unwrap();
@@ -292,6 +301,27 @@ fn comment_only_copies_do_not_win_precise_sampling() {
     assert_same_source_disqualifications(&report);
 }
 
+#[test]
+#[cfg(target_os = "macos")]
+fn semantic_a_a_does_not_win_precise_sampling() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Renamed locals, reordered independent work, and a no-op all preserve
+    // the function's result and work but bypass the same-source veto.
+    let value = serde_json::from_str(include_str!("fixtures/aa_semantic.json")).unwrap();
+    let (out, report) = execute(&value, "precise");
+    assert_success(&out, &report);
+    assert_precise_equivalence(&report, 3, 3);
+    for candidate in report["candidates"].as_array().unwrap() {
+        assert_ne!(
+            candidate["not_selected_reason"], "same executable source as original",
+            "{report}"
+        );
+        assert_eq!(candidate["timings"], "measured", "{report}");
+        assert_eq!(candidate["measurements"]["from_cache"], false, "{report}");
+    }
+    assert!(report.get("timing_trace").is_none(), "trace must be opt-in");
+}
+
 #[cfg(target_os = "macos")]
 fn assert_same_source_disqualifications(report: &Value) {
     for candidate in report["candidates"].as_array().unwrap() {
@@ -344,6 +374,59 @@ fn failed_calibration_does_not_stop_the_surviving_variants_from_sampling() {
     );
     assert_complete_precise_measurements(&report["original_measurements"], 3, &report);
     assert_complete_precise_measurements(&survivor["measurements"], 3, &report);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn diagnostic_replay_cannot_advance_the_sampling_oracle() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let original = "let marked = false; function f(xs) { if (xs[0] === 'mark') marked = true; if (xs[0] === 'reset') marked = false; return marked ? -777 : xs.length; }";
+    let equivalent = "let marked = false; function f(xs) { if (xs[0] === 'mark') marked = true; else if (xs[0] === 'reset') marked = false; return marked ? -777 : xs.length; }";
+    // Only one large mismatch forces the original to rerun just `mark`.
+    // An ordinary full check also calls `reset`; a diagnostic does not.
+    let wrong = "let marked = false, first = true; function f(xs) { if (xs[0] === 'mark') { marked = true; if (first) { first = false; return Array(5000).fill(0); } } else if (xs[0] === 'reset') marked = false; return marked ? -777 : xs.length; }";
+    let mut value = input("js", original, &[equivalent, wrong]);
+    value["inputs"] = json!({
+        "cases": [{"args": [["mark"]]}, {"args": [["reset"]]}],
+        "types": [{"type": "array", "items": {"type": "boolean"}}],
+        "generated_sizes": [4, 8, 12],
+    });
+    let (out, report) = execute_with(&value, "precise", &["--timing-trace"]);
+    assert_success(&out, &report);
+    let failed = &report["candidates"][1];
+    assert_eq!(failed["status"], "failed", "{report}");
+    assert!(
+        failed["measurements"]["edge_cases_failed"][0]
+            .as_str()
+            .unwrap()
+            .contains("UTC:explicit:0"),
+        "{report}"
+    );
+    let survivor = &report["candidates"][0];
+    assert!(
+        matches!(survivor["status"].as_str(), Some("passed" | "winner")),
+        "{report}"
+    );
+    assert_complete_precise_measurements(&report["original_measurements"], 3, &report);
+    assert_complete_precise_measurements(&survivor["measurements"], 3, &report);
+    let original = timing_trace::actor(&report, "primary", None, 0);
+    let survivor = timing_trace::actor(&report, "primary", None, 1);
+    let batches = timing_trace::assert_measured_pair(original, survivor, false);
+    let oracle = timing_trace::actor(&report, "oracle", None, 0);
+    assert_eq!(timing_trace::count(oracle, "oracle"), batches, "{oracle}");
+    assert_eq!(timing_trace::count(oracle, "diagnose"), 0, "{oracle}");
+    assert_eq!(timing_trace::count(oracle, "inspect"), 0, "{oracle}");
+    let diagnostic = timing_trace::actor(&report, "diagnostic", None, 0);
+    assert_eq!(
+        timing_trace::count(diagnostic, "diagnose"),
+        1,
+        "{diagnostic}"
+    );
+    assert!(
+        timing_trace::count(diagnostic, "inspect") > 0,
+        "{diagnostic}"
+    );
+    assert_eq!(timing_trace::count(diagnostic, "sample"), 0, "{diagnostic}");
 }
 
 #[test]

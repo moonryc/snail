@@ -63,6 +63,9 @@ struct Cli {
     /// Permit precise mode to reuse precise timing summaries
     #[arg(long)]
     cache_timings: bool,
+    /// Include bounded timing dispatch fingerprints in the report (diagnostic only)
+    #[arg(long)]
+    timing_trace: bool,
 }
 
 #[derive(Subcommand)]
@@ -304,13 +307,17 @@ fn run(cli: &Cli, start: std::time::Instant, usage: &mut snail::usage::Usage) ->
     if cli.clear_cache {
         snail::cache::clear(&workspace);
     }
-    let mut report = snail::workload::evaluate_cached(
-        &mut parsed,
-        cli.mode,
-        cli.pg_url.as_deref(),
-        pg_options,
-        &context,
-    )?;
+    let (report, trace) = snail::timing_trace::collect(cli.timing_trace, || {
+        snail::workload::evaluate_cached(
+            &mut parsed,
+            cli.mode,
+            cli.pg_url.as_deref(),
+            pg_options,
+            &context,
+        )
+    });
+    let mut report = report?;
+    report.timing_trace = trace;
     snail::sql::check_interrupted()?;
     report.total_wall_ms = start.elapsed().as_secs_f64() * 1000.;
     if matches!(cli.mode, Mode::Quick)

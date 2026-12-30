@@ -28,7 +28,8 @@ Known-fix proposals are on by default; `--known-fixes off` disables them. They p
 12. Precise takes at most 128 fresh samples per size. The 128-round worst-case estimate is informational; `estimated_runtime_exceeded` stops only if the minimum 8-round plan is projected to exceed 10 minutes. Try quick mode, fewer candidates, fewer or smaller sizes, or fewer cases. Quick keeps its own budget.
 13. TS/JS and Python: add `inputs.must_differ` pairs such as `[[0,1]]` when explicit cases must return different values. An invalid original pair is exit 3; a collapsing candidate fails correctness. Not available for SQL or SQLite.
 14. `original_not_repeatable` names the first differing case. Seed random data or pass time as an input; retaining the original is not a pass.
-15. Bugs and features: contact the snail maintainers.
+15. Same-source copies cannot win even if a measured difference clears the floors. TS/JS also treats certain inline block comment edits as copies; a function that reads its own source via `Function.prototype.toString` can observe those edits, so this conservative veto may reject a real gain.
+16. Bugs and features: contact the snail maintainers.
 Full docs: [Quick start](../README.md), [manifest](manifest.md), [SQL](sql.md), [known fixes](known-fixes.md), [examples](../examples/README.md).
 More: [exit codes](exit-codes.md), [execution and limits](execution.md), [reports](report.md), [cache](cache.md), [adoption](adoption.md).
 

@@ -168,7 +168,11 @@ fn readable_ts_paths_and_known_fix_label_have_no_trust() {
             .contains("$.unit: expected \"lbs\", actual \"gal\"")
     );
     m["original"]["code"] = json!("function f(x) {return {unit:'lbs'};}");
-    m["candidates"] = json!([{"id":"late","source":"known-fix","code":"let calls=0; function f(x) {return {unit:++calls<150?'lbs':'gal'};}"}]);
+    // The first input of calibration batch 1 for this seed is absent from
+    // preflight. A fresh diagnostic actor can reproduce the mismatch from
+    // that input alone, unlike a mismatch that depends on a warmed counter.
+    m["inputs"]["seed"] = json!(42);
+    m["candidates"] = json!([{"id":"late","source":"known-fix","code":"function f(x) {return {unit:x===-248829054.375?'gal':'lbs'};}"}]);
     let r = run(&m, None, &[]);
     let failure = r["candidates"][0]["measurements"]["edge_cases_failed"][0]
         .as_str()

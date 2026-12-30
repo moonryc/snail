@@ -22,6 +22,8 @@ pub struct Report<'a> {
     pub exploratory: bool,
     pub quick_budget_reached: bool,
     pub total_wall_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing_trace: Option<crate::timing_trace::Trace>,
     pub max_samples_per_size: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pre_run_estimate: Option<PreRunEstimate>,
@@ -318,12 +320,20 @@ impl<'a> Report<'a> {
         Some(format!("snail: {}: {guidance}", self.decision.reason))
     }
 
+    const RUNTIME_ESTIMATE_LIMIT_MS: u64 = 600_000;
+
+    pub(crate) fn runtime_estimate_exceeds_limit(&self, setup: Duration, round: Duration) -> bool {
+        matches!(self.mode, Mode::Precise)
+            && setup.saturating_add(
+                round.saturating_mul(crate::selection::minimum_samples(self.mode) as u32),
+            ) > Duration::from_millis(Self::RUNTIME_ESTIMATE_LIMIT_MS)
+    }
+
     /// Project minimum and maximum primary sampling, before adaptive stopping or the wall cap.
     pub(crate) fn record_runtime_estimate(&mut self, setup: Duration, round: Duration) -> bool {
         if !matches!(self.mode, Mode::Precise) {
             return false;
         }
-        const LIMIT_MS: u64 = 600_000;
         let min_rounds = crate::selection::minimum_samples(self.mode);
         let max_rounds = self.max_samples_per_size;
         let project = |rounds: usize| setup.saturating_add(round.saturating_mul(rounds as u32));
@@ -335,9 +345,9 @@ impl<'a> Report<'a> {
             min_estimated_ms: minimum.as_secs_f64() * 1000.0,
             max_rounds,
             estimated_ms: project(max_rounds).as_secs_f64() * 1000.0,
-            limit_ms: LIMIT_MS,
+            limit_ms: Self::RUNTIME_ESTIMATE_LIMIT_MS,
         });
-        if minimum <= Duration::from_millis(LIMIT_MS) {
+        if !self.runtime_estimate_exceeds_limit(setup, round) {
             return false;
         }
         let reason = "estimated_runtime_exceeded";
@@ -391,6 +401,7 @@ impl<'a> Report<'a> {
             exploratory: matches!(mode, Mode::Quick),
             quick_budget_reached: false,
             total_wall_ms: 0.0,
+            timing_trace: None,
             max_samples_per_size: crate::selection::maximum_samples(mode),
             pre_run_estimate: None,
             decision: Decision::original(if parsed.manifest.candidates.is_empty() {

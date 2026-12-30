@@ -697,12 +697,15 @@ async function quietArguments(snapshots) {
     if(actual!==snapshot.hash) throw new E('mutates its arguments differently after call: '+snapshot.name);
   }
 }
+async function loadEntry() {
+  if(!fn) fn=plan.module_context?.module?await moduleEntry():runScript(script,context,{timeout:500});
+  if(typeof fn !== 'function') throw new E('entry must be a function');
+}
 async function check() {
   checkSnapshots=[];
   try {
     recordUniqueProbes=true;
-    if(!fn) fn=plan.module_context?.module?await moduleEntry():runScript(script,context,{timeout:500});
-    if(typeof fn !== 'function') throw new E('entry must be a function');
+    await loadEntry();
     const checks=[];
     const zones=['UTC','America/New_York'];
     let resultCases=null;
@@ -756,7 +759,8 @@ async function dispatch(request) {
     diagnosticName=request.name;
     if(request.name.startsWith('timed:')) {
       const parts=request.name.split(':'); environment.TZ='UTC';
-      checked(request.name,await invoke(batchArgs(N(parts[1]),N(parts[2]),N(parts[3]))));
+      await loadEntry();
+      checked(request.name,await invoke(null,makeInput(batchArgs(N(parts[1]),N(parts[2]),N(parts[3])),plainBatches)));
     } else await check();
     diagnosticName=null; result={length:diagnosticLeaves.length};
   }

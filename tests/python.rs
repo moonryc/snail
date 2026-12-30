@@ -5,6 +5,9 @@ use std::sync::Mutex;
 
 static EXECUTION: Mutex<()> = Mutex::new(());
 
+#[path = "support/timing_trace.rs"]
+mod timing_trace;
+
 fn interpreter() -> String {
     std::env::var("SNAIL_TEST_PYTHON").unwrap_or_else(|_| "python3.12".into())
 }
@@ -26,6 +29,15 @@ fn run_mode(original: Value, candidate: &str, mode: &str) -> (Output, Value) {
     )
 }
 fn run_inputs(original: Value, candidate: &str, mode: &str, inputs: Value) -> (Output, Value) {
+    run_inputs_with(original, candidate, mode, inputs, &[])
+}
+fn run_inputs_with(
+    original: Value,
+    candidate: &str,
+    mode: &str,
+    inputs: Value,
+    flags: &[&str],
+) -> (Output, Value) {
     let _serial = EXECUTION.lock().unwrap_or_else(|error| error.into_inner());
     let root = tempfile::tempdir().unwrap();
     let manifest = json!({
@@ -51,6 +63,7 @@ fn run_inputs(original: Value, candidate: &str, mode: &str, inputs: Value) -> (O
         .arg(root.path().join("run"))
         .arg("--report")
         .arg(&report)
+        .args(flags)
         .env("SNAIL_USAGE_LOG", "off")
         .output()
         .unwrap();
@@ -60,6 +73,41 @@ fn run_inputs(original: Value, candidate: &str, mode: &str, inputs: Value) -> (O
         .unwrap_or(Value::Null);
     (output, value)
 }
+#[test]
+fn python_timed_requests_match_with_cache_enabled() {
+    let code = "def f(x):\n    return x * 2\n";
+    let (output, report) = run_inputs_with(
+        json!({"code":code,"entry":"f"}),
+        code,
+        "quick",
+        json!({"cases":[{"args":[7]}, {"args":[-3]}]}),
+        &["--cache-timings", "--timing-trace"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(report["decision"]["winner"], "original", "{report}");
+    assert_eq!(
+        report["candidates"][0]["not_selected_reason"], "same executable source as original",
+        "{report}"
+    );
+    for measurements in [
+        &report["original_measurements"],
+        &report["candidates"][0]["measurements"],
+    ] {
+        assert_eq!(measurements["from_cache"], false, "{report}");
+        assert_eq!(measurements["post_timing_checks_passed"], true, "{report}");
+        assert_eq!(measurements["samples_per_size"], json!([3]), "{report}");
+    }
+    let original = timing_trace::actor(&report, "primary", None, 0);
+    let alternative = timing_trace::actor(&report, "primary", None, 1);
+    let batches = timing_trace::assert_measured_pair(original, alternative, true);
+    let oracle = timing_trace::actor(&report, "oracle", None, 0);
+    assert_eq!(timing_trace::count(oracle, "oracle"), batches, "{oracle}");
+}
+
 fn refused(output: &Output, report: &Value) {
     assert!(
         output.status.code() == Some(4)

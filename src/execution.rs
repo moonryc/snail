@@ -169,6 +169,7 @@ struct Worker {
     timeout_kind: Arc<AtomicU8>,
     // One bounded, nonce-authenticated progress slot, never an expanding queue.
     last_progress: Arc<Mutex<Option<String>>>,
+    trace: Option<crate::timing_trace::Actor>,
 }
 impl Worker {
     fn spawn(mut c: Command) -> Result<Self, String> {
@@ -269,6 +270,7 @@ impl Worker {
             unresolved_name: Arc::new(AtomicBool::new(false)),
             timeout_kind: Arc::new(AtomicU8::new(TIMEOUT_NONE)),
             last_progress,
+            trace: None,
         })
     }
     fn receive(&mut self, deadline: Instant) -> Result<Value, String> {
@@ -329,6 +331,9 @@ impl Worker {
     fn request(&mut self, request: Value, deadline: Instant) -> Result<Value, String> {
         // Darwin SIGCONT=19 and SIGSTOP=17. Execution refuses other platforms.
         group_signal(&self.child, 19)?;
+        if let Some(trace) = &self.trace {
+            trace.record_worker_request(&request);
+        }
         *self.last_progress.lock().unwrap() = None;
         let label = if request["op"] == "check" {
             "size index n/a, case initialization".to_owned()
@@ -576,6 +581,12 @@ fn post_check_reserve(primary: &[Duration], active: &[bool]) -> Duration {
         .map(|(duration, _)| duration.as_secs_f64())
         .sum();
     Duration::from_secs_f64(total * 1.25 + 0.1)
+}
+
+fn sampling_cutoff(deadline: Instant, primary: &[Duration], active: &[bool]) -> Instant {
+    deadline
+        .checked_sub(post_check_reserve(primary, active) + Duration::from_millis(200))
+        .unwrap_or(deadline)
 }
 
 const CHECKS_EXHAUSTED: &str = "quick budget reached: correctness checks consumed the budget; calibration and sampling never started";
@@ -2043,6 +2054,8 @@ fn evaluate_with<'a>(
     let original_unresolved = Arc::new(AtomicBool::new(false));
     let original_timed_out = Arc::new(AtomicU8::new(TIMEOUT_NONE));
     let mut reference_worker = None;
+    let mut runtime_identity = Value::Null;
+    let mut diagnostics = Vec::new();
     let mut checks: Vec<Option<Vec<Value>>> = Vec::new();
     let mut primary_check_costs = vec![Duration::ZERO; codes.len()];
     let must_differ = manifest.inputs.must_differ.as_deref().unwrap_or_default();
@@ -2158,6 +2171,10 @@ fn evaluate_with<'a>(
             if Instant::now() >= deadline {
                 return Err("quick budget reached before correctness checks".to_owned());
             }
+            if index == 0 {
+                runtime_identity = ready.clone();
+            }
+            worker.trace = crate::timing_trace::actor("primary", None, index);
             checks_started = true;
             let validation_start = Instant::now();
             let checked = worker
@@ -2286,6 +2303,7 @@ fn evaluate_with<'a>(
                 }
                 let reference_startup_cost = reference_start.elapsed();
                 let repeat_start = Instant::now();
+                reference.trace = crate::timing_trace::actor("oracle", None, 0);
                 let repeated = reference.request(json!({"op":"check"}), deadline);
                 checks_exhausted_budget |=
                     matches!(mode, Mode::Quick) && Instant::now() >= deadline;
@@ -2451,6 +2469,14 @@ fn evaluate_with<'a>(
         report.validate_runtime_sources()?;
         return Ok(report);
     }
+    let auxiliary = AuxiliaryWorkers {
+        backend: &backend,
+        codes: &codes,
+        root,
+        parsed,
+        runtime_identity: &runtime_identity,
+        request_cap,
+    };
     for index in 1..workers.len() {
         let candidate = &mut report.candidates[index - 1];
         if let Some(results) = &checks[index] {
@@ -2475,30 +2501,20 @@ fn evaluate_with<'a>(
                 } else if candidate.measurements.edge_cases_failed.len()
                     < crate::diagnostics::MAX_FAILURES
                 {
-                    candidate.measurements.edge_cases_failed.push(
-                        if let Some(actual) = results.get(i) {
-                            if base["detail"].is_null() || actual["detail"].is_null() {
-                                diagnose_workers(
-                                    reference_worker.as_mut(),
-                                    &mut workers,
-                                    index,
-                                    base["name"].as_str().unwrap_or("unknown"),
-                                    deadline,
-                                )
-                                .unwrap_or_else(|e| {
-                                    format!(
-                                        "{}: $: diagnostic unavailable ({e}); {}",
-                                        base["name"],
-                                        mismatch_preview(base, Some(actual))
-                                    )
-                                })
-                            } else {
-                                mismatch_preview(base, Some(actual))
-                            }
-                        } else {
-                            mismatch_preview(base, None)
-                        },
-                    );
+                    let actual = results.get(i);
+                    if actual.is_some_and(|actual| {
+                        base["detail"].is_null() || actual["detail"].is_null()
+                    }) {
+                        diagnostics.push(MismatchDiagnostic::new(
+                            index,
+                            &candidate.measurements,
+                            base["name"].as_str().unwrap_or("unknown").to_owned(),
+                        ));
+                    }
+                    candidate
+                        .measurements
+                        .edge_cases_failed
+                        .push(mismatch_preview(base, actual));
                 }
             }
             candidate.measurements.edge_cases_passed = Some(passed);
@@ -2583,13 +2599,8 @@ fn evaluate_with<'a>(
         .iter()
         .map(|size| 8_usize.min((100_000 / size).max(1) as usize))
         .collect();
-    let validation_reserve = post_check_reserve(
-        &primary_check_costs,
-        &workers.iter().map(Option::is_some).collect::<Vec<_>>(),
-    );
-    let sampling_deadline = deadline
-        .checked_sub(validation_reserve + Duration::from_millis(200))
-        .unwrap_or(deadline);
+    let mut surviving: Vec<_> = workers.iter().map(Option::is_some).collect();
+    let mut sampling_deadline = sampling_cutoff(deadline, &primary_check_costs, &surviving);
     let workload_batch = parsed
         .active_workload
         .then(|| crate::workload::Batch::new(&parsed.manifest.inputs.cases));
@@ -2649,7 +2660,7 @@ fn evaluate_with<'a>(
             }) {
                 Ok(value) => value["hashes"].as_array().unwrap().clone(),
                 Err(reason) => {
-                    if Instant::now() >= sampling_deadline {
+                    if Instant::now() >= deadline {
                         budget_capped = true;
                         break 'sampling;
                     }
@@ -2732,41 +2743,30 @@ fn evaluate_with<'a>(
                             }
                         }
                         Err(reason) => {
-                            if Instant::now() >= sampling_deadline {
+                            let mismatch = timed_mismatch_name(&reason, size_index, round);
+                            if Instant::now() >= deadline && mismatch.is_none() {
                                 budget_capped = true;
                                 break 'sampling;
                             }
-                            let reason = if index > 0
-                                && reason.contains("timed output/error/mock-call mismatch")
-                            {
-                                let call = reason
-                                    .rsplit_once("call ")
-                                    .and_then(|(_, s)| s.parse::<usize>().ok())
-                                    .unwrap_or(0);
-                                let name = format!("timed:{size_index}:{round}:{call}");
-                                let detail = diagnose_workers(
-                                    reference_worker.as_mut(),
-                                    &mut workers,
-                                    index,
-                                    &name,
-                                    deadline,
-                                )
-                                .unwrap_or_else(|e| format!("$: diagnostic unavailable ({e})"));
-                                format!("{reason}; diagnostic rerun: {detail}")
-                            } else {
-                                reason
-                            };
                             workers[index] = None;
+                            surviving[index] = false;
+                            sampling_deadline =
+                                sampling_cutoff(deadline, &primary_check_costs, &surviving);
                             if index == 0 {
                                 report.original_measurements.sampling_status = Some(reason);
-                            } else {
-                                report.candidates[index - 1].status = "failed";
-                                report.candidates[index - 1].reason = Some(reason.clone());
-                                report.candidates[index - 1]
-                                    .measurements
-                                    .edge_cases_failed
-                                    .push(reason);
+                                break 'sampling;
                             }
+                            let candidate = &mut report.candidates[index - 1];
+                            candidate.status = "failed";
+                            candidate.reason = Some(reason.clone());
+                            if let Some(name) = mismatch {
+                                diagnostics.push(MismatchDiagnostic::new(
+                                    index,
+                                    &candidate.measurements,
+                                    name,
+                                ));
+                            }
+                            candidate.measurements.edge_cases_failed.push(reason);
                         }
                     }
                 }
@@ -2832,10 +2832,7 @@ fn evaluate_with<'a>(
                 .enumerate()
                 .map(|(i, w)| w.is_some() && !cache.hit(i))
                 .collect();
-            let post_checks = post_check_reserve(
-                &primary_check_costs,
-                &workers.iter().map(Option::is_some).collect::<Vec<_>>(),
-            );
+            let post_checks = post_check_reserve(&primary_check_costs, &surviving);
             if report.record_runtime_estimate(
                 start.elapsed() + post_checks,
                 project_round(&projected_points, &next_calls, &sampled),
@@ -2899,151 +2896,6 @@ fn evaluate_with<'a>(
         .as_mut()
         .unwrap()
         .calibrated_iterations_per_size = iterations.to_vec();
-    // Fresh confirmation precedes SAME-context post-checks and worker teardown.
-    let active: Vec<_> = workers
-        .iter()
-        .enumerate()
-        .map(|(i, worker)| {
-            worker.is_some()
-                && (i == 0
-                    || report.candidates[i - 1]
-                        .selection_ineligible_reason
-                        .is_none())
-        })
-        .collect();
-    for index in cache.confirmation_order(&active, &samples, &sizes, manifest.thresholds) {
-        if Instant::now() >= sampling_deadline {
-            budget_capped = true;
-            break;
-        }
-        let result = (|| -> Result<crate::report::CacheConfirmation, (usize, String)> {
-            let size_index = size_count - 1;
-            let mut fresh = [Vec::new(), Vec::new()];
-            let rounds = 2 + selection::maximum_samples(mode);
-            let planned_rounds = 2 + if matches!(mode, Mode::Quick) { 3 } else { 28 };
-            let mut previous_pair = Duration::ZERO;
-            let mut confirmation_budget = false;
-            for round in 0..rounds {
-                if Instant::now() >= sampling_deadline
-                    || sampling_deadline.saturating_duration_since(Instant::now())
-                        < previous_pair.mul_f64(1.4)
-                {
-                    confirmation_budget = true;
-                    break;
-                }
-                let pair_start = Instant::now();
-                let batch =
-                    100_000 + index * (selection::maximum_samples(Mode::Precise) + 2) + round;
-                let mut pair_times = [0.0_f64; 2];
-                let mut slowest_wall = 0.0_f64;
-                let expected=reference_worker.as_mut().ok_or((0, "baseline oracle unavailable".into()))?.request(json!({"op":"oracle","index":size_index,"batch":batch,"count":iterations[size_index]}),deadline).map_err(|e|(0,e))?["hashes"].as_array().unwrap().clone();
-                let order = if round % 2 == 0 {
-                    [0, index]
-                } else {
-                    [index, 0]
-                };
-                for i in order {
-                    let measured = sample_batch(
-                        workers[i].as_mut().unwrap(),
-                        size_index,
-                        batch,
-                        &expected,
-                        deadline,
-                        parent_samples.is_some(),
-                    )
-                    .map_err(|e| (i, e))?;
-                    let time = measured.body_us;
-                    pair_times[usize::from(i != 0)] = time;
-                    slowest_wall = slowest_wall.max(measured.work_wall_us);
-                    if round >= 2 {
-                        fresh[usize::from(i != 0)].push(time);
-                    }
-                    if i == 0 {
-                        report.original_measurements.timed_calls_checked += expected.len() as u64;
-                    } else {
-                        report.candidates[i - 1].measurements.timed_calls_checked +=
-                            expected.len() as u64;
-                    }
-                }
-                if round < 2 {
-                    let wall_cap = sampling_deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_secs_f64()
-                        * 1e6
-                        / ((planned_rounds - round) * 3) as f64
-                        * 0.6;
-                    let calibrated = calibrate_iterations(
-                        pair_times[0],
-                        slowest_wall,
-                        sizes[size_index],
-                        wall_cap,
-                    );
-                    iterations[size_index] = amortize_iterations(
-                        calibrated,
-                        MIN_FAST_SAMPLE_WORK_US,
-                        pair_times[0].min(pair_times[1]),
-                        slowest_wall,
-                        sizes[size_index],
-                        wall_cap,
-                    );
-                }
-                previous_pair = pair_start.elapsed();
-                if fresh[0].len() >= selection::minimum_samples(mode)
-                    && summarize(sizes[size_index], &fresh[0])
-                        .zip(summarize(sizes[size_index], &fresh[1]))
-                        .is_some_and(|(b, c)| {
-                            selection::bounds_decided(&b, &c, manifest.thresholds, mode)
-                        })
-                {
-                    break;
-                }
-            }
-            let mut confirmation = crate::report::CacheConfirmation::measured(
-                sizes[size_index],
-                &fresh[0],
-                &fresh[1],
-                manifest.thresholds,
-                mode,
-            );
-            if confirmation_budget
-                && !confirmation.confirmed
-                && confirmation.samples >= selection::minimum_samples(mode)
-            {
-                confirmation.reason = Some("budget reached".into());
-            }
-            Ok(confirmation)
-        })();
-        match result {
-            Ok(confirmation) => {
-                report.candidates[index - 1].measurements.cache_confirmation = Some(confirmation)
-            }
-            Err((i, reason)) => {
-                report.candidates[index - 1].measurements.cache_confirmation =
-                    Some(crate::report::CacheConfirmation::incomplete(reason.clone()));
-                if Instant::now() >= sampling_deadline {
-                    budget_capped = true;
-                    break;
-                }
-                workers[i] = None;
-                if i == 0 {
-                    report.original_measurements.sampling_status =
-                        Some(format!("cache confirmation: {reason}"));
-                    break;
-                }
-                report.candidates[i - 1].status = "failed";
-                report.candidates[i - 1].reason = Some(format!("cache confirmation: {reason}"));
-                report.candidates[i - 1]
-                    .measurements
-                    .edge_cases_failed
-                    .push(reason);
-            }
-        }
-    }
-    report
-        .execution
-        .as_mut()
-        .unwrap()
-        .calibrated_iterations_per_size = iterations.to_vec();
     // Repeat checks on the SAME contexts, not new ones: state introduced by
     // checks/timing cannot silently turn into a later wrong result.
     for index in 0..workers.len() {
@@ -3059,23 +2911,20 @@ fn evaluate_with<'a>(
                         .enumerate()
                         .find(|(i, b)| actual.and_then(|a| a.get(*i)) != Some(*b))
                         .map_or(0, |(i, _)| i);
-                    let preview = if index > 0
-                        && (baseline[i]["detail"].is_null()
-                            || actual
-                                .and_then(|a| a.get(i))
-                                .is_some_and(|v| v["detail"].is_null()))
+                    if index > 0
+                        && actual
+                            .and_then(|checks| checks.get(i))
+                            .is_some_and(|actual| {
+                                baseline[i]["detail"].is_null() || actual["detail"].is_null()
+                            })
                     {
-                        diagnose_workers(
-                            reference_worker.as_mut(),
-                            &mut workers,
+                        diagnostics.push(MismatchDiagnostic::new(
                             index,
-                            baseline[i]["name"].as_str().unwrap_or("unknown"),
-                            deadline,
-                        )
-                        .unwrap_or_else(|e| format!("$: diagnostic unavailable ({e})"))
-                    } else {
-                        mismatch_preview(&baseline[i], actual.and_then(|a| a.get(i)))
-                    };
+                            &report.candidates[index - 1].measurements,
+                            baseline[i]["name"].as_str().unwrap_or("unknown").to_owned(),
+                        ));
+                    }
+                    let preview = mismatch_preview(&baseline[i], actual.and_then(|a| a.get(i)));
                     let mutation = actual.and_then(|a| a.get(i)).is_some_and(|v| {
                         v["hash"]["arguments"] != baseline[i]["hash"]["arguments"]
                     });
@@ -3114,7 +2963,6 @@ fn evaluate_with<'a>(
     if let Some(reference) = reference_worker.take() {
         reference.finish().map_err(unavailable)?;
     }
-    let unresolved_name = original_unresolved.load(Ordering::Relaxed);
     // Join the bounded reader after killing the worker, so trailing unsolicited
     // frames are checked too, not ignored after the final useful response.
     for index in 0..workers.len() {
@@ -3130,7 +2978,89 @@ fn evaluate_with<'a>(
             }
         }
     }
-    if unresolved_name {
+    // Complete the primary actors' same-context checks before spending the
+    // remaining budget on any fresh confirmation. A pair never inherits the
+    // original's primary history or another finalist's confirmation history.
+    let confirmed_input = ConfirmationInputs {
+        size_index: size_count - 1,
+        size: sizes[size_count - 1],
+        mode,
+        deadline,
+        workload_batch,
+        baseline,
+        original_unresolved: &original_unresolved,
+        original_timed_out: &original_timed_out,
+    };
+    let eligible = std::iter::once(
+        !original_unresolved.load(Ordering::Relaxed)
+            && report.original_measurements.post_timing_checks_passed
+            && report.original_measurements.sampling_status.is_none(),
+    )
+    .chain(report.candidates.iter().map(|candidate| {
+        candidate.status == "passed"
+            && candidate.measurements.post_timing_checks_passed
+            && candidate.selection_ineligible_reason.is_none()
+    }))
+    .collect::<Vec<_>>();
+    for index in cache.confirmation_order(&eligible, &samples, &sizes, manifest.thresholds) {
+        if Instant::now() >= deadline {
+            budget_capped = true;
+            break;
+        }
+        let mut progress = ConfirmationProgress {
+            iterations: 8_usize.min((100_000 / confirmed_input.size).max(1) as usize),
+            checked: [0, 0],
+            budget_capped: false,
+            mismatch: None,
+        };
+        let result = confirm_cached_pair(&auxiliary, index, &confirmed_input, &mut progress);
+        iterations[confirmed_input.size_index] = progress.iterations;
+        budget_capped |= progress.budget_capped;
+        report.original_measurements.timed_calls_checked += progress.checked[0];
+        let candidate = &mut report.candidates[index - 1];
+        candidate.measurements.timed_calls_checked += progress.checked[1];
+        match result {
+            Ok(confirmation) => candidate.measurements.cache_confirmation = Some(confirmation),
+            Err((i, reason)) => {
+                candidate.measurements.cache_confirmation =
+                    Some(crate::report::CacheConfirmation::incomplete(reason.clone()));
+                if Instant::now() >= deadline && progress.mismatch.is_none() {
+                    budget_capped = true;
+                    break;
+                }
+                if i == 0 {
+                    report.original_measurements.sampling_status =
+                        Some(format!("cache confirmation: {reason}"));
+                    break;
+                }
+                candidate.status = "failed";
+                candidate.reason = Some(format!("cache confirmation: {reason}"));
+                if let Some(name) = progress.mismatch {
+                    diagnostics.push(MismatchDiagnostic::new(
+                        index,
+                        &candidate.measurements,
+                        name,
+                    ));
+                }
+                candidate.measurements.edge_cases_failed.push(reason);
+            }
+        }
+    }
+    report
+        .execution
+        .as_mut()
+        .unwrap()
+        .calibrated_iterations_per_size = iterations;
+    // Diagnostic reruns are optional/report-only and run last: they cannot
+    // shift the oracle's state, warm the measured actors, or use their budget.
+    for diagnostic in diagnostics {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let detail = diagnostic.run(&auxiliary, deadline);
+        diagnostic.record(&mut report, detail);
+    }
+    if original_unresolved.load(Ordering::Relaxed) {
         let reason = "original has an unresolved name: the measured context is incomplete";
         report.decision = selection::Decision::original(reason);
         report
@@ -3262,7 +3192,10 @@ fn evaluate_with<'a>(
                 manifest.thresholds,
                 mode,
             );
-            if !parent_passed && candidate.status == "passed" {
+            if !parent_passed
+                && candidate.status == "passed"
+                && candidate.selection_ineligible_reason.is_none()
+            {
                 candidate.reason =
                     Some("parent-measured batch walls do not confirm the required gain".to_owned());
             }
@@ -3411,15 +3344,297 @@ fn variant_name(parsed: &ParsedManifest, index: usize) -> &str {
         &parsed.manifest.candidates[index - 1].id
     }
 }
-fn diagnose_workers(
-    reference: Option<&mut Worker>,
-    workers: &mut [Option<Worker>],
+struct AuxiliaryWorkers<'a> {
+    backend: &'a Backend,
+    codes: &'a [Result<String, Error>],
+    root: &'a Path,
+    parsed: &'a ParsedManifest,
+    runtime_identity: &'a Value,
+    request_cap: Duration,
+}
+impl AuxiliaryWorkers<'_> {
+    fn spawn(
+        &self,
+        directory: &Path,
+        role: &'static str,
+        pair: Option<usize>,
+        index: usize,
+        deadline: Instant,
+    ) -> Result<Worker, String> {
+        if Instant::now() >= deadline {
+            return Err("evaluation wall-clock budget exhausted".to_owned());
+        }
+        fs::create_dir(directory).map_err(|e| e.to_string())?;
+        let code = self.codes[index].as_ref().map_err(|e| e.to_string())?;
+        let mut command = self
+            .backend
+            .command(index, code, directory, self.parsed)
+            .map_err(|e| e.to_string())?;
+        command
+            .current_dir(self.root)
+            .env("HOME", self.root)
+            .env("TMPDIR", self.root);
+        let mut worker = self.backend.spawn(index, command)?;
+        worker.request_cap = self.request_cap;
+        let ready = worker.receive(deadline)?;
+        if ready["ready"] != true {
+            return Err(self.backend.startup_error(&ready).message);
+        }
+        if ready["sqlite"] != self.runtime_identity["sqlite"]
+            || ready["interpreter_settings"] != self.runtime_identity["interpreter_settings"]
+        {
+            return Err("auxiliary worker runtime settings differ".to_owned());
+        }
+        worker.trace = crate::timing_trace::actor(role, pair, index);
+        Ok(worker)
+    }
+}
+struct ConfirmationInputs<'a> {
+    size_index: usize,
+    size: u64,
+    mode: Mode,
+    deadline: Instant,
+    workload_batch: Option<crate::workload::Batch>,
+    baseline: &'a [Value],
+    original_unresolved: &'a Arc<AtomicBool>,
+    original_timed_out: &'a Arc<AtomicU8>,
+}
+struct ConfirmationProgress {
+    iterations: usize,
+    checked: [u64; 2],
+    budget_capped: bool,
+    mismatch: Option<String>,
+}
+fn confirm_cached_pair(
+    auxiliary: &AuxiliaryWorkers<'_>,
     index: usize,
+    input: &ConfirmationInputs<'_>,
+    progress: &mut ConfirmationProgress,
+) -> Result<crate::report::CacheConfirmation, (usize, String)> {
+    let ConfirmationInputs {
+        size_index,
+        size,
+        mode,
+        deadline,
+        workload_batch,
+        baseline,
+        ..
+    } = *input;
+    let thresholds = auxiliary.parsed.manifest.thresholds;
+    let primary_path = auxiliary
+        .root
+        .join(format!("confirmation-{index}-original"));
+    let candidate_path = auxiliary
+        .root
+        .join(format!("confirmation-{index}-candidate"));
+    let oracle_path = auxiliary.root.join(format!("confirmation-{index}-oracle"));
+    let spawn = |directory, role, variant| {
+        auxiliary
+            .spawn(directory, role, Some(index), variant, deadline)
+            .map_err(|e| {
+                (
+                    variant,
+                    format!(
+                        "startup, variant {}: {e}",
+                        variant_name(auxiliary.parsed, variant)
+                    ),
+                )
+            })
+    };
+    let mut oracle = spawn(&oracle_path, "oracle", 0)?;
+    let mut original = spawn(&primary_path, "confirmation", 0)?;
+    let candidate = spawn(&candidate_path, "confirmation", index)?;
+    for worker in [&mut oracle, &mut original] {
+        worker.unresolved_name = Arc::clone(input.original_unresolved);
+        worker.timeout_kind = Arc::clone(input.original_timed_out);
+    }
+    let mut pair = [original, candidate];
+    let check = |worker: &mut Worker, variant, phase| -> Result<Duration, (usize, String)> {
+        let started = Instant::now();
+        let error = |e: String| {
+            (
+                variant,
+                format!(
+                    "{phase}, variant {}: {e}",
+                    variant_name(auxiliary.parsed, variant)
+                ),
+            )
+        };
+        let check = worker
+            .request(json!({"op":"check"}), deadline)
+            .map_err(error)?;
+        let results = check["checks"]
+            .as_array()
+            .ok_or_else(|| error("missing check results".into()))?;
+        if results.as_slice() != baseline {
+            let case = first_non_repeatable_check(baseline, results).unwrap_or("unknown case");
+            return Err(error(format!("correctness mismatch at {case}")));
+        }
+        Ok(started.elapsed())
+    };
+    check(&mut oracle, 0, "oracle preflight checks")?;
+    let check_costs = [
+        check(&mut pair[0], 0, "preflight checks")?,
+        check(&mut pair[1], index, "preflight checks")?,
+    ];
+    let sample_deadline = sampling_cutoff(deadline, &check_costs, &[true, true]);
+    let mut fresh = [Vec::new(), Vec::new()];
+    let rounds = 2 + selection::maximum_samples(mode);
+    let planned_rounds = 2 + if matches!(mode, Mode::Quick) { 3 } else { 28 };
+    let mut previous_pair = Duration::ZERO;
+    for round in 0..rounds {
+        if Instant::now() >= sample_deadline
+            || sample_deadline.saturating_duration_since(Instant::now())
+                < previous_pair.mul_f64(1.4)
+        {
+            progress.budget_capped = true;
+            break;
+        }
+        let pair_start = Instant::now();
+        let batch = 100_000 + index * (selection::maximum_samples(Mode::Precise) + 2) + round;
+        if let Some(workload) = workload_batch {
+            progress.iterations = workload.iterations(progress.iterations);
+        }
+        let expected = oracle
+            .request(
+                json!({"op":"oracle","index":size_index,"batch":batch,"count":progress.iterations}),
+                deadline,
+            )
+            .map_err(|reason| {
+                (
+                    0,
+                    format!("oracle, size index {size_index}, case batch:{batch}: {reason}"),
+                )
+            })?;
+        let hashes = expected["hashes"]
+            .as_array()
+            .expect("validated oracle results");
+        let mut pair_times = [0.0_f64; 2];
+        let mut slowest_wall = 0.0_f64;
+        for which in [round % 2, 1 - round % 2] {
+            let variant = [0, index][which];
+            let measured = sample_batch(
+                &mut pair[which],
+                size_index,
+                batch,
+                hashes,
+                deadline,
+                auxiliary.backend.native(),
+            )
+            .map_err(|reason| {
+                progress.mismatch = timed_mismatch_name(&reason, size_index, batch);
+                (variant, reason)
+            })?;
+            pair_times[which] = measured.body_us;
+            slowest_wall = slowest_wall.max(measured.work_wall_us);
+            if round >= 2 {
+                fresh[which].push(measured.body_us);
+            }
+            progress.checked[which] += hashes.len() as u64;
+        }
+        if round < 2 {
+            let wall_cap = sample_deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs_f64()
+                * 1e6
+                / ((planned_rounds - round) * 3) as f64
+                * 0.6;
+            let calibrated = calibrate_iterations(pair_times[0], slowest_wall, size, wall_cap);
+            progress.iterations = amortize_iterations(
+                calibrated,
+                MIN_FAST_SAMPLE_WORK_US,
+                pair_times[0].min(pair_times[1]),
+                slowest_wall,
+                size,
+                wall_cap,
+            );
+        }
+        previous_pair = pair_start.elapsed();
+        if fresh[0].len() >= selection::minimum_samples(mode)
+            && summarize(size, &fresh[0])
+                .zip(summarize(size, &fresh[1]))
+                .is_some_and(|(b, c)| selection::bounds_decided(&b, &c, thresholds, mode))
+        {
+            break;
+        }
+    }
+    let original_check = check(&mut pair[0], 0, "post-timing checks");
+    let candidate_check = check(&mut pair[1], index, "post-timing checks");
+    original_check.and(candidate_check)?;
+    oracle.finish().map_err(|e| (0, e))?;
+    for (worker, variant) in pair.into_iter().zip([0, index]) {
+        worker.finish().map_err(|e| (variant, e))?;
+    }
+    let mut confirmation =
+        crate::report::CacheConfirmation::measured(size, &fresh[0], &fresh[1], thresholds, mode);
+    if progress.budget_capped
+        && !confirmation.confirmed
+        && confirmation.samples >= selection::minimum_samples(mode)
+    {
+        confirmation.reason = Some("budget reached".into());
+    }
+    Ok(confirmation)
+}
+
+fn timed_mismatch_name(reason: &str, size_index: usize, batch: usize) -> Option<String> {
+    if !reason.contains("timed output/error/mock-call mismatch") {
+        return None;
+    }
+    let call = reason.rsplit_once("call ")?.1.parse::<usize>().ok()?;
+    Some(format!("timed:{size_index}:{batch}:{call}"))
+}
+
+struct MismatchDiagnostic {
+    variant: usize,
+    slot: usize,
+    name: String,
+}
+impl MismatchDiagnostic {
+    fn new(variant: usize, measurements: &Measurements, name: String) -> Self {
+        Self {
+            variant,
+            slot: measurements.edge_cases_failed.len(),
+            name,
+        }
+    }
+    fn run(&self, auxiliary: &AuxiliaryWorkers<'_>, deadline: Instant) -> Result<String, String> {
+        let tag = format!("diagnostic-{}-{}", self.variant, self.slot);
+        let mut original = auxiliary.spawn(
+            &auxiliary.root.join(format!("{tag}-original")),
+            "diagnostic",
+            None,
+            0,
+            deadline,
+        )?;
+        let mut candidate = auxiliary.spawn(
+            &auxiliary.root.join(format!("{tag}-candidate")),
+            "diagnostic",
+            None,
+            self.variant,
+            deadline,
+        )?;
+        let detail = diagnose_workers(&mut original, &mut candidate, &self.name, deadline)?;
+        original.finish()?;
+        candidate.finish()?;
+        Ok(detail)
+    }
+    fn record(self, report: &mut Report<'_>, detail: Result<String, String>) {
+        let candidate = &mut report.candidates[self.variant - 1];
+        let failure = &mut candidate.measurements.edge_cases_failed[self.slot];
+        let detail = detail.unwrap_or_else(|e| format!("$: diagnostic unavailable ({e})"));
+        if candidate.reason.as_deref() == Some(failure.as_str()) {
+            candidate.reason = Some(format!("{failure}; diagnostic rerun: {detail}"));
+        }
+        *failure = format!("{failure}; diagnostic rerun: {detail}");
+    }
+}
+fn diagnose_workers(
+    b: &mut Worker,
+    a: &mut Worker,
     name: &str,
     deadline: Instant,
 ) -> Result<String, String> {
-    let b = reference.ok_or("baseline oracle unavailable")?;
-    let a = workers[index].as_mut().ok_or("candidate unavailable")?;
+    const MAX_INSPECT: u64 = 65_536;
     let bl = b.request(json!({"op":"diagnose","name":name}), deadline)?["length"]
         .as_u64()
         .ok_or("invalid diagnostic length")?;
@@ -3427,9 +3642,9 @@ fn diagnose_workers(
         .as_u64()
         .ok_or("invalid diagnostic length")?;
     let mut lo = 0;
-    let mut hi = bl.max(al);
+    let mut hi = bl.max(al).min(MAX_INSPECT);
     while lo < hi {
-        let mid = (lo + hi) / 2;
+        let mid = lo + (hi - lo) / 2;
         let req = json!({"op":"inspect","prefix":mid+1,"leaf":0});
         let bv = b.request(req.clone(), deadline)?;
         let av = a.request(req, deadline)?;
@@ -3438,6 +3653,9 @@ fn diagnose_workers(
         } else {
             hi = mid;
         }
+    }
+    if lo >= bl.max(al) || lo == MAX_INSPECT {
+        return Err("mismatch did not reproduce in the inspected prefix".to_owned());
     }
     let req = json!({"op":"inspect","prefix":0,"leaf":lo});
     let bv = b.request(req.clone(), deadline)?;
@@ -4860,6 +5078,17 @@ mod tests {
         assert_eq!(
             super::post_check_reserve(&primary, &[false, false, false]),
             Duration::from_millis(100)
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let before_failure = super::sampling_cutoff(deadline, &primary, &[true, true, true]);
+        let after_failure = super::sampling_cutoff(deadline, &primary, &[true, false, true]);
+        assert_eq!(
+            after_failure.duration_since(before_failure),
+            Duration::from_millis(1125)
+        );
+        assert_eq!(
+            deadline.duration_since(after_failure),
+            Duration::from_millis(800)
         );
         let reason = super::checks_budget_reason(true).unwrap();
         assert!(reason.contains("correctness checks consumed the budget"));

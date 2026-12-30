@@ -6,6 +6,11 @@ use std::{
     io::Write,
     process::{Command, Stdio},
 };
+
+#[cfg(target_os = "macos")]
+#[path = "support/timing_trace.rs"]
+mod timing_trace;
+
 fn manifest_value() -> Value {
     json!({"version":1,"language":"js","known_fixes":{"enabled":false},
         "original":{"entry":"f","code":"function f(x) { /* CODE_SENTINEL_91ab */ let y=0; for(let i=0;i<10000;i++) y+=i; return x*x+y; }"},
@@ -451,9 +456,19 @@ fn edited_precise_cache_cannot_crown_a_slower_correct_rewrite() {
         "{} /* changed */",
         m["candidates"][0]["code"].as_str().unwrap()
     ));
-    let mixed = run(dir.path(), &m, "quick", &[]);
+    let mixed = run(dir.path(), &m, "quick", &["--timing-trace"]);
+    assert_eq!(mixed["original_measurements"]["from_cache"], true);
     assert_eq!(mixed["candidates"][0]["measurements"]["from_cache"], false);
     assert_eq!(mixed["decision"]["winner"], "original", "{mixed:#}");
+    assert_confirmation_trace(&mixed, false);
+    let original = timing_trace::actor(&mixed, "primary", None, 0);
+    let rewrite = timing_trace::actor(&mixed, "primary", None, 1);
+    // A retained original still calibrates the uncached rewrite's batch size,
+    // but only the rewrite enters primary measurement after the warmups.
+    for operation in ["prepare", "sample"] {
+        assert_eq!(timing_trace::count(original, operation), 2, "{original}");
+        assert!(timing_trace::count(rewrite, operation) > 2, "{rewrite}");
+    }
     assert_eq!(
         mixed["candidates"][0]["not_selected_reason"],
         "not selected: unconfirmed cached timing"
@@ -471,8 +486,16 @@ fn cached_winner_report_distinguishes_fresh_confirmation() {
         json!("function f(x){let y=0;for(let i=0;i<10000;i++)y+=i;return x*x+y;}");
     let dir = tempfile::tempdir().unwrap();
     let measured = run(dir.path(), &m, "precise", &[]);
-    let hit = run(dir.path(), &m, "quick", &[]);
+    let hit = run(dir.path(), &m, "quick", &["--timing-trace"]);
     assert_eq!(hit["decision"]["winner"], "same", "{hit:#}");
+    assert_confirmation_trace(&hit, true);
+    assert_eq!(hit["original_measurements"]["from_cache"], true);
+    assert_eq!(hit["candidates"][0]["measurements"]["from_cache"], true);
+    for variant in [0, 1] {
+        let primary = timing_trace::actor(&hit, "primary", None, variant);
+        assert_eq!(primary["events"], 2, "{primary}");
+        assert_eq!(timing_trace::count(primary, "check"), 2, "{primary}");
+    }
     assert!(
         hit["execution"]["calibrated_iterations_per_size"][0]
             .as_u64()
@@ -494,6 +517,7 @@ fn cached_winner_report_distinguishes_fresh_confirmation() {
     for entry in fs::read_dir(path).unwrap().flatten() {
         let text = fs::read_to_string(entry.path()).unwrap();
         assert!(!text.contains("cache_confirmation"));
+        assert!(!text.contains("timing_trace"));
     }
     let precise_hit = run(dir.path(), &m, "precise", &["--cache-timings"]);
     assert_eq!(precise_hit["decision"]["winner"], "same", "{precise_hit:#}");
@@ -508,4 +532,28 @@ fn cached_winner_report_distinguishes_fresh_confirmation() {
             >= 8,
         "{precise_hit:#}"
     );
+}
+
+#[cfg(target_os = "macos")]
+fn assert_confirmation_trace(report: &Value, confirmed: bool) {
+    let measurements = &report["candidates"][0]["measurements"];
+    assert_eq!(measurements["cache_confirmation"]["confirmed"], confirmed);
+    assert_eq!(measurements["post_timing_checks_passed"], true, "{report}");
+    assert_eq!(
+        report["original_measurements"]["post_timing_checks_passed"], true,
+        "{report}"
+    );
+    let original = timing_trace::actor(report, "confirmation", Some(1), 0);
+    let rewrite = timing_trace::actor(report, "confirmation", Some(1), 1);
+    let batches = timing_trace::assert_measured_pair(original, rewrite, false);
+    assert_eq!(
+        batches,
+        2 + measurements["cache_confirmation"]["samples"]
+            .as_u64()
+            .unwrap()
+    );
+    let oracle = timing_trace::actor(report, "oracle", Some(1), 0);
+    assert_eq!(timing_trace::count(oracle, "oracle"), batches, "{oracle}");
+    assert_eq!(timing_trace::count(oracle, "check"), 1, "{oracle}");
+    assert_eq!(oracle["events"], 1 + batches, "{oracle}");
 }
