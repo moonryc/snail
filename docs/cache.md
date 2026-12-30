@@ -28,8 +28,9 @@ timings even when versions and lockfiles do not change. Code normalization delib
 whitespace) to avoid changing literal/comment semantics; JSON object order and
 defaults are normalized through the parsed data model. A harmless code formatting
 change can therefore cause a miss. Changing another candidate alone does not
-invalidate an unchanged variant. Repo tooling and all correctness checks are
-rerun regardless of hits.
+invalidate an unchanged variant. TS/JS keys include any `inputs.must_differ` pairs through the typed input
+contract. Repo tooling and all correctness checks (including repeatability and
+any must-differ pairs) rerun regardless of hits.
 
 SQL adds template identity, a hash of explicit server/maintenance identity,
 schema/column/index metadata and the full referenced-table data fingerprint
@@ -63,7 +64,8 @@ boundaries when the estimated next round cannot fit alongside full post-checks;
 in-flight deadline cancellation discards partial rounds. Reports say
 `quick budget reached` and retain only complete rounds. No check is removed to
 fit: incomplete checks retain the original. Bundled examples are regression
-checked against ten seconds of external process wall time.
+checked against ten seconds of external process wall time. The precise-only
+10-minute projection is separate and does not apply to quick mode.
 
 As with any synchronous CLI, blocked stdin, a stalled filesystem, a disconnected
 PostgreSQL server or unbounded OS scheduling delays cannot be made to complete

@@ -231,6 +231,15 @@ limit). Resource failures never qualify a candidate.
 
 ## Equality, timing and reports
 
+During preflight the original is also replayed using a separate prepared
+statement on the same scratch connection. Every replay uses the ordinary
+transaction guards and rollback. This does not add replay calls to the measured
+original's prepared-statement history; other database state, including caches,
+is still shared, and the primary timing oracle still uses the original's
+measured statement. A candidate with byte-identical SQL and the same parameter
+binding is checked and timed normally but cannot win; the report explains why
+in `not_selected_reason`.
+
 Before timing, each array parameter also gets independent correctness-only
 lengths **5, 9, 17, 64, 4093 and 4096**, with non-zero values beyond short prefixes
 and NULL suffixes when the item type is nullable. Nullable arrays are forced

@@ -215,6 +215,14 @@ fn ordered_elements(value: &Object, depth: usize) -> Result<Vec<Object>, Error> 
     }
     Ok(keyed.into_iter().map(|(_, item)| item).collect())
 }
+pub(crate) fn result_hash(value: &Object) -> Result<String, Error> {
+    // Number identities from the returned graph only, not from the arguments.
+    let mut anchors = Anchors::default();
+    let mut encoder = Encoder::new(&mut anchors);
+    encoder.write(b"python-result-v1")?;
+    encoder.node(value, 0)?;
+    Ok(encoder.finish())
+}
 fn arguments(args: &Object, anchors: &mut Anchors) -> Result<String, Error> {
     let mut encoder = Encoder::new(anchors);
     encoder.write(b"python-arguments-v1")?;

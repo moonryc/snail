@@ -1,6 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use serde::Serialize;
 
@@ -21,6 +22,9 @@ pub struct Report<'a> {
     pub exploratory: bool,
     pub quick_budget_reached: bool,
     pub total_wall_ms: f64,
+    pub max_samples_per_size: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_run_estimate: Option<PreRunEstimate>,
     pub decision: Decision,
     pub verdict_basis: Option<&'static str>,
     pub verdict_note: Option<&'static str>,
@@ -39,10 +43,24 @@ pub struct Report<'a> {
     pub postgres: Option<crate::sql::SqlDetails>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct PreRunEstimate {
+    pub setup_ms: f64,
+    pub round_ms: f64,
+    pub min_rounds: usize,
+    pub min_estimated_ms: f64,
+    pub max_rounds: usize,
+    pub estimated_ms: f64,
+    pub limit_ms: u64,
+}
+
 #[derive(Serialize)]
 pub struct CandidateReport<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workload_qualified: Option<bool>,
+    /// A checked (and possibly timed) candidate can still be ineligible to win.
+    #[serde(skip)]
+    pub(crate) selection_ineligible_reason: Option<&'static str>,
     pub id: &'a str,
     pub source: &'a crate::manifest::Source,
     pub parameter_binding: Option<&'static str>,
@@ -300,6 +318,60 @@ impl<'a> Report<'a> {
         Some(format!("snail: {}: {guidance}", self.decision.reason))
     }
 
+    /// Project minimum and maximum primary sampling, before adaptive stopping or the wall cap.
+    pub(crate) fn record_runtime_estimate(&mut self, setup: Duration, round: Duration) -> bool {
+        if !matches!(self.mode, Mode::Precise) {
+            return false;
+        }
+        const LIMIT_MS: u64 = 600_000;
+        let min_rounds = crate::selection::minimum_samples(self.mode);
+        let max_rounds = self.max_samples_per_size;
+        let project = |rounds: usize| setup.saturating_add(round.saturating_mul(rounds as u32));
+        let minimum = project(min_rounds);
+        self.pre_run_estimate = Some(PreRunEstimate {
+            setup_ms: setup.as_secs_f64() * 1000.0,
+            round_ms: round.as_secs_f64() * 1000.0,
+            min_rounds,
+            min_estimated_ms: minimum.as_secs_f64() * 1000.0,
+            max_rounds,
+            estimated_ms: project(max_rounds).as_secs_f64() * 1000.0,
+            limit_ms: LIMIT_MS,
+        });
+        if minimum <= Duration::from_millis(LIMIT_MS) {
+            return false;
+        }
+        let reason = "estimated_runtime_exceeded";
+        self.decision = Decision::original(reason);
+        self.decision.guidance = Some(format!(
+            "estimated minimum sampling plan ({min_rounds} rounds) exceeds 600 s ({:.1} s); use --mode quick, fewer candidates, fewer or smaller sizes, or fewer cases",
+            minimum.as_secs_f64(),
+        ));
+        self.original_measurements.sampling_status = Some(reason.to_owned());
+        self.mark_not_sampled(reason);
+        true
+    }
+
+    pub(crate) fn record_original_not_repeatable(&mut self, case: &str) {
+        let reason = "original_not_repeatable";
+        let guidance = format!(
+            "first differing case {case}; make the original deterministic (seed random data or pass time explicitly)"
+        );
+        self.decision = Decision::original(reason);
+        self.decision.guidance = Some(guidance.clone());
+        self.original_measurements.edge_cases_failed.push(guidance);
+        self.original_measurements.sampling_status = Some(reason.to_owned());
+        self.mark_not_sampled(reason);
+    }
+
+    fn mark_not_sampled(&mut self, reason: &str) {
+        for candidate in &mut self.candidates {
+            if matches!(candidate.status, "not evaluated" | "passed") {
+                candidate.reason = Some(reason.to_owned());
+                candidate.not_selected_reason = candidate.reason.clone();
+            }
+        }
+    }
+
     pub fn budget_reached(parsed: &'a ParsedManifest, mode: Mode, context: &str) -> Self {
         let mut report = Self::step1(parsed, mode);
         report.quick_budget_reached = true;
@@ -319,6 +391,8 @@ impl<'a> Report<'a> {
             exploratory: matches!(mode, Mode::Quick),
             quick_budget_reached: false,
             total_wall_ms: 0.0,
+            max_samples_per_size: crate::selection::maximum_samples(mode),
+            pre_run_estimate: None,
             decision: Decision::original(if parsed.manifest.candidates.is_empty() {
                 "no_candidates"
             } else {
@@ -333,6 +407,7 @@ impl<'a> Report<'a> {
                 .iter()
                 .map(|candidate| CandidateReport {
                     workload_qualified: None,
+                    selection_ineligible_reason: None,
                     id: &candidate.id,
                     source: &candidate.source,
                     parameter_binding: candidate.sql_pack.then_some("pack all original parameters into one array at $1, preserving order and NULL elements"),
@@ -656,6 +731,78 @@ impl Drop for TemporaryReport {
 
 #[cfg(test)]
 mod tests {
+    use super::{Duration, Mode, Report};
+
+    fn estimate_manifest() -> crate::manifest::ParsedManifest {
+        crate::manifest::parse(
+            br#"{
+                "version":1,"language":"js",
+                "original":{"code":"function f(x) { return x; }","entry":"f"},
+                "candidates":[{"id":"copy","code":"function f(x) { return x; }","source":"agent"}],
+                "inputs":{"cases":[{"args":[1]}]}
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn runtime_estimate_refuses_only_above_minimum_plan_limit() {
+        let parsed = estimate_manifest();
+        // Minimum: 40 s setup + 8 * 70 s = 600 s. The full plan is much
+        // longer, but is informational. A 1 ms increase crosses the limit.
+        for (setup_ms, refused) in [(39_999, false), (40_000, false), (40_001, true)] {
+            let mut report = Report::step1(&parsed, Mode::Precise);
+            report.candidates[0].status = "passed";
+            assert_eq!(
+                report.record_runtime_estimate(
+                    Duration::from_millis(setup_ms),
+                    Duration::from_secs(70),
+                ),
+                refused
+            );
+            let estimate = serde_json::to_value(&report.pre_run_estimate).unwrap();
+            assert_eq!(estimate["min_rounds"], 8);
+            assert_eq!(estimate["max_rounds"], 128);
+            assert_eq!(estimate["limit_ms"], 600_000);
+            let check_millis = |field: &str, expected: u64| {
+                assert!((estimate[field].as_f64().unwrap() - expected as f64).abs() < 1e-6);
+            };
+            check_millis("setup_ms", setup_ms);
+            check_millis("round_ms", 70_000);
+            check_millis("min_estimated_ms", setup_ms + 8 * 70_000);
+            check_millis("estimated_ms", setup_ms + 128 * 70_000);
+            if refused {
+                let reason = "estimated_runtime_exceeded";
+                assert_eq!(report.decision.winner, "original");
+                assert_eq!(report.decision.reason, reason);
+                assert_eq!(
+                    report.original_measurements.sampling_status.as_deref(),
+                    Some(reason)
+                );
+                assert_eq!(
+                    report.candidates[0].not_selected_reason.as_deref(),
+                    Some(reason)
+                );
+                let guidance = report.guidance_text().unwrap();
+                assert!(guidance.contains("minimum sampling plan (8 rounds)"));
+                assert!(guidance.contains("fewer candidates"));
+            } else {
+                assert_eq!(report.decision.reason, "evaluation_not_started");
+                assert!(report.guidance_text().is_none());
+                assert!(report.candidates[0].not_selected_reason.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_estimate_leaves_quick_mode_unaffected() {
+        let parsed = estimate_manifest();
+        let mut report = Report::step1(&parsed, Mode::Quick);
+        assert!(!report.record_runtime_estimate(Duration::from_secs(700), Duration::from_secs(70)));
+        assert!(report.pre_run_estimate.is_none());
+        assert_eq!(report.decision.reason, "evaluation_not_started");
+    }
+
     #[test]
     fn native_gain_floor_is_an_optional_local_estimate() {
         use crate::selection::{ConfidenceRange, Timing};

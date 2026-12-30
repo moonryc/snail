@@ -147,6 +147,15 @@ original/inputs/mocks, never the path. Inline-only manifest hashes are unchanged
 - `inputs.cases`: required array (may be empty). Each has required positional
   `args` array and optional/null string `name`. JSON cannot encode NaN, Infinity,
   undefined or Date; use type descriptions for their generated coverage.
+- `inputs.must_differ`: optional array of up to 128 pairs of distinct zero-based
+  indexes into `inputs.cases`, e.g. `[[0,1],[1,2]]`. In TS/JS and Python, both
+  endpoints must return (or resolve) successfully and their canonical returned
+  values must differ in **each** correctness timezone. Differences only in the
+  arguments, mock calls, or return-to-input aliasing do not count. If the original
+  violates a pair, the manifest is invalid (exit 3, no report or stdout). A
+  candidate that violates a pair fails correctness; otherwise the full ordinary
+  comparison still applies. Pairs apply to `inputs.cases`, not named workload
+  sets. PostgreSQL and SQLite reject this field (exit 3).
 - `inputs.generated_sizes`: optional/null, exactly three increasing positive u64
   integers if provided. Defaults to `[10,1000,100000]` at execution. Sizes drive
   generated benchmark inputs and are also checked once outside timing.
@@ -533,9 +542,13 @@ identical literals once per type. Virtual enum export/member names `__proto__`,
 Deciding-size conservative bounds must clear both floors. Width alone neither
 accepts nor rejects a winner: a wide but clearly separated pair can qualify,
 while narrow overlapping intervals cannot. A 5% precision target is only an
-adaptive stopping heuristic/report label. Precise requires 8 fresh samples per
-deciding variant (otherwise `too few samples (N<8)`); quick requires 3 and remains
-exploratory. Bounds that cannot clear the floors report
+adaptive stopping heuristic/report label. Precise requires 8 fresh samples per deciding variant (otherwise
+`too few samples (N<8)`) and stops at a fixed maximum of 128 samples per size;
+quick takes up to 3 and remains exploratory. After calibration, precise can
+stop before measured samples if the minimum 8-round plan is projected to
+exceed 10 minutes. The 128-round worst-case projection is informational. If the
+minimum exceeds the limit, try quick mode, fewer candidates, fewer or smaller
+sizes, or fewer cases. No manifest field changes these caps. See [execution limits](execution.md#three-size-timing-and-selection). Bounds that cannot clear the floors report
 `conservative gain below the floors`. A real budget stop with missing timings
 reports `budget reached`. Smaller-size regression allowances are unchanged.
 Failure logs from CI are retained as artifacts; missing log files make the

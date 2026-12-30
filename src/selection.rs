@@ -44,7 +44,15 @@ impl Decision {
     }
 }
 
-pub(crate) const MAX_PRECISE_ROUNDS: usize = 128;
+const MAX_PRECISE_ROUNDS: usize = 128;
+
+pub(crate) fn maximum_samples(mode: Mode) -> usize {
+    match mode {
+        Mode::Quick => minimum_samples(Mode::Quick),
+        Mode::Precise => MAX_PRECISE_ROUNDS,
+    }
+}
+
 /// Rank and actual fixed-n IID coverage of the shared sign interval.
 /// Adaptive stopping and dependent runtime noise do not acquire this guarantee.
 pub(crate) fn median_interval_parameters(n: usize) -> Option<(usize, f64)> {
@@ -324,6 +332,7 @@ mod tests {
         assert_eq!(median_interval_parameters(3), Some((0, 0.75)));
         assert_eq!(median_interval_parameters(8), Some((0, 0.9921875)));
         assert!(median_interval_parameters(2).is_none());
+        assert!(median_interval_parameters(MAX_PRECISE_ROUNDS + 1).is_none());
         for n in 8..=MAX_PRECISE_ROUNDS {
             let (_, level) = median_interval_parameters(n).unwrap();
             assert!((0.95..1.0).contains(&level));

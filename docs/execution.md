@@ -238,12 +238,39 @@ invocation/thenable-detection/clock overhead.
   complete earlier rounds, discarding a partial round rather than marking its
   unvisited variants failed. Fewer than three samples cannot select a winner.
   Slow stdin/storage/host scheduling prevents a hard real-time CLI guarantee.
+  The precise full-plan estimate does not replace or extend this quick budget.
 - **Precise**: adaptive **8–128** measured rounds, target relative median-interval
   width ≤5%, clear gain bounds, or a wall/sample cap. Order-statistic/sign-test ranges have at least
   **95% fixed-n IID** coverage; the actual level for the chosen rank/count is
   reported, not clipped to 0.95. Fewer than 8 fresh samples cannot win in precise.
   Partial sets at a wall cap retain their actual level. Adaptive stopping and dependent real
   runtimes make these descriptive ranges, **not sequential/significance proofs**.
+  After short checked calibration and before measured rounds, snail projects
+  both the minimum 8-round plan and the maximum 128-round plan using observed
+  wall time and calibrated calls for each size. It includes the oracle, only
+  surviving variants that need fresh samples, setup, and a final-check allowance.
+  Real workload batches include every case. Only an 8-round projection over
+  10 minutes retains the original before measured samples for that input set;
+  the 128-round projection is informational. Existing wall/request limits may
+  stop a run earlier. Cache-only runs skip primary calibration; separately
+  bounded fresh cache confirmation remains required for a winner.
+
+Before sampling, TS/JS, Python and SQLite check the original once in its timed
+worker and replay the same ordered inputs in a fresh, untimed original process.
+Valid `inputs.must_differ` pairs are required on the first complete result,
+before replay. Differences in outcome, arguments, or mock effects (where
+applicable) retain the original as `original_not_repeatable` and identify the
+first differing case. This can detect cross-process variation, including random
+values memoized per process. It does not guarantee purity or detect state that
+starts identically and advances identically in both processes. Timed checks and
+same-worker post-checks still check for drift. All timed workers start with one
+ordinary correctness pass; the untimed original supplies oracle fingerprints
+and original-side diagnostics. Existing Python cross-hash-seed checks are
+separate. PostgreSQL checks repeated executions under its transaction and
+ordering rules, including permitted peer/row reorderings.
+
+An exact executable copy, or a TS/JS copy differing only by recognized inline
+block comments, can pass correctness and have measurements but cannot win.
 
 Selector: largest-size gain **≥10% AND ≥1 µs**, or stricter manifest floors.
 A smaller-size regression disqualifies only if **>5% AND

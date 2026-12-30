@@ -470,8 +470,9 @@ fn unused_method_receiver_is_adapted_without_executing_file_context() {
 fn slow_python_original_reports_baseline_timeout_with_the_configured_limit() {
     let _serial = EXECUTION.lock().unwrap_or_else(|error| error.into_inner());
     let root = tempfile::tempdir().unwrap();
-    // Python shares the sandbox request timeout and its baseline_timeout outcome.
-    let original = "def f(xs):\n    if len(xs) == 1000:\n        n = 0\n        while n < 60000000:\n            n += 1\n    return len(xs)\n";
+    // Force the first largest-size check to reach the per-request cap,
+    // independent of how quickly the host can execute a fixed loop.
+    let original = "def f(xs):\n    if len(xs) == 1000:\n        while True:\n            pass\n    return len(xs)\n";
     let manifest = json!({
         "version":1,"language":"python","python":{"interpreter":interpreter()},
         "original":{"code":original,"entry":"f"},

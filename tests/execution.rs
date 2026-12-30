@@ -332,10 +332,7 @@ fn passed_nonwinner_has_explicit_not_selected_reason_in_report() {
     let reason = report["candidates"][0]["not_selected_reason"]
         .as_str()
         .unwrap();
-    assert!(
-        reason.contains("below the measurable floor") || reason.contains("no measured speedup"),
-        "{reason}"
-    );
+    assert_eq!(reason, "same executable source as original");
     assert_eq!(report["verdict_basis"], "unscaled");
     assert_eq!(report["candidates"][0]["reason"], reason);
 }

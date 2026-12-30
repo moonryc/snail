@@ -68,6 +68,8 @@ pub struct InputSetReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub case_count: Option<usize>,
     pub decision: Decision,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_run_estimate: Option<crate::report::PreRunEstimate>,
     pub original_measurements: Measurements,
     pub candidates: Vec<SetCandidate>,
     pub module_graph_hash: Option<String>,
@@ -101,6 +103,7 @@ impl InputSetReport {
             kind,
             case_count,
             decision: report.decision.clone(),
+            pre_run_estimate: report.pre_run_estimate.clone(),
             original_measurements: report.original_measurements.clone(),
             candidates: report
                 .candidates
@@ -108,6 +111,7 @@ impl InputSetReport {
                 .enumerate()
                 .map(|(index, c)| {
                     let passed = matches!(c.status, "passed" | "winner")
+                        && c.selection_ineligible_reason.is_none()
                         && c.measurements.post_timing_checks_passed
                         && report.original_measurements.post_timing_checks_passed;
                     let qualifies =
@@ -178,6 +182,7 @@ fn activate(base: &ParsedManifest, workload: &Workload) -> Result<ParsedManifest
     let mut parsed = base.clone();
     parsed.active_workload = true;
     parsed.manifest.inputs.cases = workload.cases.clone();
+    parsed.manifest.inputs.must_differ = None;
     parsed.manifest.workload.clear();
     if let Some(pg) = &mut parsed.manifest.postgres {
         // Reuse the ordinary typed case validator before installing the one
@@ -258,6 +263,16 @@ pub fn evaluate_cached<'a>(
         mode,
         &initial_hashes,
     )];
+    let is_preflight_stop = |decision: &Decision| {
+        matches!(
+            decision.reason.as_str(),
+            "original_not_repeatable" | "estimated_runtime_exceeded"
+        )
+    };
+    if is_preflight_stop(&report.decision) {
+        report.input_sets = sets;
+        return Ok(report);
+    }
     let mut same_context = true;
     for (index, workload) in base.manifest.workload.iter().enumerate() {
         let mut active = activate(&base, workload)?;
@@ -285,7 +300,22 @@ pub fn evaluate_cached<'a>(
             same_context &= sets[0].same_context(&captured);
         }
         report.quick_budget_reached |= measured.quick_budget_reached;
+        let stop = is_preflight_stop(&captured.decision);
         sets.push(captured);
+        if stop {
+            report.decision = measured.decision.clone();
+            if let Some(guidance) = &mut report.decision.guidance {
+                *guidance = format!("input set {}: {guidance}", workload.name);
+            }
+            for candidate in &mut report.candidates {
+                if candidate.status == "winner" {
+                    candidate.status = "passed";
+                }
+                candidate.not_selected_reason = Some(report.decision.reason.clone());
+            }
+            report.input_sets = sets;
+            return Ok(report);
+        }
     }
     let evaluations: Vec<_> = report
         .candidates
@@ -302,7 +332,9 @@ pub fn evaluate_cached<'a>(
                 same_context && same_code && sets[1..].iter().all(|s| s.candidates[i].qualified);
             c.workload_qualified = Some(real_qualified);
             if !real_qualified && matches!(c.status, "passed" | "winner") {
-                c.not_selected_reason = Some(if !same_context {
+                c.not_selected_reason = Some(if let Some(reason) = c.selection_ineligible_reason {
+                    reason.to_owned()
+                } else if !same_context {
                     "input context changed between sets".to_owned()
                 } else if !same_code {
                     "candidate code changed between input sets".to_owned()
@@ -409,6 +441,9 @@ mod tests {
         let first = capture(&report);
         assert!(first.candidates[0].qualified);
         assert!(first.same_context(&capture(&report)));
+        report.candidates[0].selection_ineligible_reason = Some("identical to original");
+        assert!(!capture(&report).candidates[0].qualified);
+        assert_eq!(report.candidates[0].status, "passed");
         report.python = Some(serde_json::json!({"runtime":"second"}));
         assert!(!first.same_context(&capture(&report)));
     }

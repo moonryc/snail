@@ -1,5 +1,6 @@
 //! Fail-closed Node/Seatbelt execution. The parent owns clocks, scheduling,
 //! validation, selection, output limits, and process-group termination.
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -451,12 +452,25 @@ impl Worker {
             "check" => {
                 response["checks"].as_array().is_some_and(|xs| {
                     xs.iter().all(|v| {
-                        v.as_object().is_some_and(|m| m.len() == 5)
-                            && matches!(
-                                v["kind"].as_str(),
-                                Some("return" | "resolve" | "throw" | "reject" | "skipped")
-                            )
-                            && v["name"].is_string()
+                        v.as_object().is_some_and(|m| {
+                            ["name", "kind", "hash", "preview", "detail"]
+                                .iter()
+                                .all(|key| m.contains_key(*key))
+                                && match m.get("result_hash") {
+                                    Some(hash) => {
+                                        m.len() == 6
+                                            && valid_hash(hash)
+                                            && matches!(
+                                                v["kind"].as_str(),
+                                                Some("return" | "resolve")
+                                            )
+                                    }
+                                    None => m.len() == 5,
+                                }
+                        }) && matches!(
+                            v["kind"].as_str(),
+                            Some("return" | "resolve" | "throw" | "reject" | "skipped")
+                        ) && v["name"].is_string()
                             && valid_outcome_hash(&v["hash"])
                             && v["preview"]
                                 .as_str()
@@ -1839,6 +1853,119 @@ fn prepare_sqlite(
 #[cfg(target_os = "macos")]
 const SQLITE_BATCH_SIZE: u32 = 16;
 
+// Must-differ compares returned values only. Ordinary checks still compare
+// errors, mocks, argument mutations, and return-to-input aliasing separately.
+fn must_differ_failure(results: &[Value], pairs: &[[usize; 2]]) -> Option<String> {
+    if pairs.is_empty() {
+        return None;
+    }
+    let checks: HashMap<&str, &Value> = results
+        .iter()
+        .filter_map(|v| Some((v["name"].as_str()?, v)))
+        .collect();
+    for zone in ["UTC", "America/New_York"] {
+        for &[left, right] in pairs {
+            let [a, b] = [left, right].map(|i| format!("{zone}:explicit:{i}"));
+            let result_hash = |name: &str| checks.get(name).and_then(|v| v["result_hash"].as_str());
+            match (result_hash(&a), result_hash(&b)) {
+                (Some(a), Some(b)) if a != b => (),
+                (Some(_), Some(_)) => {
+                    return Some(format!("must_differ: {a} and {b} returned equal values"));
+                }
+                _ => {
+                    return Some(format!(
+                        "must_differ: {a} and {b} must both return or resolve successfully"
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn first_non_repeatable_check<'a>(first: &'a [Value], repeated: &'a [Value]) -> Option<&'a str> {
+    let first_difference = first
+        .iter()
+        .zip(repeated)
+        .find(|(a, b)| a["name"] != b["name"] || a["kind"] != b["kind"] || a["hash"] != b["hash"]);
+    let changed = first_difference.map(|(a, _)| a).or_else(|| {
+        first
+            .get(repeated.len())
+            .or_else(|| repeated.get(first.len()))
+    })?;
+    Some(changed["name"].as_str().unwrap_or("unknown case"))
+}
+
+/// Recognize exact source and a deliberately narrow comment-only edit. Use
+/// parser spans, never a textual search over literals/regexes, and do not
+/// erase line breaks or separators that could change JavaScript syntax.
+fn comparable_source<'a>(code: &'a str, language: &str) -> std::borrow::Cow<'a, str> {
+    use oxc_allocator::Allocator;
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+    use std::borrow::Cow;
+
+    if !matches!(language, "js" | "ts") || !code.contains("/*") {
+        return Cow::Borrowed(code);
+    }
+    let allocator = Allocator::default();
+    let source_type = if language == "ts" {
+        SourceType::ts()
+    } else {
+        SourceType::unambiguous()
+    };
+    let parsed = Parser::new(&allocator, code, source_type).parse();
+    if !parsed.errors.is_empty() {
+        return Cow::Borrowed(code);
+    }
+    let mut stripped = String::new();
+    let mut cursor = 0;
+    for comment in &parsed.program.comments {
+        let start = comment.span.start as usize;
+        let end = comment.span.end as usize;
+        if start > cursor
+            && end < code.len()
+            && matches!(code.as_bytes()[start - 1], b' ' | b'\t')
+            && matches!(code.as_bytes()[end], b' ' | b'\t')
+            && code[start..end].starts_with("/*")
+            && !code[start..end].contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+        {
+            stripped.push_str(&code[cursor..start]);
+            cursor = end + 1;
+        }
+    }
+    if cursor == 0 {
+        return Cow::Borrowed(code);
+    }
+    stripped.push_str(&code[cursor..]);
+    Cow::Owned(stripped)
+}
+
+/// Stage wall estimates for one size from the final checked calibration.
+/// A variant can have a valid observation at one size and fail a later size.
+struct RoundProjection {
+    oracle: Duration,
+    calls: usize,
+    variant_wall_us: Vec<Option<f64>>,
+}
+
+fn project_round(points: &[RoundProjection], next_calls: &[usize], sampled: &[bool]) -> Duration {
+    points
+        .iter()
+        .zip(next_calls)
+        .map(|(point, &calls)| {
+            let variants_us: f64 = point
+                .variant_wall_us
+                .iter()
+                .zip(sampled)
+                .filter_map(|(wall_per_call, sampled)| if *sampled { *wall_per_call } else { None })
+                .sum();
+            point.oracle.mul_f64(calls as f64 / point.calls as f64)
+                + Duration::from_secs_f64(variants_us * calls as f64 / 1e6)
+        })
+        .sum()
+}
+
 fn evaluate_with<'a>(
     parsed: &'a mut ParsedManifest,
     mode: Mode,
@@ -1915,8 +2042,10 @@ fn evaluate_with<'a>(
     let mut workers: Vec<Option<Worker>> = Vec::new();
     let original_unresolved = Arc::new(AtomicBool::new(false));
     let original_timed_out = Arc::new(AtomicU8::new(TIMEOUT_NONE));
+    let mut reference_worker = None;
     let mut checks: Vec<Option<Vec<Value>>> = Vec::new();
     let mut primary_check_costs = vec![Duration::ZERO; codes.len()];
+    let must_differ = manifest.inputs.must_differ.as_deref().unwrap_or_default();
     let mut checks_exhausted_budget = false;
     let mut interpreter_startup_exhausted = false;
     for (index, code) in codes.iter().enumerate() {
@@ -1961,6 +2090,7 @@ fn evaluate_with<'a>(
         let c = backend.command(index, code, root, parsed)?;
         let mut startup_elapsed = None;
         let mut checks_started = false;
+        let mut non_repeatable_case = None;
         let evaluated = (|| {
             if Instant::now() >= deadline {
                 return Err("quick budget reached before correctness checks".to_owned());
@@ -2045,6 +2175,18 @@ fn evaluate_with<'a>(
                 details.validation_ms += primary_cost.as_secs_f64() * 1000.0;
             }
             let result = checked?;
+            let values = result["checks"]
+                .as_array()
+                .ok_or("missing correctness results")?;
+            if index == 0
+                && let Some(reason) = must_differ_failure(values, must_differ)
+            {
+                return Ok((
+                    None,
+                    None,
+                    Some(Error::invalid(format!("inputs.{reason} for the original"))),
+                ));
+            }
             if let Some(seed) = backend.second_seed() {
                 let secondary_start = Instant::now();
                 let c = backend
@@ -2115,11 +2257,53 @@ fn evaluate_with<'a>(
                         .then_some("no input scaling: the gain is measured at a single input size")
                 };
             }
-            let values = result["checks"]
-                .as_array()
-                .ok_or("missing correctness results")?
-                .clone();
-            Ok((Some(worker), Some(values), None))
+            if index == 0 && !original_unresolved.load(Ordering::Relaxed) {
+                // Replay in a fresh, untimed original. Keep it for later oracle
+                // and diagnostic requests, never for a sample. Every timed
+                // actor therefore starts with one ordinary correctness pass.
+                let reference_start = Instant::now();
+                let reference_root = root.join("reference");
+                fs::create_dir(&reference_root).map_err(|error| error.to_string())?;
+                let mut command = backend
+                    .command(0, code, &reference_root, parsed)
+                    .map_err(|error| error.to_string())?;
+                command
+                    .current_dir(root)
+                    .env("HOME", root)
+                    .env("TMPDIR", root);
+                let mut reference = backend.spawn(0, command)?;
+                reference.request_cap = request_cap;
+                reference.unresolved_name = Arc::clone(&original_unresolved);
+                reference.timeout_kind = Arc::clone(&original_timed_out);
+                let reference_ready = reference.receive(deadline)?;
+                if reference_ready["ready"] != true {
+                    return Ok((None, None, Some(backend.startup_error(&reference_ready))));
+                }
+                if reference_ready["sqlite"] != ready["sqlite"]
+                    || reference_ready["interpreter_settings"] != ready["interpreter_settings"]
+                {
+                    return Err("original replay runtime settings differ".to_owned());
+                }
+                let reference_startup_cost = reference_start.elapsed();
+                let repeat_start = Instant::now();
+                let repeated = reference.request(json!({"op":"check"}), deadline);
+                checks_exhausted_budget |=
+                    matches!(mode, Mode::Quick) && Instant::now() >= deadline;
+                if let Some(details) = &mut report.execution {
+                    details.startup_ms += reference_startup_cost.as_secs_f64() * 1000.0;
+                    details.validation_ms += repeat_start.elapsed().as_secs_f64() * 1000.0;
+                }
+                let repeated = repeated.map_err(|reason| {
+                    format!("repeatability checks, variant original: {reason}")
+                })?;
+                let repeated = repeated["checks"]
+                    .as_array()
+                    .ok_or("missing repeatability results")?;
+                non_repeatable_case =
+                    first_non_repeatable_check(values, repeated).map(str::to_owned);
+                reference_worker = Some(reference);
+            }
+            Ok((Some(worker), Some(values.clone()), None))
         })();
         if let Some(details) = &mut report.execution {
             details.startup_ms += startup_elapsed
@@ -2154,6 +2338,18 @@ fn evaluate_with<'a>(
                     workers.push(None);
                     checks.push(None);
                     continue;
+                }
+                if index == 0
+                    && let Some(case) = non_repeatable_case
+                {
+                    report.record_original_not_repeatable(&case);
+                    drop(worker);
+                    drop(reference_worker);
+                    if let Some(details) = &mut report.execution {
+                        details.total_wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    report.validate_runtime_sources()?;
+                    return Ok(report);
                 }
                 workers.push(worker);
                 checks.push(values);
@@ -2265,6 +2461,13 @@ fn evaluate_with<'a>(
                 )?)
                 .expect("JSON is UTF-8"),
             ));
+            let pair_failure = must_differ_failure(results, must_differ);
+            if let Some(reason) = &pair_failure {
+                candidate
+                    .measurements
+                    .edge_cases_failed
+                    .push(reason.clone());
+            }
             let mut passed = 0;
             for (i, base) in baseline.iter().enumerate() {
                 if results.get(i) == Some(base) {
@@ -2276,6 +2479,7 @@ fn evaluate_with<'a>(
                         if let Some(actual) = results.get(i) {
                             if base["detail"].is_null() || actual["detail"].is_null() {
                                 diagnose_workers(
+                                    reference_worker.as_mut(),
                                     &mut workers,
                                     index,
                                     base["name"].as_str().unwrap_or("unknown"),
@@ -2302,20 +2506,33 @@ fn evaluate_with<'a>(
                 || results.len() != baseline.len()
             {
                 candidate.status = "failed";
-                candidate.reason = Some(
-                    if baseline.iter().zip(results).any(|(base, actual)| {
-                        base["hash"]["arguments"] != actual["hash"]["arguments"]
-                    }) {
-                        "mutates its arguments differently"
-                    } else {
-                        "output/error/mock-call mismatch (including aliasing)"
-                    }
-                    .to_owned(),
-                );
+                candidate.reason = pair_failure.or_else(|| {
+                    Some(
+                        if baseline.iter().zip(results).any(|(base, actual)| {
+                            base["hash"]["arguments"] != actual["hash"]["arguments"]
+                        }) {
+                            "mutates its arguments differently"
+                        } else {
+                            "output/error/mock-call mismatch (including aliasing)"
+                        }
+                        .to_owned(),
+                    )
+                });
                 workers[index] = None;
             } else {
                 candidate.status = "passed";
             }
+        }
+    }
+    let original_source = comparable_source(
+        codes[0].as_deref().expect("admitted original"),
+        &manifest.language,
+    );
+    for (code, candidate) in codes.iter().skip(1).zip(&mut report.candidates) {
+        if let Ok(code) = code.as_deref()
+            && comparable_source(code, &manifest.language) == original_source
+        {
+            candidate.selection_ineligible_reason = Some("same executable source as original");
         }
     }
     // Reuse the same trusted repo copy/configuration that formatted candidates.
@@ -2359,10 +2576,7 @@ fn evaluate_with<'a>(
     let mut native_samples = parent_samples
         .as_ref()
         .map(|_| vec![vec![Vec::<BatchMeasurement>::new(); size_count]; count]);
-    let max_rounds = match mode {
-        Mode::Quick => 3,
-        Mode::Precise => selection::MAX_PRECISE_ROUNDS,
-    };
+    let max_rounds = selection::maximum_samples(mode);
     let calibration_rounds = if matches!(mode, Mode::Quick) { 3 } else { 28 };
     let mut stopped_by_bounds = false;
     let mut iterations: Vec<usize> = sizes
@@ -2386,66 +2600,8 @@ fn evaluate_with<'a>(
         .iter()
         .enumerate()
         .all(|(i, w)| w.is_none() || cache.hit(i));
-    // Keep reference hashing out of BOTH measured actors. Otherwise only the
-    // original gets an extra encoder/allocator warm-up before every sample.
-    let mut reference_worker = if native_samples.is_some() && !all_cached && !budget_capped {
-        let reference_start = Instant::now();
-        let reference_root = root.join("reference");
-        fs::create_dir(&reference_root)
-            .map_err(|error| Error::internal("create reference directory", error))?;
-        let mut command = backend.command(
-            0,
-            codes[0]
-                .as_deref()
-                .map_err(|error| Error::internal("missing reference declaration", error))?,
-            &reference_root,
-            parsed,
-        )?;
-        // Same runtime environment as both timed actors; only the owned plan
-        // file differs. No function warm-up is added to either timed actor.
-        command
-            .current_dir(root)
-            .env("HOME", root)
-            .env("TMPDIR", root);
-        let mut worker = backend.spawn(0, command).map_err(unavailable)?;
-        worker.request_cap = request_cap;
-        worker.unresolved_name = Arc::clone(&original_unresolved);
-        worker.timeout_kind = Arc::clone(&original_timed_out);
-        let ready = worker.receive(deadline).map_err(unavailable)?;
-        if ready["ready"] != true {
-            return Err(backend.startup_error(&ready));
-        }
-        if backend.sqlite() {
-            if Some(&ready["sqlite"])
-                != report
-                    .sqlite
-                    .as_ref()
-                    .and_then(|identity| identity.get("connection"))
-            {
-                return Err(Error::new(
-                    ExitCode::Unsupported,
-                    "SQLite reference connection settings differ",
-                ));
-            }
-        } else if Some(&ready["interpreter_settings"])
-            != report
-                .python
-                .as_ref()
-                .and_then(|identity| identity.get("interpreter_settings"))
-        {
-            return Err(Error::new(
-                ExitCode::Unsupported,
-                "Python reference interpreter settings differ",
-            ));
-        }
-        if let Some(details) = &mut report.execution {
-            details.startup_ms += reference_start.elapsed().as_secs_f64() * 1000.0;
-        }
-        Some(worker)
-    } else {
-        None
-    };
     let mut sampling_location = String::new();
+    let mut projected_points = Vec::new();
     // A shared count starts at the baseline target; the fastest body's work
     // floor can raise it within the slowest wall and input-memory caps.
     // Warm and measured calls all have fresh arguments and checked outcomes.
@@ -2462,6 +2618,7 @@ fn evaluate_with<'a>(
             break;
         }
         let round_start = Instant::now();
+        let estimate_round = round == 1 && matches!(mode, Mode::Precise);
         let mut stable = true;
         let active: Vec<usize> = (0..count).filter(|i| workers[*i].is_some()).collect();
         if active.is_empty() {
@@ -2475,6 +2632,8 @@ fn evaluate_with<'a>(
             if let Some(batch) = workload_batch {
                 iterations[size_index] = batch.iterations(iterations[size_index]);
             }
+            let size_start = estimate_round.then(Instant::now);
+            let calls = iterations[size_index];
             let mut fastest_us = f64::INFINITY;
             let mut slowest_wall = 0.0_f64;
             sampling_location = format!(
@@ -2484,7 +2643,7 @@ fn evaluate_with<'a>(
             // The soft cutoff stops new work. Finish admitted protocol exchanges
             // within the unchanged hard deadline, avoiding a late reply poisoning
             // the reserved post-timing checks.
-            let oracle = reference_worker.as_mut().or(workers[0].as_mut());
+            let oracle = reference_worker.as_mut();
             let expected = match oracle.ok_or("baseline worker unavailable".to_owned()).and_then(|w| {
                 w.request(json!({"op":"oracle","index":size_index,"batch":round,"count":iterations[size_index]}),deadline)
             }) {
@@ -2499,6 +2658,7 @@ fn evaluate_with<'a>(
                     break 'sampling;
                 }
             };
+            let oracle_wall = size_start.map(|start| start.elapsed());
             let mut observed = vec![None; count];
             for offset in 0..active.len() {
                 let index = active[(round + offset) % active.len()];
@@ -2584,8 +2744,14 @@ fn evaluate_with<'a>(
                                     .and_then(|(_, s)| s.parse::<usize>().ok())
                                     .unwrap_or(0);
                                 let name = format!("timed:{size_index}:{round}:{call}");
-                                let detail = diagnose_workers(&mut workers, index, &name, deadline)
-                                    .unwrap_or_else(|e| format!("$: diagnostic unavailable ({e})"));
+                                let detail = diagnose_workers(
+                                    reference_worker.as_mut(),
+                                    &mut workers,
+                                    index,
+                                    &name,
+                                    deadline,
+                                )
+                                .unwrap_or_else(|e| format!("$: diagnostic unavailable ({e})"));
                                 format!("{reason}; diagnostic rerun: {detail}")
                             } else {
                                 reason
@@ -2610,6 +2776,13 @@ fn evaluate_with<'a>(
                             (t.confidence_us.upper - t.confidence_us.lower) / t.median_us <= 0.05
                         });
                 }
+            }
+            if let Some(oracle) = oracle_wall {
+                projected_points.push(RoundProjection {
+                    oracle,
+                    calls,
+                    variant_wall_us: observed.iter().map(|v| v.map(|m| m.work_wall_us)).collect(),
+                });
             }
             if round >= 2
                 && let (Some(parent), Some(native)) = (&mut parent_samples, &mut native_samples)
@@ -2649,20 +2822,53 @@ fn evaluate_with<'a>(
                 );
             }
         }
-        previous_round = round_start.elapsed();
-        let decided = cache.sampling_decided(
-            &workers.iter().map(Option::is_some).collect::<Vec<_>>(),
-            &samples,
-            &sizes,
-            manifest.thresholds,
-        ) && parent_samples.as_ref().is_none_or(|parent| {
-            cache.sampling_decided(
+        if estimate_round && workers[0].is_some() {
+            let next_calls: Vec<_> = iterations
+                .iter()
+                .map(|&count| workload_batch.map_or(count, |batch| batch.iterations(count)))
+                .collect();
+            let sampled: Vec<_> = workers
+                .iter()
+                .enumerate()
+                .map(|(i, w)| w.is_some() && !cache.hit(i))
+                .collect();
+            let post_checks = post_check_reserve(
+                &primary_check_costs,
                 &workers.iter().map(Option::is_some).collect::<Vec<_>>(),
-                parent,
-                &sizes,
-                manifest.thresholds,
-            )
-        });
+            );
+            if report.record_runtime_estimate(
+                start.elapsed() + post_checks,
+                project_round(&projected_points, &next_calls, &sampled),
+            ) {
+                drop(workers);
+                drop(reference_worker);
+                let details = report.execution.as_mut().unwrap();
+                details.total_wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+                details.calibrated_iterations_per_size = next_calls;
+                report.validate_runtime_sources()?;
+                return Ok(report);
+            }
+        }
+        previous_round = round_start.elapsed();
+        let decided = if round > selection::minimum_samples(mode) {
+            let active: Vec<_> = workers
+                .iter()
+                .enumerate()
+                .map(|(i, worker)| {
+                    worker.is_some()
+                        && (i == 0
+                            || report.candidates[i - 1]
+                                .selection_ineligible_reason
+                                .is_none())
+                })
+                .collect();
+            cache.sampling_decided(&active, &samples, &sizes, manifest.thresholds)
+                && parent_samples.as_ref().is_none_or(|parent| {
+                    cache.sampling_decided(&active, parent, &sizes, manifest.thresholds)
+                })
+        } else {
+            false
+        };
         if round > selection::minimum_samples(mode) && (stable || decided) {
             stopped_by_bounds = decided && !stable;
             break;
@@ -2694,7 +2900,17 @@ fn evaluate_with<'a>(
         .unwrap()
         .calibrated_iterations_per_size = iterations.to_vec();
     // Fresh confirmation precedes SAME-context post-checks and worker teardown.
-    let active = workers.iter().map(Option::is_some).collect::<Vec<_>>();
+    let active: Vec<_> = workers
+        .iter()
+        .enumerate()
+        .map(|(i, worker)| {
+            worker.is_some()
+                && (i == 0
+                    || report.candidates[i - 1]
+                        .selection_ineligible_reason
+                        .is_none())
+        })
+        .collect();
     for index in cache.confirmation_order(&active, &samples, &sizes, manifest.thresholds) {
         if Instant::now() >= sampling_deadline {
             budget_capped = true;
@@ -2703,11 +2919,7 @@ fn evaluate_with<'a>(
         let result = (|| -> Result<crate::report::CacheConfirmation, (usize, String)> {
             let size_index = size_count - 1;
             let mut fresh = [Vec::new(), Vec::new()];
-            let rounds = 2 + if matches!(mode, Mode::Quick) {
-                3
-            } else {
-                selection::MAX_PRECISE_ROUNDS
-            };
+            let rounds = 2 + selection::maximum_samples(mode);
             let planned_rounds = 2 + if matches!(mode, Mode::Quick) { 3 } else { 28 };
             let mut previous_pair = Duration::ZERO;
             let mut confirmation_budget = false;
@@ -2720,10 +2932,11 @@ fn evaluate_with<'a>(
                     break;
                 }
                 let pair_start = Instant::now();
-                let batch = 100_000 + index * (selection::MAX_PRECISE_ROUNDS + 2) + round;
+                let batch =
+                    100_000 + index * (selection::maximum_samples(Mode::Precise) + 2) + round;
                 let mut pair_times = [0.0_f64; 2];
                 let mut slowest_wall = 0.0_f64;
-                let expected=workers[0].as_mut().unwrap().request(json!({"op":"oracle","index":size_index,"batch":batch,"count":iterations[size_index]}),deadline).map_err(|e|(0,e))?["hashes"].as_array().unwrap().clone();
+                let expected=reference_worker.as_mut().ok_or((0, "baseline oracle unavailable".into()))?.request(json!({"op":"oracle","index":size_index,"batch":batch,"count":iterations[size_index]}),deadline).map_err(|e|(0,e))?["hashes"].as_array().unwrap().clone();
                 let order = if round % 2 == 0 {
                     [0, index]
                 } else {
@@ -2853,6 +3066,7 @@ fn evaluate_with<'a>(
                                 .is_some_and(|v| v["detail"].is_null()))
                     {
                         diagnose_workers(
+                            reference_worker.as_mut(),
                             &mut workers,
                             index,
                             baseline[i]["name"].as_str().unwrap_or("unknown"),
@@ -3057,7 +3271,8 @@ fn evaluate_with<'a>(
             id: candidate.id.to_owned(),
             passed: candidate.status == "passed"
                 && candidate.measurements.post_timing_checks_passed
-                && parent_passed,
+                && parent_passed
+                && candidate.selection_ineligible_reason.is_none(),
             timings: candidate.measurements.timings_per_size.clone(),
         });
     }
@@ -3112,41 +3327,45 @@ fn evaluate_with<'a>(
             candidate.status = "winner";
             candidate.reason = Some(report.decision.reason.clone());
         } else {
-            candidate.not_selected_reason = candidate.reason.clone().or_else(|| {
-                if budget_capped
-                    && (evaluation.timings.len() != size_count
-                        || report.original_measurements.timings_per_size.len() != size_count)
-                {
-                    return Some("budget reached".into());
-                }
-                if !cache.permits_selection(offset + 1, &candidate.measurements)
-                    && selection::select(
+            candidate.not_selected_reason = candidate
+                .reason
+                .clone()
+                .or_else(|| candidate.selection_ineligible_reason.map(str::to_owned))
+                .or_else(|| {
+                    if budget_capped
+                        && (evaluation.timings.len() != size_count
+                            || report.original_measurements.timings_per_size.len() != size_count)
+                    {
+                        return Some("budget reached".into());
+                    }
+                    if !cache.permits_selection(offset + 1, &candidate.measurements)
+                        && selection::select(
+                            &report.original_measurements.timings_per_size,
+                            std::slice::from_ref(evaluation),
+                            parsed.manifest.thresholds,
+                            mode,
+                        )
+                        .winner
+                            == evaluation.id
+                    {
+                        return Some("not selected: unconfirmed cached timing".into());
+                    }
+                    if report
+                        .decision
+                        .reason
+                        .starts_with("baseline_timing_incomplete")
+                        || report.decision.reason == BASELINE_TIMEOUT
+                    {
+                        return Some(report.decision.reason.clone());
+                    }
+                    selection::not_selected_reason(
                         &report.original_measurements.timings_per_size,
-                        std::slice::from_ref(evaluation),
+                        evaluation,
                         parsed.manifest.thresholds,
+                        &report.decision,
                         mode,
                     )
-                    .winner
-                        == evaluation.id
-                {
-                    return Some("not selected: unconfirmed cached timing".into());
-                }
-                if report
-                    .decision
-                    .reason
-                    .starts_with("baseline_timing_incomplete")
-                    || report.decision.reason == BASELINE_TIMEOUT
-                {
-                    return Some(report.decision.reason.clone());
-                }
-                selection::not_selected_reason(
-                    &report.original_measurements.timings_per_size,
-                    evaluation,
-                    parsed.manifest.thresholds,
-                    &report.decision,
-                    mode,
-                )
-            });
+                });
             candidate.reason = candidate.not_selected_reason.clone(); // Keep existing report consumers working.
         }
     }
@@ -3193,14 +3412,14 @@ fn variant_name(parsed: &ParsedManifest, index: usize) -> &str {
     }
 }
 fn diagnose_workers(
+    reference: Option<&mut Worker>,
     workers: &mut [Option<Worker>],
     index: usize,
     name: &str,
     deadline: Instant,
 ) -> Result<String, String> {
-    let (base, others) = workers.split_at_mut(index);
-    let b = base[0].as_mut().ok_or("baseline unavailable")?;
-    let a = others[0].as_mut().ok_or("candidate unavailable")?;
+    let b = reference.ok_or("baseline oracle unavailable")?;
+    let a = workers[index].as_mut().ok_or("candidate unavailable")?;
     let bl = b.request(json!({"op":"diagnose","name":name}), deadline)?["length"]
         .as_u64()
         .ok_or("invalid diagnostic length")?;
@@ -4827,6 +5046,49 @@ mod tests {
         );
         assert!(diagnostics("prettier", Some(1), "formatting").is_ok());
     }
+    #[test]
+    fn projected_round_counts_only_the_oracle_and_surviving_uncached_batches() {
+        // baseline (cache hit), healthy candidate, candidate failing on the
+        // second size: the earlier slow observation must not be extrapolated.
+        let points = [
+            RoundProjection {
+                oracle: Duration::from_millis(4),
+                calls: 2,
+                variant_wall_us: vec![Some(60_000.0), Some(3_000.0), Some(1_000_000.0)],
+            },
+            RoundProjection {
+                oracle: Duration::from_millis(5),
+                calls: 1,
+                variant_wall_us: vec![Some(60_000.0), Some(7_000.0), None],
+            },
+        ];
+        assert_eq!(
+            project_round(&points, &[4, 2], &[false, true, false]),
+            Duration::from_millis(44)
+        );
+        assert_eq!(
+            project_round(&points, &[4, 2], &[true, true, false]),
+            Duration::from_millis(404)
+        );
+    }
+
+    #[test]
+    fn comment_only_guard_does_not_erase_output_literals_or_line_terminators() {
+        let code = "function f(){ return /a /*x*\\/ b/.source; }";
+        assert_eq!(comparable_source(code, "js"), code);
+        for sensitive in [
+            "function f(){ return 'a /*x*/ b'; }",
+            "function f(){ return /*x\n*/ 1; }",
+            "function f(){ return a/**/+b; }",
+        ] {
+            assert_eq!(comparable_source(sensitive, "js"), sensitive);
+        }
+        assert_eq!(
+            comparable_source("function f(){ return 1; /*x*/ }", "js"),
+            "function f(){ return 1; }"
+        );
+    }
+
     #[test]
     fn calibration_targets_time_with_memory_and_wall_caps() {
         assert_eq!(calibrate_iterations(1000.0, 1500.0, 10, 60_000.0), 20);
