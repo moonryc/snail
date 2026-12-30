@@ -7,6 +7,13 @@ use std::time::Instant;
 use postgres::{Client, NoTls};
 use serde_json::{Value, json};
 
+#[path = "support/cached_timing.rs"]
+mod cached_timing;
+
+// The real-server suite checks that no scratch database remains on the server.
+// Keep that assertion isolated from the separately runnable cache proof.
+static PG_FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn manifest(template: &str, original: &str, candidates: &[(&str, &str)]) -> Value {
     json!({"version":1,"language":"sql","original":{"code":original},
         "candidates":candidates.iter().map(|(id,code)|json!({"id":id,"code":code,"source":"agent"})).collect::<Vec<_>>(),
@@ -217,6 +224,8 @@ fn postgres_primary_statement_history(url: &str, template: &str) {
     let report = traced_run(url, &m, work.path(), &["--no-cache"]);
     let base = actor(&report, "primary", None, 0);
     let same = actor(&report, "primary", None, 1);
+    checks_passed(&report);
+    assert_eq!(report["decision"]["winner"], "original", "{report:#}");
     statements_agree(base, same);
     assert_eq!(base["operations"]["preflight"], 17);
     assert_eq!(base["operations"]["postcheck"], 17);
@@ -316,9 +325,12 @@ fn postgres_cached_pair_statement_histories(url: &str, template: &str) {
         let rewrite = actor(&report, "confirmation", Some(i), i);
         statements_agree(base, rewrite);
         let operations = &base["operations"];
-        let count = report["postgres"]["calibrated_iterations_per_size"][2]
-            .as_u64()
-            .unwrap();
+        let count: u64 = report["postgres"]["calibrated_iterations_per_size"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|iterations| iterations.as_u64().unwrap())
+            .sum();
         let c = &report["candidates"][i - 1]["measurements"]["cache_confirmation"];
         let fresh_samples = c["samples"].as_u64().unwrap();
         assert!(fresh_samples >= 8 && c["confirmed"] == true, "{report:#}");
@@ -376,6 +388,50 @@ fn postgres_mixed_workload_projection(url: &str, template: &str) {
 }
 
 #[test]
+fn inflated_original_cache_nominates_equal_postgres_but_fresh_pairs_reject_it() {
+    let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
+        eprintln!(
+            "SKIP PostgreSQL cache proof: set SNAIL_TEST_PG_URL to a disposable server (CI runs it)"
+        );
+        return;
+    };
+    let _serial = PG_FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let template = Template {
+        url: url.clone(),
+        name: format!("snail_tpl_cache_aa_{}", std::process::id()),
+    };
+    let out = refresh(
+        &url,
+        &template.name,
+        "CREATE TABLE entries (n int) WITH (autovacuum_enabled=false); INSERT INTO entries SELECT generate_series(1,20000)",
+    );
+    assert!(out.status.success(), "{out:?}");
+    // A table alias rename preserves the plan and results but uses different
+    // source text, rather than an identical-query veto.
+    let m = manifest(
+        &template.name,
+        "SELECT sum(a.n) FROM entries AS a WHERE a.n > $1",
+        &[("rename", "SELECT sum(b.n) FROM entries AS b WHERE b.n > $1")],
+    );
+    let work = tempfile::tempdir().unwrap();
+    let seed = traced_run(&url, &m, work.path(), &[]);
+    assert_eq!(seed["decision"]["winner"], "original", "{seed:#}");
+    cached_timing::inflate_original(work.path(), &seed, &[10, 30, 60]);
+    let report = traced_run(&url, &m, work.path(), &["--cache-timings"]);
+    cached_timing::rejected_fresh_finalist(&report, &[10, 30, 60]);
+    checks_passed(&report);
+    let original = actor(&report, "confirmation", Some(1), 0);
+    let rewrite = actor(&report, "confirmation", Some(1), 1);
+    statements_agree(original, rewrite);
+    for operation in ["prime", "warmup", "confirm", "pair_postcheck"] {
+        assert!(
+            original["operations"][operation].as_u64().unwrap() > 0,
+            "{original:#}"
+        );
+    }
+}
+
+#[test]
 fn real_postgres_contract() {
     let Ok(url) = std::env::var("SNAIL_TEST_PG_URL") else {
         eprintln!(
@@ -383,6 +439,7 @@ fn real_postgres_contract() {
         );
         return;
     };
+    let _serial = PG_FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     eprintln!("PostgreSQL tests: caller-supplied disposable server; TZ=UTC; URL redacted");
     let start = Instant::now();
     let mut admin = Client::connect(&url, NoTls).unwrap();

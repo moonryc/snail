@@ -1955,7 +1955,7 @@ fn hash_rows(rows: &mut [Vec<Option<Vec<u8>>>], ordered: bool) -> [u8; 32] {
     }
     hash.finalize().into()
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Fingerprint {
     columns: Vec<(String, u32, i32)>,
     digest: [u8; 32],
@@ -2690,6 +2690,19 @@ fn projected_primary_round(walls: &[PrimaryBatchWall], active: &[bool]) -> Durat
     })
 }
 
+fn describe_primary_projection(
+    report: &mut Report<'_>,
+    elapsed_setup: Duration,
+    postcheck_wall: Duration,
+    round: Duration,
+) {
+    // Informational only: setup plus a complete lap fits within PG's 60 s
+    // wall cap. Even pricing eight full laps cannot hit the generic 600 s
+    // refusal. (The postcheck allowance is itself at most one setup.) The
+    // sampling deadline, not a second measurement lap, governs PG sampling.
+    report.describe_runtime_estimate(elapsed_setup.saturating_add(postcheck_wall), round);
+}
+
 enum BatchFailure {
     Budget,
     Execution(String),
@@ -2705,6 +2718,65 @@ struct CheckedBatch {
 impl CheckedBatch {
     fn coordinates(&self, call: usize) -> [u64; 3] {
         [self.scale as u64, self.ordinal, call as u64]
+    }
+}
+
+// Keep at most one small result per input set, and never run
+// the diagnostic until all competing measurements and mandatory checks finish.
+struct DeferredMismatch {
+    index: usize,
+    phase: &'static str,
+    coordinates: [u64; 3],
+    expected: Fingerprint,
+    actual: Box<Output>,
+}
+
+fn small_diagnostic_output(output: &Output) -> bool {
+    // Detail normalization may sort and clone wire rows. Give that optional
+    // CPU work its own tighter bounds too, not the normal result limits.
+    if output.rows.len() > 512 || output.columns.len() > 64 {
+        return false;
+    }
+    let mut bytes = 0;
+    for cell in output.rows.iter().flatten().flatten() {
+        bytes += cell.len();
+        if bytes > 256 * 1024 {
+            return false;
+        }
+    }
+    true
+}
+
+fn mismatch_diagnostic_deadline(now: Instant, evaluation_deadline: Instant) -> Option<Instant> {
+    const DIAGNOSTIC_BUDGET: Duration = Duration::from_millis(100);
+    // Don't use the last part of a deadline that may be shared with later
+    // workload sets. The extra reserve is not part of the diagnostic's budget.
+    (evaluation_deadline.saturating_duration_since(now) >= DIAGNOSTIC_BUDGET * 2)
+        .then(|| now + DIAGNOSTIC_BUDGET)
+}
+
+fn batch_failure_reason(
+    error: BatchFailure,
+    batch: &CheckedBatch,
+    index: usize,
+    phase: &'static str,
+    deferred: &mut Option<DeferredMismatch>,
+) -> String {
+    match error {
+        BatchFailure::Execution(reason) => reason,
+        BatchFailure::Mismatch(call, actual) => {
+            if deferred.is_none() && small_diagnostic_output(&actual) {
+                *deferred = Some(DeferredMismatch {
+                    index,
+                    phase,
+                    coordinates: batch.coordinates(call),
+                    expected: batch.expected[call].clone(),
+                    actual,
+                });
+            }
+            format!("{phase} output mismatch")
+        }
+        BatchFailure::Budget => unreachable!(),
     }
 }
 
@@ -2833,46 +2905,41 @@ impl TimingCalls<'_> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn mismatch_detail(
         &self,
         client: &mut Client,
-        diagnostic: &mut Option<Prepared>,
         original: (&str, &[Type]),
-        batch: &CheckedBatch,
-        call: usize,
-        actual: &Output,
-        limits: (Instant, Instant),
-        phase: &'static str,
-    ) -> String {
-        let detail = (|| -> SqlResult<String> {
-            if Instant::now() >= limits.0 {
-                return Err("sampling budget reached".into());
-            }
-            if diagnostic.is_none() {
-                *diagnostic = Some(prepare_timing_statement(
-                    client,
-                    original.0,
-                    original.1,
-                    false,
-                    limits.0,
-                    ("diagnostic", None, 0),
-                )?);
-            }
-            let (base, _) = self.call(
-                client,
-                diagnostic.as_ref().unwrap(),
-                &batch.args[call],
-                limits.1,
-                (phase, &batch.coordinates(call)),
-            )?;
-            if base.fingerprint(self.ordering) != batch.expected[call] {
-                return Err("diagnostic original differed from the timed oracle".into());
-            }
-            Ok(output_difference(&base, actual, self.ordering))
-        })()
-        .unwrap_or_else(|e| format!("$: diagnostic unavailable: {e}"));
-        format!("{phase} output mismatch; diagnostic rerun: {detail}")
+        mismatch: &DeferredMismatch,
+        deadline: Instant,
+    ) -> SqlResult<String> {
+        let _budget = BudgetCancel::new(client, Some(deadline));
+        let [scale, ordinal, call] = mismatch.coordinates;
+        let args = batch_args(self.pg, scale as usize, ordinal, call as usize, self.seed)?;
+        let diagnostic = prepare_timing_statement(
+            client,
+            original.0,
+            original.1,
+            false,
+            deadline,
+            ("diagnostic", None, 0),
+        )?;
+        let (base, _) = self.call(
+            client,
+            &diagnostic,
+            &args,
+            deadline,
+            (mismatch.phase, &mismatch.coordinates),
+        )?;
+        if !small_diagnostic_output(&base) {
+            return Err("diagnostic result too large".into());
+        }
+        if base.fingerprint(self.ordering) != mismatch.expected {
+            return Err("diagnostic original differed from the timed oracle".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("diagnostic budget reached".into());
+        }
+        Ok(output_difference(&base, &mismatch.actual, self.ordering))
     }
 }
 
@@ -3184,7 +3251,7 @@ fn evaluate_queries(
     let mut iterations = vec![initial_count; pg.scales.len()];
     let mut samples = vec![vec![Vec::new(); pg.scales.len()]; codes.len()];
     let mut batch_ordinal = 1u64;
-    let mut diagnostic = None;
+    let mut deferred_mismatch = None;
     let mut capped = false;
     let all_cached = |active: &[bool]| active.iter().enumerate().all(|(i, a)| !*a || cache.hit(i));
     let sizes = pg.scales.iter().map(|s| s.size).collect::<Vec<_>>();
@@ -3287,20 +3354,13 @@ fn evaluate_queries(
                     fail_variant(
                         report,
                         i,
-                        match error {
-                            BatchFailure::Execution(reason) => reason,
-                            BatchFailure::Mismatch(call, actual) => calls.mismatch_detail(
-                                client,
-                                &mut diagnostic,
-                                (codes[0], &types),
-                                &batch,
-                                call,
-                                &actual,
-                                (sampling_cutoff(&active), deadline),
-                                "calibration",
-                            ),
-                            BatchFailure::Budget => unreachable!(),
-                        },
+                        batch_failure_reason(
+                            error,
+                            &batch,
+                            i,
+                            "calibration",
+                            &mut deferred_mismatch,
+                        ),
                     );
                     if i == 0 {
                         report.decision =
@@ -3340,14 +3400,8 @@ fn evaluate_queries(
     let mut stopped_by_bounds = false;
     let mut previous_round = Duration::from_millis(50);
     let projection_setup = start.elapsed();
-    let mut first_projection = None::<Vec<PrimaryBatchWall>>;
-    let mut next_round_is_projection = matches!(mode, Mode::Precise);
-    let rounds = selection::maximum_samples(mode);
-    // Up to two extra discarded laps if the first checked projection exceeds
-    // the limit. The fixed minimum and maximum count only retained samples.
-    let mut retained_rounds = 0;
-    for round in 0..rounds.saturating_add(2) {
-        if capped || all_cached(&active) || retained_rounds == rounds {
+    for round in 0..selection::maximum_samples(mode) {
+        if capped || all_cached(&active) {
             break;
         }
         let Some(oracle) = &oracle else {
@@ -3360,11 +3414,7 @@ fn evaluate_queries(
             capped = true;
             break;
         }
-        let phase = if first_projection.is_some() {
-            "projection"
-        } else {
-            "sample"
-        };
+        let phase = "sample";
         let mut round_samples = vec![vec![0.; pg.scales.len()]; codes.len()];
         let mut walls = Vec::with_capacity(pg.scales.len());
         'scales: for (scale, count) in iterations.iter().enumerate() {
@@ -3424,20 +3474,7 @@ fn evaluate_queries(
                         fail_variant(
                             report,
                             i,
-                            match error {
-                                BatchFailure::Execution(reason) => reason,
-                                BatchFailure::Mismatch(call, actual) => calls.mismatch_detail(
-                                    client,
-                                    &mut diagnostic,
-                                    (codes[0], &types),
-                                    &batch,
-                                    call,
-                                    &actual,
-                                    (sampling_cutoff(&active), deadline),
-                                    "timed",
-                                ),
-                                BatchFailure::Budget => unreachable!(),
-                            },
+                            batch_failure_reason(error, &batch, i, "timed", &mut deferred_mismatch),
                         );
                         if i == 0 {
                             break 'scales;
@@ -3451,24 +3488,13 @@ fn evaluate_queries(
             break;
         }
         previous_round = projected_primary_round(&walls, &active);
-        if next_round_is_projection {
-            let setup =
-                projection_setup.saturating_add(surviving_check_wall(&check_walls, &active));
-            if let Some(first) = first_projection.take() {
-                // A transient or late-failing variant cannot force refusal.
-                let shorter = previous_round.min(projected_primary_round(&first, &active));
-                if report.record_runtime_estimate(setup, shorter) {
-                    return Ok(());
-                }
-                next_round_is_projection = false;
-                continue;
-            }
-            if report.runtime_estimate_exceeds_limit(setup, previous_round) {
-                first_projection = Some(walls);
-                continue;
-            }
-            report.record_runtime_estimate(setup, previous_round);
-            next_round_is_projection = false;
+        if round == 0 && matches!(mode, Mode::Precise) {
+            describe_primary_projection(
+                report,
+                projection_setup,
+                surviving_check_wall(&check_walls, &active),
+                previous_round,
+            );
         }
         for i in 0..codes.len() {
             if active[i] && !cache.hit(i) {
@@ -3477,8 +3503,7 @@ fn evaluate_queries(
                 }
             }
         }
-        retained_rounds += 1;
-        if matches!(mode, Mode::Precise) && retained_rounds >= selection::minimum_samples(mode) {
+        if matches!(mode, Mode::Precise) && round + 1 >= selection::minimum_samples(mode) {
             let stable = samples.iter().enumerate().all(|(i, sizes)| {
                 !active[i]
                     || cache.hit(i)
@@ -3535,78 +3560,85 @@ fn evaluate_queries(
             let pair_check_wall = check_walls[0].saturating_add(check_walls[index]);
             let measure_deadline =
                 sql_sampling_deadline(pair_deadline, start, pair_check_wall, Duration::ZERO);
-            let scale = pg.scales.len() - 1;
-            let count = iterations[scale];
-            let mut fresh = [Vec::new(), Vec::new()];
-            let mut previous_pair = Duration::ZERO;
+            let largest = sizes.len() - 1;
+            let mut fresh = [vec![Vec::new(); sizes.len()], vec![Vec::new(); sizes.len()]];
+            let mut previous_pair_round = Duration::ZERO;
             let mut confirmation_budget = false;
             const WARMUP_BATCHES: usize = 2;
             'pairs: for round in 0..(WARMUP_BATCHES + selection::maximum_samples(mode)) {
                 if measure_deadline.saturating_duration_since(Instant::now())
-                    < previous_pair.mul_f64(1.4)
+                    < previous_pair_round.mul_f64(1.4)
                 {
                     confirmation_budget = true;
                     break;
                 }
-                let batch_start = Instant::now();
+                let round_start = Instant::now();
                 let phase = if round < WARMUP_BATCHES {
                     "warmup"
                 } else {
                     "confirm"
                 };
-                let batch = match calls.checked_batch(
-                    client,
-                    oracle,
-                    scale,
-                    batch_ordinal,
-                    count,
-                    phase,
-                    measure_deadline,
-                    pair_deadline,
-                ) {
-                    Ok(batch) => batch,
-                    Err(BatchFailure::Budget) => {
-                        confirmation_budget = true;
-                        break;
-                    }
-                    Err(BatchFailure::Execution(reason)) => return Err((0, reason)),
-                    Err(BatchFailure::Mismatch(..)) => unreachable!(),
-                };
-                batch_ordinal += 1;
-                let mut times = [0.; 2];
-                for position in [round % 2, (round + 1) % 2] {
-                    let i = if position == 0 { 0 } else { index };
-                    times[position] = match calls.measure_batch(
+                let mut round_times = Vec::with_capacity(sizes.len());
+                for (scale, &count) in iterations.iter().enumerate() {
+                    let batch = match calls.checked_batch(
                         client,
-                        pair[position],
-                        &batch,
+                        oracle,
+                        scale,
+                        batch_ordinal,
+                        count,
                         phase,
                         measure_deadline,
                         pair_deadline,
-                        &mut measurements(report, i).timed_calls_checked,
                     ) {
-                        Ok(time) => time,
+                        Ok(batch) => batch,
                         Err(BatchFailure::Budget) => {
                             confirmation_budget = true;
                             break 'pairs;
                         }
-                        Err(BatchFailure::Execution(reason)) => return Err((i, reason)),
-                        Err(BatchFailure::Mismatch(..)) => {
-                            return Err((
-                                i,
-                                format!("cache confirmation: {phase} output mismatch"),
-                            ));
-                        }
+                        Err(BatchFailure::Execution(reason)) => return Err((0, reason)),
+                        Err(BatchFailure::Mismatch(..)) => unreachable!(),
                     };
+                    batch_ordinal += 1;
+                    let mut times = [0.; 2];
+                    for position in [round % 2, (round + 1) % 2] {
+                        let i = if position == 0 { 0 } else { index };
+                        times[position] = match calls.measure_batch(
+                            client,
+                            pair[position],
+                            &batch,
+                            phase,
+                            measure_deadline,
+                            pair_deadline,
+                            &mut measurements(report, i).timed_calls_checked,
+                        ) {
+                            Ok(time) => time,
+                            Err(BatchFailure::Budget) => {
+                                confirmation_budget = true;
+                                break 'pairs;
+                            }
+                            Err(BatchFailure::Execution(reason)) => return Err((i, reason)),
+                            Err(BatchFailure::Mismatch(..)) => {
+                                return Err((
+                                    i,
+                                    format!("cache confirmation: {phase} output mismatch"),
+                                ));
+                            }
+                        };
+                    }
+                    round_times.push(times);
                 }
-                previous_pair = batch_start.elapsed();
+                previous_pair_round = round_start.elapsed();
                 if round >= WARMUP_BATCHES {
-                    fresh[0].push(times[0]);
-                    fresh[1].push(times[1]);
+                    // Do not retain partial rounds: each size needs the same
+                    // fresh pair count, including the sizes used by the guard.
+                    for (scale, [base, candidate]) in round_times.into_iter().enumerate() {
+                        fresh[0][scale].push(base);
+                        fresh[1][scale].push(candidate);
+                    }
                 }
-                if fresh[0].len() >= selection::minimum_samples(mode)
-                    && sql_timing(sizes[scale], &fresh[0])
-                        .zip(sql_timing(sizes[scale], &fresh[1]))
+                if fresh[0][largest].len() >= selection::minimum_samples(mode)
+                    && sql_timing(sizes[largest], &fresh[0][largest])
+                        .zip(sql_timing(sizes[largest], &fresh[1][largest]))
                         .is_some_and(|(b, c)| {
                             selection::bounds_decided(&b, &c, parsed.manifest.thresholds, mode)
                         })
@@ -3623,13 +3655,13 @@ fn evaluate_queries(
                 index,
             )?;
             let mut confirmation = crate::report::CacheConfirmation::measured(
-                sizes[scale],
+                &sizes,
                 &fresh[0],
                 &fresh[1],
                 parsed.manifest.thresholds,
                 mode,
             );
-            if confirmation_budget && !confirmation.confirmed {
+            if confirmation_budget && confirmation.samples < selection::minimum_samples(mode) {
                 confirmation.reason = Some("budget reached".into());
             }
             Ok((confirmation, confirmation_budget))
@@ -3736,41 +3768,6 @@ fn evaluate_queries(
     if report.candidates.is_empty() && active[0] {
         report.decision = selection::Decision::original("no_candidates");
     }
-    for (offset, (c, e)) in report.candidates.iter_mut().zip(&evaluations).enumerate() {
-        c.not_selected_reason = c.reason.clone().or_else(|| {
-            if let Some(reason) = c.selection_ineligible_reason {
-                return Some(reason.into());
-            }
-            if capped
-                && (e.timings.len() != pg.scales.len()
-                    || report.original_measurements.timings_per_size.len() != pg.scales.len())
-            {
-                return Some("budget reached".into());
-            }
-            if !cache.permits_selection(offset + 1, &c.measurements)
-                && selection::select(
-                    &report.original_measurements.timings_per_size,
-                    std::slice::from_ref(e),
-                    parsed.manifest.thresholds,
-                    mode,
-                )
-                .winner
-                    == e.id
-            {
-                return Some("not selected: unconfirmed cached timing".into());
-            }
-            selection::not_selected_reason(
-                &report.original_measurements.timings_per_size,
-                e,
-                parsed.manifest.thresholds,
-                &report.decision,
-                mode,
-            )
-        });
-        if c.id == report.decision.winner {
-            c.status = "winner";
-        }
-    }
     if active[0]
         && deadline.saturating_duration_since(Instant::now())
             > Duration::from_millis(pg.statement_timeout_ms * 2 + 100)
@@ -3793,6 +3790,62 @@ fn evaluate_queries(
             winner > 0 && parsed.manifest.candidates[winner - 1].sql_pack,
         )
         .unwrap_or_else(|e| vec![format!("EXPLAIN failed: {e}")]);
+    }
+    // Named input sets share a wall deadline, including with the generated
+    // set. Do not spend any of that budget on optional diagnostic queries.
+    if !parsed.active_workload
+        && parsed.manifest.workload.is_empty()
+        && let Some(mismatch) = deferred_mismatch
+        && let Some(diagnostic_deadline) = mismatch_diagnostic_deadline(Instant::now(), deadline)
+    {
+        let detail = calls
+            .mismatch_detail(client, (codes[0], &types), &mismatch, diagnostic_deadline)
+            .unwrap_or_else(|e| format!("$: diagnostic unavailable: {e}"));
+        let reason = format!(
+            "{} output mismatch; diagnostic rerun: {detail}",
+            mismatch.phase
+        );
+        let index = mismatch.index;
+        if let Some(failure) = measurements(report, index).edge_cases_failed.last_mut() {
+            *failure = reason.clone();
+        }
+        if index > 0 {
+            report.candidates[index - 1].reason = Some(reason);
+        }
+    }
+    for (offset, (c, e)) in report.candidates.iter_mut().zip(&evaluations).enumerate() {
+        c.not_selected_reason = c.reason.clone().or_else(|| {
+            if let Some(reason) = c.selection_ineligible_reason {
+                return Some(reason.into());
+            }
+            if capped
+                && (e.timings.len() != pg.scales.len()
+                    || report.original_measurements.timings_per_size.len() != pg.scales.len())
+            {
+                return Some("budget reached".into());
+            }
+            cache
+                .cached_not_selected_reason(
+                    offset + 1,
+                    &c.measurements,
+                    &report.original_measurements.timings_per_size,
+                    e,
+                    parsed.manifest.thresholds,
+                    &report.decision,
+                )
+                .or_else(|| {
+                    selection::not_selected_reason(
+                        &report.original_measurements.timings_per_size,
+                        e,
+                        parsed.manifest.thresholds,
+                        &report.decision,
+                        mode,
+                    )
+                })
+        });
+        if c.id == report.decision.winner {
+            c.status = "winner";
+        }
     }
     Ok(())
 }
@@ -3829,6 +3882,58 @@ mod tests {
         assert_eq!(
             surviving_check_wall(&[ms(2), ms(5), ms(3), ms(4000)], &active),
             ms(10)
+        );
+    }
+
+    #[test]
+    fn runtime_estimate_for_sql_is_informational_even_when_the_plan_exceeds_the_wall_cap() {
+        let parsed = crate::manifest::parse(
+            br#"{
+                "version":1,"language":"sql",
+                "original":{"code":"SELECT $1::int AS n"},
+                "candidates":[{"id":"copy","code":"SELECT ($1::int) AS n","source":"agent"}],
+                "inputs":{"cases":[{"args":[1]}]},
+                "postgres":{"template":"fixture","parameters":[{"type":"int"}],
+                    "scales":[{"size":1,"args":[1],"jitter":[1]},
+                        {"size":2,"args":[2],"jitter":[1]},{"size":3,"args":[3],"jitter":[1]}]}
+            }"#,
+        )
+        .unwrap();
+        let mut report = Report::step1(&parsed, Mode::Precise);
+        let initial_decision = report.decision.reason.clone();
+        let secs = Duration::from_secs;
+        // One complete lap fits the 60 s budget (12 s already spent, 38 s
+        // sampling, 9 s postcheck reserve). Eight such laps don't fit.
+        describe_primary_projection(&mut report, secs(12), secs(6), secs(38));
+        let estimate = report.pre_run_estimate.as_ref().unwrap();
+        assert_eq!(estimate.setup_ms, 18_000.);
+        assert_eq!(estimate.round_ms, 38_000.);
+        assert_eq!(estimate.min_rounds, 8);
+        assert_eq!(estimate.min_estimated_ms, 322_000.);
+        assert!(estimate.min_estimated_ms > 60_000.);
+        assert!(estimate.min_estimated_ms < estimate.limit_ms as f64);
+        assert!(estimate.estimated_ms > estimate.limit_ms as f64);
+        assert_eq!(report.decision.reason, initial_decision);
+
+        // Even if the wall cap is increased later, description never refuses.
+        describe_primary_projection(&mut report, secs(12), secs(6), secs(100));
+        let estimate = report.pre_run_estimate.as_ref().unwrap();
+        assert!(estimate.min_estimated_ms > estimate.limit_ms as f64);
+        assert_eq!(report.decision.reason, initial_decision);
+    }
+
+    #[test]
+    fn mismatch_diagnostic_keeps_a_fixed_budget_and_a_shared_deadline_reserve() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(mismatch_diagnostic_deadline(now, now + ms(199)), None);
+        assert_eq!(
+            mismatch_diagnostic_deadline(now, now + ms(200)),
+            Some(now + ms(100))
+        );
+        assert_eq!(
+            mismatch_diagnostic_deadline(now, now + ms(60_000)),
+            Some(now + ms(100))
         );
     }
 

@@ -179,47 +179,76 @@ impl NativeGainFloor {
 
 /// Fresh, alternating measurements, separate from the imported summaries.
 #[derive(Clone, Serialize)]
+pub struct CacheConfirmationSize {
+    pub size: u64,
+    pub original: Option<Timing>,
+    pub candidate: Option<Timing>,
+    pub samples: usize,
+}
+
+#[derive(Clone, Serialize)]
 pub struct CacheConfirmation {
+    // Retain the largest-size summary in the original fields.
     pub original: Option<Timing>,
     pub candidate: Option<Timing>,
     pub samples: usize,
     pub confidence_level: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub smaller_sizes: Vec<CacheConfirmationSize>,
     pub confirmed: bool,
     pub reason: Option<String>,
 }
 impl CacheConfirmation {
     pub fn measured(
-        size: u64,
-        baseline: &[f64],
-        candidate: &[f64],
+        sizes: &[u64],
+        baseline: &[Vec<f64>],
+        candidate: &[Vec<f64>],
         thresholds: crate::manifest::Thresholds,
         mode: crate::Mode,
     ) -> Self {
-        let original = crate::execution::summarize(size, baseline);
-        let measured = crate::execution::summarize(size, candidate);
-        let samples = baseline.len().min(candidate.len());
-        let reason = if samples < crate::selection::minimum_samples(mode) {
+        let invalid = || Self::incomplete("fresh samples invalid or incomplete".into());
+        if sizes.len() != baseline.len() || sizes.len() != candidate.len() {
+            return invalid();
+        }
+        let mut points: Vec<_> = sizes
+            .iter()
+            .zip(baseline.iter().zip(candidate))
+            .map(|(&size, (b, c))| CacheConfirmationSize {
+                size,
+                original: crate::execution::summarize(size, b),
+                candidate: crate::execution::summarize(size, c),
+                samples: b.len().min(c.len()),
+            })
+            .collect();
+        let minimum = crate::selection::minimum_samples(mode);
+        let reason = if let Some(point) = points.iter().find(|p| p.samples < minimum) {
+            let at_size = if points.len() > 1 {
+                format!(" at size {}", point.size)
+            } else {
+                String::new()
+            };
             Some(format!(
-                "too few samples ({}<{})",
-                samples,
-                crate::selection::minimum_samples(mode)
+                "too few samples ({}<{minimum}){at_size}",
+                point.samples
             ))
         } else {
-            match (&original, &measured) {
-                (Some(base), Some(value)) => {
+            let original: Option<Vec<_>> = points.iter().map(|p| p.original.clone()).collect();
+            let candidate: Option<Vec<_>> = points.iter().map(|p| p.candidate.clone()).collect();
+            match (original, candidate) {
+                (Some(original), Some(timings)) => {
                     let evaluation = crate::selection::Evaluation {
                         id: "confirmation".into(),
                         passed: true,
-                        timings: vec![value.clone()],
+                        timings,
                     };
                     let decision = crate::selection::select(
-                        std::slice::from_ref(base),
+                        &original,
                         std::slice::from_ref(&evaluation),
                         thresholds,
                         mode,
                     );
                     crate::selection::not_selected_reason(
-                        std::slice::from_ref(base),
+                        &original,
                         &evaluation,
                         thresholds,
                         &decision,
@@ -229,15 +258,16 @@ impl CacheConfirmation {
                 _ => Some("fresh samples invalid or incomplete".into()),
             }
         };
+        let Some(largest) = points.pop() else {
+            return invalid();
+        };
         Self {
-            original,
-            candidate: measured,
-            samples,
-            confidence_level: crate::selection::median_interval_parameters(baseline.len())
-                .zip(crate::selection::median_interval_parameters(
-                    candidate.len(),
-                ))
-                .map(|(b, c)| b.1.min(c.1)),
+            original: largest.original,
+            candidate: largest.candidate,
+            samples: largest.samples,
+            confidence_level: crate::selection::median_interval_parameters(largest.samples)
+                .map(|(_, level)| level),
+            smaller_sizes: points,
             confirmed: reason.is_none(),
             reason,
         }
@@ -249,6 +279,7 @@ impl CacheConfirmation {
             candidate: None,
             samples: 0,
             confidence_level: None,
+            smaller_sizes: vec![],
             confirmed: false,
             reason: Some(reason),
         }
@@ -322,32 +353,33 @@ impl<'a> Report<'a> {
 
     const RUNTIME_ESTIMATE_LIMIT_MS: u64 = 600_000;
 
-    pub(crate) fn runtime_estimate_exceeds_limit(&self, setup: Duration, round: Duration) -> bool {
-        matches!(self.mode, Mode::Precise)
-            && setup.saturating_add(
-                round.saturating_mul(crate::selection::minimum_samples(self.mode) as u32),
-            ) > Duration::from_millis(Self::RUNTIME_ESTIMATE_LIMIT_MS)
-    }
-
     /// Project minimum and maximum primary sampling, before adaptive stopping or the wall cap.
-    pub(crate) fn record_runtime_estimate(&mut self, setup: Duration, round: Duration) -> bool {
+    pub(crate) fn describe_runtime_estimate(&mut self, setup: Duration, round: Duration) {
         if !matches!(self.mode, Mode::Precise) {
-            return false;
+            return;
         }
         let min_rounds = crate::selection::minimum_samples(self.mode);
         let max_rounds = self.max_samples_per_size;
         let project = |rounds: usize| setup.saturating_add(round.saturating_mul(rounds as u32));
-        let minimum = project(min_rounds);
         self.pre_run_estimate = Some(PreRunEstimate {
             setup_ms: setup.as_secs_f64() * 1000.0,
             round_ms: round.as_secs_f64() * 1000.0,
             min_rounds,
-            min_estimated_ms: minimum.as_secs_f64() * 1000.0,
+            min_estimated_ms: project(min_rounds).as_secs_f64() * 1000.0,
             max_rounds,
             estimated_ms: project(max_rounds).as_secs_f64() * 1000.0,
             limit_ms: Self::RUNTIME_ESTIMATE_LIMIT_MS,
         });
-        if !self.runtime_estimate_exceeds_limit(setup, round) {
+    }
+
+    pub(crate) fn record_runtime_estimate(&mut self, setup: Duration, round: Duration) -> bool {
+        self.describe_runtime_estimate(setup, round);
+        let Some(estimate) = &self.pre_run_estimate else {
+            return false;
+        };
+        let min_rounds = estimate.min_rounds;
+        let minimum = setup.saturating_add(round.saturating_mul(min_rounds as u32));
+        if minimum <= Duration::from_millis(Self::RUNTIME_ESTIMATE_LIMIT_MS) {
             return false;
         }
         let reason = "estimated_runtime_exceeded";

@@ -285,9 +285,10 @@ calibration covers the whole case set, and each sample runs complete cycles so
 every case has equal weight. The precise runtime estimate uses measured wall
 costs of whole checked batches, not the cost of an individual input multiplied
 by the batch length. It includes the oracle and only the surviving statements
-that actually need fresh samples. An over-limit estimate must be confirmed in a
-second checked lap; neither lap then counts as a sample. If a second lap does
-not fit, normal wall-budget handling applies.
+that actually need fresh samples. This estimate is informational: setup and
+one checked lap already have to fit within the 60-second evaluation budget, so
+the minimum eight-round projection cannot exceed the 600-second refusal
+threshold. The actual wall budget governs PostgreSQL sampling.
 
 The client timer includes query dispatch, execution, network transfer, and row
 decoding/collection; it excludes BEGIN/SET/ROLLBACK, input generation, state
@@ -303,9 +304,16 @@ timeout is one second per address).
 
 Cached timing summaries only nominate finalists. Each finalist gets a newly
 prepared original/candidate pair with the same preflight cases, two discarded
-alternating warm-up batches, and fresh alternating confirmation samples against
-the untimed oracle. Both new statements must pass a final check before the
+alternating warm-up batches per scale, and fresh alternating confirmation
+samples at every scale against the untimed oracle. The largest-size gain and
+smaller-size regression guards are rechecked with those fresh samples. Both new statements must pass a final check before the
 confirmation can authorize a winner; the primary post-checks still run.
+
+A timed output mismatch fails the candidate immediately. An optional diagnostic
+rerun uses fresh statements after timing, post-checks and EXPLAIN, under a
+separate 100 ms allowance. Workload runs omit these reruns to preserve the shared
+budget for all input sets. If the rerun is skipped or does not finish, the
+original mismatch remains the basis for rejection.
 
 Median and the same order-statistic median interval used by adaptive stopping
 are reported: quick three-sample min/max has 75% fixed-n IID coverage; precise
