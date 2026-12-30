@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.9.0
+
+Safer timing runs, and a fix for a timing bias. Versions up to 1.8.0 gave the timed original worker extra untimed check work that candidates did not get. In serial A/A runs, a candidate that behaved exactly like the original could be selected (6 of 10 runs on 1.8.0; 0 of 10 on 1.9.0). Re-run earlier wins that were close to the selection threshold.
 
 - Project precise sampling after calibration. Retain the original before measured
   rounds if even the minimum sample plan is estimated to exceed 10 minutes;
