@@ -1,5 +1,5 @@
 //! Read-only, bounded manifest source ranges. Paths never enter report metadata.
-use crate::error::Error;
+use crate::{error::Error, source_lex::close_delimiter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -117,14 +117,15 @@ fn read_details(
             .extension()
             .is_some_and(|e| ["tsx", "jsx", "js", "mjs", "cjs"].iter().any(|v| e == *v));
         crate::source_lex::source_context(text, jsx_possible)
-            .map_err(|_| Error::invalid("unsupported source context"))?
+            .map_err(|failure| failure.range_error(text))?
     } else {
         None
     };
-    if jsx.is_some_and(|offset| offset < end) {
-        return Err(Error::invalid(
-            "unsupported source context: JSX before the range",
-        ));
+    if let Some(offset) = jsx.filter(|&offset| offset < end) {
+        return Err(Error::invalid(format!(
+            "unsupported source context: JSX before the range at line {}",
+            crate::source_lex::line_at(text, offset)
+        )));
     }
     // JSX after the range cannot alter prior boundaries; do not feed its text
     // (including apostrophes) back into the ordinary JS lexer.
@@ -137,9 +138,10 @@ fn read_details(
         && !crate::source_lex::top_level_prefix(&text[..start])
         && !fragment::class_member_prefix(&text[..start])
     {
-        return Err(Error::invalid(
-            "code_file range must start at top level in .tsx/.jsx",
-        ));
+        return Err(Error::invalid(format!(
+            "code_file range must start at top level in .tsx/.jsx (line {})",
+            range.start_line
+        )));
     }
     let code = lines[range.start_line - 1..range.end_line].concat();
     if code.len() > 256 * 1024 {
@@ -290,8 +292,7 @@ pub(crate) fn function_shape(code: &str) -> bool {
         .unwrap_or(text)
         .starts_with("function ");
     if declaration {
-        // Return type literals/generics are conservatively refused when ambiguous.
-        let Some(start) = text.find('{') else {
+        let Some(start) = function_body_start(text) else {
             return false;
         };
         let names: Vec<_> = text[..start]
@@ -324,11 +325,21 @@ pub(crate) fn function_shape(code: &str) -> bool {
     let expr = expr.trim();
     let expr = expr.strip_prefix("async ").unwrap_or(expr);
     if expr.starts_with("function") {
-        return expr.find('{').is_some_and(|i| balanced_body(&expr[i..]));
+        return function_body_start(expr).is_some_and(|i| balanced_body(&expr[i..]));
     }
-    let Some((args, body)) = expr.split_once("=>") else {
+    // An arrow inside a default argument is not the declaration's arrow.
+    let arrow = if expr.starts_with('(') {
+        let Some(end) = delimited_end(expr) else {
+            return false;
+        };
+        expr[end..].find("=>").map(|index| end + index)
+    } else {
+        expr.find("=>")
+    };
+    let Some(arrow) = arrow else {
         return false;
     };
+    let (args, body) = (&expr[..arrow], &expr[arrow + 2..]);
     if !(args.trim().starts_with('(')
         || crate::manifest::is_identifier(args.trim().split(':').next().unwrap_or("")))
     {
@@ -343,13 +354,7 @@ pub(crate) fn function_shape(code: &str) -> bool {
         match b {
             b'(' | b'[' | b'{' => depth.push(b),
             b')' | b']' | b'}' => {
-                if depth.pop()
-                    != Some(match b {
-                        b')' => b'(',
-                        b']' => b'[',
-                        _ => b'{',
-                    })
-                {
+                if depth.pop().map(close_delimiter) != Some(b) {
                     return false;
                 }
             }
@@ -359,23 +364,44 @@ pub(crate) fn function_shape(code: &str) -> bool {
     }
     !body.trim().is_empty() && depth.is_empty()
 }
-fn balanced_body(text: &str) -> bool {
-    let mut depth = 0usize;
+fn function_body_start(text: &str) -> Option<usize> {
+    let paren = text.find(['(', '{'])?;
+    if text.as_bytes()[paren] != b'(' {
+        return None;
+    }
+    let after_params = paren + delimited_end(&text[paren..])?;
+    // Return type literals/generics are still conservatively refused when ambiguous.
+    text[after_params..]
+        .find('{')
+        .map(|brace| after_params + brace)
+}
+
+// The input has its literals and comments masked. Find the matching close of
+// its first delimiter, not e.g. a function call inside a destructured default.
+fn delimited_end(text: &str) -> Option<usize> {
+    if !text.starts_with(['(', '{', '[']) {
+        return None;
+    }
+    let mut stack = Vec::new();
     for (i, b) in text.bytes().enumerate() {
-        if b == b'{' {
-            depth += 1;
-        }
-        if b == b'}' {
-            let Some(next) = depth.checked_sub(1) else {
-                return false;
-            };
-            depth = next;
-            if depth == 0 {
-                return text[i + 1..].trim().is_empty();
+        match b {
+            b'(' | b'{' | b'[' => stack.push(b),
+            b')' | b'}' | b']' => {
+                if stack.pop().map(close_delimiter) != Some(b) {
+                    return None;
+                }
+                if stack.is_empty() {
+                    return Some(i + 1);
+                }
             }
+            _ => (),
         }
     }
-    false
+    None
+}
+
+fn balanced_body(text: &str) -> bool {
+    delimited_end(text).is_some_and(|end| text[end..].trim().is_empty())
 }
 
 #[cfg(test)]

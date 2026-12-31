@@ -1,5 +1,9 @@
 use super::function_shape;
-use crate::{error::Error, manifest::is_identifier, source_lex::mask_js};
+use crate::{
+    error::Error,
+    manifest::is_identifier,
+    source_lex::{close_delimiter, line_at, mask_js},
+};
 
 #[derive(Clone)]
 pub(crate) struct Fragment {
@@ -50,7 +54,16 @@ impl Fragment {
     }
 
     pub fn parse(source: &str, prefix: &str, entry: Option<&str>) -> Result<Self, Error> {
+        let invalid = || {
+            let mut error = invalid();
+            error.message.push_str(&format!(
+                " (starting at line {})",
+                line_at(prefix, prefix.len())
+            ));
+            error
+        };
         let masked = mask_js(source).ok_or_else(invalid)?;
+        validate_delimiters(&masked, prefix)?;
         let mut inner = masked.trim_start();
         let mut export = String::new();
         let mut default = false;
@@ -177,6 +190,38 @@ impl Fragment {
         Ok(format!("{}{candidate}", self.export))
     }
 }
+fn validate_delimiters(masked: &str, prefix: &str) -> Result<(), Error> {
+    let error = |offset, reason: String| {
+        let line = line_at(prefix, prefix.len()) + line_at(masked, offset) - 1;
+        Error::invalid(format!(
+            "incomplete code_file range at line {line}: {reason}"
+        ))
+    };
+    let mut stack = Vec::new();
+    for (offset, b) in masked.bytes().enumerate() {
+        match b {
+            b'(' | b'{' | b'[' => stack.push((b, offset)),
+            b')' | b'}' | b']' => {
+                let expected = stack.pop().map(|(open, _)| close_delimiter(open));
+                if expected != Some(b) {
+                    let suffix = expected.map_or_else(String::new, |close| {
+                        format!(" (expected '{}')", char::from(close))
+                    });
+                    return Err(error(
+                        offset,
+                        format!("unexpected '{}'{suffix}", char::from(b)),
+                    ));
+                }
+            }
+            _ => (),
+        }
+    }
+    if let Some((open, offset)) = stack.pop() {
+        return Err(error(offset, format!("unclosed '{}'", char::from(open))));
+    }
+    Ok(())
+}
+
 fn method_fn(source: &str) -> Result<String, Error> {
     method(source).map(|(_, code)| code)
 }

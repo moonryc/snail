@@ -560,6 +560,106 @@ fn exported_and_single_method_ranges_resolve_to_inner_declarations() {
 }
 
 #[test]
+fn async_ranges_accept_nested_templates_and_destructured_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    for declaration in [
+        r#"export async function f(n: number) {
+  return `outer ${`<Widget /> ${`inner ${n}`}`} and \${literal}`;
+}
+"#,
+        r#"export async function f({ a = false, b = String(Math.abs(-1)).concat('s') } = {}) {
+  return await Promise.resolve(a ? b : '');
+}
+"#,
+        r#"export async function f(
+  { a = false, b = ((x: number) => x)(1) }: { a?: boolean; b?: number } = {},
+): Promise<string> {
+  return `outer ${a ? `inner ${b}` : 'none'}`;
+}
+"#,
+    ] {
+        let text = format!("// outside range\n{declaration}const after = true;\n");
+        fs::write(dir.path().join("source.ts"), text).unwrap();
+        let m = manifest("source.ts", 2, 1 + declaration.lines().count());
+        let parsed = snail::manifest::parse_with_base(m.to_string().as_bytes(), dir.path())
+            .unwrap_or_else(|e| panic!("refused {declaration}: {e}"));
+        assert_eq!(
+            parsed.manifest.original.code,
+            declaration.strip_prefix("export ").unwrap()
+        );
+    }
+}
+
+#[test]
+fn incomplete_async_ranges_report_the_reason_and_source_line() {
+    let dir = tempfile::tempdir().unwrap();
+    for (text, end, line, explanation) in [
+        (
+            "// outside range\nexport async function f() {\n  return `outer ${1}`;\n}\n",
+            3,
+            2,
+            "unclosed '{'",
+        ),
+        (
+            "// outside range\nexport async function f() {\n  return `outer ${\n    `inner\n",
+            4,
+            4,
+            "unclosed template literal",
+        ),
+        (
+            "// outside range\nexport async function f() {\n  return `outer ${\n    1\n",
+            4,
+            3,
+            "unclosed template interpolation",
+        ),
+        (
+            "// outside range\nexport async function f() {\n  return `outer\n  suffix`;\n}\n",
+            3,
+            3,
+            "boundary is inside a template literal",
+        ),
+        (
+            "// outside range\nexport async function f() {\n  return (1;\n}\n",
+            4,
+            4,
+            "unexpected '}' (expected ')')",
+        ),
+        (
+            "// outside range\nexport async function f() {\n  return `outer ${\n    (1}`;\n}\n",
+            5,
+            4,
+            "mismatched delimiter in template interpolation",
+        ),
+        (
+            "// outside range\nexport async function f() {\n  return 'unterminated\n}\n",
+            4,
+            3,
+            "unclosed string literal",
+        ),
+        (
+            "// outside range\nexport async function f() {\n  /* unterminated\n}\n",
+            4,
+            3,
+            "unclosed block comment",
+        ),
+    ] {
+        fs::write(dir.path().join("source.ts"), text).unwrap();
+        let m = manifest("source.ts", 2, end);
+        let Err(error) = snail::manifest::parse_with_base(m.to_string().as_bytes(), dir.path())
+        else {
+            panic!("accepted incomplete code: {text}");
+        };
+        assert_eq!(error.code, snail::error::ExitCode::InvalidManifest);
+        assert!(error.message.contains(explanation), "{}", error.message);
+        assert!(
+            error.message.contains(&format!("line {line}")),
+            "{}",
+            error.message
+        );
+    }
+}
+
+#[test]
 fn contextual_ranges_compile_before_correctness_evaluation() {
     if !cfg!(target_os = "macos") {
         return;
@@ -570,6 +670,14 @@ fn contextual_ranges_compile_before_correctness_evaluation() {
         ("export const f = (x: number) => x * 2;\n", 1),
         ("export default function(x: number) { return x * 2; }\n", 1),
         ("export async function f(x: number) { return x * 2; }\n", 1),
+        (
+            "export async function f(x: number) { return Number(`outer ${`<Widget /> ${x * 2}`}`.split(' ').pop()); }\n",
+            1,
+        ),
+        (
+            "export async function f(x: number, { a = false, b = Math.abs(Number('2')) } = {}) { return a ? 0 : x * b; }\n",
+            1,
+        ),
         ("class C {\n f(x: number) { return x * 2; }\n}\n", 2),
         ("class C {\n static f(x: number) { return x * 2; }\n}\n", 2),
         ("class C {\n async f(x: number) { return x * 2; }\n}\n", 2),

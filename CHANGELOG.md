@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Allow supported SQL trimming functions and identify refused functions in diagnostics.
+- Clarify workdir placement when using `--repo` and improve overlap guidance.
+- Accept complete TypeScript function ranges with nested templates or destructured default parameters, and explain range refusals with line numbers.
+
 ## 1.9.3
 
 Stricter qualification at deadlines and in workload runs, and a `timing_method` report field.

@@ -948,6 +948,17 @@ pub(crate) fn looks_like_ui(code: &str) -> bool {
 // Preserve byte positions and ASCII syntax outside literals/comments. Templates
 // are ignored as a whole, including interpolations; this is a UI hint, not a parser.
 pub(crate) fn mask_literals_and_comments(code: &str) -> String {
+    // Reuse range lexing for complete tokens. JSX and unfinished inline source
+    // can be ambiguous to the JS lexer; keep the best-effort UI hint for those.
+    if code.contains("${")
+        && code.contains('`')
+        && let Some(masked) = crate::source_lex::mask_js_with_quotes(code)
+    {
+        return masked;
+    }
+    mask_unparsed_literals_and_comments(code)
+}
+fn mask_unparsed_literals_and_comments(code: &str) -> String {
     let b = code.as_bytes();
     let mut out = b.to_vec();
     let mut i = 0;

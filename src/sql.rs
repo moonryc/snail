@@ -13,7 +13,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlparser::ast::{self, Expr, ObjectName, SetExpr, Statement, TableFactor, Visit, Visitor};
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
+use sqlparser::keywords::Keyword;
+use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
 use crate::Mode;
 use crate::error::{Error, ExitCode};
@@ -1089,6 +1091,36 @@ fn function_args(f: &ast::Function) -> Option<Vec<&Expr>> {
         })
         .collect()
 }
+fn refused_expression(e: &Expr) -> String {
+    let item = match e {
+        Expr::Function(f) => {
+            let name = &f.name;
+            // Show argument types only when the caller explicitly supplied them.
+            // Never print argument values or guess an overload before preparation.
+            let types = function_args(f).and_then(|args| {
+                args.into_iter()
+                    .map(|arg| match arg {
+                        Expr::Cast { data_type, .. } => Some(data_type.to_string()),
+                        Expr::TypedString(s) => Some(s.data_type.to_string()),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()
+            });
+            match types {
+                Some(types) => format!("function {name}({})", types.join(", ")),
+                None => format!("function {name}"),
+            }
+        }
+        Expr::BinaryOp { op, .. }
+        | Expr::AnyOp { compare_op: op, .. }
+        | Expr::AllOp { compare_op: op, .. } => format!("operator {op}"),
+        Expr::UnaryOp { op, .. } => format!("operator {op}"),
+        Expr::Cast { data_type, .. } => format!("type {data_type}"),
+        Expr::TypedString(s) => format!("type {}", s.data_type),
+        _ => "SQL expression".into(),
+    };
+    format!("{item} is outside the safe allowlist")
+}
 fn explicit_format(f: &ast::Function) -> bool {
     function_args(f).is_some_and(|a| {
         a.len() == 2
@@ -1368,60 +1400,69 @@ impl Visitor for Policy {
                 if n == "age" && !function_args(f).is_some_and(|a| a.len() == 2) {
                     return ControlFlow::Break("age requires two explicit dates; clock-dependent one-argument age is refused".into());
                 }
-                json_table_function(&n)
-                    || [
-                        "date_trunc",
-                        "date_part",
-                        "age",
-                        "make_interval",
-                        "json_build_object",
-                        "jsonb_build_object",
-                        "json_build_array",
-                        "jsonb_build_array",
-                        "json_agg",
-                        "jsonb_agg",
-                        "json_object_agg",
-                        "jsonb_object_agg",
-                        "to_json",
-                        "to_jsonb",
-                        "array_to_json",
-                        "row_to_json",
-                        "json_array_length",
-                        "jsonb_array_length",
-                        "json_typeof",
-                        "jsonb_typeof",
-                        "json_extract_path",
-                        "json_extract_path_text",
-                        "jsonb_extract_path",
-                        "jsonb_extract_path_text",
-                        "json_strip_nulls",
-                        "jsonb_strip_nulls",
-                        "jsonb_set",
-                        "jsonb_insert",
-                        "jsonb_path_exists",
-                        "jsonb_path_match",
-                        "jsonb_path_query_array",
-                        "jsonb_path_query_first",
-                        "count",
-                        "sum",
-                        "avg",
-                        "min",
-                        "max",
-                        "coalesce",
-                        "nullif",
-                        "lower",
-                        "upper",
-                        "length",
-                        "abs",
-                        "round",
-                        "array_agg",
-                        "cardinality",
-                        "unnest",
-                        "greatest",
-                        "least",
-                    ]
-                    .contains(&n.as_str())
+                if ["btrim", "ltrim", "rtrim"].contains(&n.as_str()) {
+                    // All built-in overloads are immutable. PostgreSQL checks
+                    // the argument types during typed preparation, as for lower.
+                    function_args(f).is_some_and(|args| (1..=2).contains(&args.len()))
+                } else {
+                    json_table_function(&n)
+                        || [
+                            "date_trunc",
+                            "date_part",
+                            "age",
+                            "make_interval",
+                            "json_build_object",
+                            "jsonb_build_object",
+                            "json_build_array",
+                            "jsonb_build_array",
+                            "json_agg",
+                            "jsonb_agg",
+                            "json_object_agg",
+                            "jsonb_object_agg",
+                            "to_json",
+                            "to_jsonb",
+                            "array_to_json",
+                            "row_to_json",
+                            "json_array_length",
+                            "jsonb_array_length",
+                            "json_typeof",
+                            "jsonb_typeof",
+                            "json_extract_path",
+                            "json_extract_path_text",
+                            "jsonb_extract_path",
+                            "jsonb_extract_path_text",
+                            "json_strip_nulls",
+                            "jsonb_strip_nulls",
+                            "jsonb_set",
+                            "jsonb_insert",
+                            "jsonb_path_exists",
+                            "jsonb_path_match",
+                            "jsonb_path_query_array",
+                            "jsonb_path_query_first",
+                            "count",
+                            "sum",
+                            "avg",
+                            "min",
+                            "max",
+                            "coalesce",
+                            "nullif",
+                            "lower",
+                            "upper",
+                            "length",
+                            "abs",
+                            "round",
+                            "array_agg",
+                            "cardinality",
+                            "unnest",
+                            "greatest",
+                            "least",
+                        ]
+                        .contains(&n.as_str())
+                }
             }
+            Expr::Trim {
+                trim_characters, ..
+            } => trim_characters.is_none(),
             Expr::Cast {
                 data_type, expr, ..
             } => {
@@ -1496,9 +1537,7 @@ impl Visitor for Policy {
         if safe {
             ControlFlow::Continue(())
         } else {
-            ControlFlow::Break(
-                "SQL expression/function/operator/type is outside the safe allowlist".into(),
-            )
+            ControlFlow::Break(refused_expression(e))
         }
     }
 }
@@ -1554,6 +1593,49 @@ struct Checked {
 fn check_sql(code: &str, writing: bool) -> SqlResult<Checked> {
     check_sql_with_parameters(code, writing, &[])
 }
+fn parse_query_sql(code: &str) -> Result<Vec<Statement>, ParserError> {
+    let dialect = PostgreSqlDialect {};
+    let tokens = Tokenizer::new(&dialect, code).tokenize_with_location()?;
+    let mut normalized = Vec::with_capacity(tokens.len());
+    // sqlparser requires an expression before FROM in TRIM. Supply the
+    // default space when omitted, only in the AST input. PostgreSQL still
+    // prepares the original SQL and resolves its built-in argument types.
+    enum TrimPrefix {
+        Other,
+        Name,
+        Open,
+        Direction,
+    }
+    use TrimPrefix::*;
+    let mut prefix = Other;
+    for token in tokens {
+        prefix = match (&token.token, prefix) {
+            (Token::Whitespace(_), previous) => previous,
+            (Token::Word(w), _) if w.keyword == Keyword::TRIM => Name,
+            (Token::LParen, Name) => Open,
+            (Token::Word(w), Open)
+                if matches!(
+                    w.keyword,
+                    Keyword::LEADING | Keyword::TRAILING | Keyword::BOTH
+                ) =>
+            {
+                Direction
+            }
+            (Token::Word(w), Open | Direction) if w.keyword == Keyword::FROM => {
+                normalized.push(TokenWithSpan::new(
+                    Token::SingleQuotedString(" ".into()),
+                    token.span,
+                ));
+                Other
+            }
+            _ => Other,
+        };
+        normalized.push(token);
+    }
+    Parser::new(&dialect)
+        .with_tokens_with_locations(normalized)
+        .parse_statements()
+}
 fn check_sql_with_parameters(
     code: &str,
     writing: bool,
@@ -1562,8 +1644,7 @@ fn check_sql_with_parameters(
     if code.len() > 256 * 1024 {
         return Err("SQL exceeds 256 KiB".into());
     }
-    let statements = Parser::parse_sql(&PostgreSqlDialect {}, code)
-        .map_err(|e| format!("SQL parse refused: {e}"))?;
+    let statements = parse_query_sql(code).map_err(|e| format!("SQL parse refused: {e}"))?;
     if statements.len() != 1 {
         return Err("exactly one SQL statement is required".into());
     }
@@ -1678,7 +1759,7 @@ impl RowOrder {
     }
 }
 fn row_order(code: &str, columns: &[postgres::Column]) -> RowOrder {
-    let Ok(statements) = Parser::parse_sql(&PostgreSqlDialect {}, code) else {
+    let Ok(statements) = parse_query_sql(code) else {
         return RowOrder::Exact;
     };
     let Some(Statement::Query(q)) = statements.first() else {
@@ -4442,6 +4523,45 @@ mod tests {
         ] {
             assert!(check_sql(code, false).is_err());
             assert!(check_sql(code, true).is_ok(), "{code}");
+        }
+    }
+    #[test]
+    fn trim_forms_are_admitted_and_nested_expressions_remain_checked() {
+        for sql in [
+            "SELECT btrim(' x '), ltrim(' x '), rtrim(' x ')",
+            "SELECT btrim('xxax', 'x'), ltrim('xxa', 'x'), rtrim('axx', 'x')",
+            "SELECT trim(' x '), trim(FROM ' x '), trim(LEADING FROM ' x ')",
+            "SELECT trim(TRAILING FROM ' x '), trim(BOTH 'x' FROM 'xxaxx')",
+            "SELECT trim(/* comment */ FROM ' x ')",
+        ] {
+            assert!(check_sql(sql, false).is_ok(), "{sql}");
+        }
+        for sql in [
+            "SELECT btrim()",
+            "SELECT ltrim('a','b','c')",
+            "SELECT trim(FROM random()::text)",
+        ] {
+            assert!(check_sql(sql, false).is_err(), "{sql}");
+        }
+    }
+    #[test]
+    fn sql_allowlist_refusals_name_the_specific_item() {
+        for (code, detail) in [
+            (
+                "SELECT repeat('private value'::text, 2::int)",
+                "function repeat(TEXT, INT)",
+            ),
+            (
+                "SELECT trim(BOTH random()::text FROM 'abc')",
+                "function random()",
+            ),
+            ("SELECT 2 ^ 3", "operator ^"),
+            ("SELECT 'x'::uuid", "type UUID"),
+        ] {
+            assert_eq!(
+                check_sql(code, false).unwrap_err(),
+                format!("{detail} is outside the safe allowlist")
+            );
         }
     }
     #[test]

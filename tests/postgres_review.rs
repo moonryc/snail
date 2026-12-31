@@ -351,6 +351,16 @@ fn phase_two_cte_insert_temporal_json_and_parameter_contracts() {
     let Some(f) = Fixture::new("shapes") else {
         return;
     };
+    let trim = "SELECT n FROM (VALUES ($1, ' x '), ($1, ' y ')) AS t(n, label)
+        WHERE btrim(label) = 'x' AND ltrim(label) = 'x ' AND rtrim(label) = ' x'
+        AND trim(FROM label) = 'x' AND trim(LEADING FROM label) = 'x '
+        AND trim(TRAILING ' ' FROM label) = ' x' AND trim(BOTH ' ' FROM label) = 'x'";
+    let r = f.evaluate(&f.manifest(trim, &[("expected", "SELECT $1 AS n")]));
+    assert_eq!(
+        r["candidates"][0]["measurements"]["post_timing_checks_passed"], true,
+        "{r}"
+    );
+
     let json_time = "SELECT id, date_trunc('day', TIMESTAMP '2024-03-10 01:59:59') AS d, EXTRACT(year FROM DATE '2024-01-01') AS y, age(DATE '2024-03-01', DATE '2024-02-01') AS a, make_interval(days => 2) AS i, to_char(DATE '2024-01-01','YYYY-MM-DD') AS s, to_date('2024-01-01','YYYY-MM-DD') AS v, TIMESTAMP '2024-01-01 00:00:00' AT TIME ZONE 'UTC' AS z, jsonb_build_object('id',id)->>'id' AS j, '{\"a\":1}'::jsonb @> '{\"a\":1}'::jsonb AS contains FROM orders WHERE id<=greatest(0,least($1,50))";
     for code in [
         json_time,
