@@ -141,10 +141,10 @@ pub fn render(parsed: &ParsedManifest, winner: &str, code: &str) -> Result<Vec<u
         end_line: record.end_line,
     };
     let changed = || Error::invalid("file changed since the run: cannot emit patch");
-    let (before, file_hash) =
-        crate::code_file::read(&range, Path::new(""), &parsed.manifest.language)
-            .map_err(|_| changed())?;
-    if file_hash != record.file_hash || !graph_unchanged(parsed) || !sqlite_unchanged(parsed) {
+    let language = parsed.manifest.language.as_str();
+    let snapshot =
+        crate::code_file::read_snapshot(&range, Path::new(""), language).map_err(|_| changed())?;
+    if snapshot.hash != record.file_hash || !graph_unchanged(parsed) || !sqlite_unchanged(parsed) {
         return Err(changed());
     }
     if winner == "original" {
@@ -156,11 +156,15 @@ pub fn render(parsed: &ParsedManifest, winner: &str, code: &str) -> Result<Vec<u
         code.to_owned()
     };
     // Source ranges contain complete lines. Preserve their final newline policy.
+    let before = snapshot.code();
     let after = if before.ends_with('\n') {
         crate::stdout_code(&replacement)
     } else {
         replacement.trim_end_matches('\n').to_owned()
     };
+    if matches!(language, "js" | "ts") {
+        snapshot.verify_js_splice(&record.path, language, &after, record.end_line + 1)?;
+    }
     if before == after {
         return Ok(Vec::new());
     }
@@ -200,7 +204,7 @@ pub fn render(parsed: &ParsedManifest, winner: &str, code: &str) -> Result<Vec<u
         record.start_line,
         after.split_inclusive('\n').count()
     );
-    for (prefix, text) in [('-', before.as_str()), ('+', after.as_str())] {
+    for (prefix, text) in [('-', before), ('+', after.as_str())] {
         for line in text.split_inclusive('\n') {
             patch.push(prefix);
             patch.push_str(line);
@@ -219,10 +223,19 @@ mod tests {
     use std::fs;
     use std::process::Command;
 
-    fn parsed(root: &Path, source: &str, start: usize, end: usize) -> ParsedManifest {
+    fn try_parsed(
+        root: &Path,
+        source: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<ParsedManifest, Error> {
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/value.ts"), source).unwrap();
-        crate::manifest::parse_with_base(json!({"version":1,"language":"ts","repo":root,"original":{"code_file":{"path":"src/value.ts","start_line":start,"end_line":end},"entry":"f"},"candidates":[],"inputs":{"cases":[{"args":[2]}],"types":[{"type":"number"}]}}).to_string().as_bytes(), root).unwrap()
+        crate::manifest::parse_with_base(json!({"version":1,"language":"ts","repo":root,"original":{"code_file":{"path":"src/value.ts","start_line":start,"end_line":end},"entry":"f"},"candidates":[],"inputs":{"cases":[{"args":[2]}],"types":[{"type":"number"}]}}).to_string().as_bytes(), root)
+    }
+
+    fn parsed(root: &Path, source: &str, start: usize, end: usize) -> ParsedManifest {
+        try_parsed(root, source, start, end).unwrap()
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -255,7 +268,8 @@ mod tests {
     fn unified_patch_preserves_export_class_and_unmeasured_lines() {
         for source in [
             "// before\nexport function f(x: number) {\n  return x*2;\n}\n// after\n",
-            "class C {\n  static f(x: number) {\n    return x*2;\n  }\n}\n",
+            "class C {\n  static f(x: number) {\n    return x*2;\n  }\n  other(x: number) { return x; }\n}\n",
+            "const Holder = class C {\n  static f(x: number) {\n    return x*2;\n  }\n  other(x: number) { return x; }\n};\n",
         ] {
             let root = tempfile::tempdir().unwrap();
             let parsed = parsed(root.path(), source, 2, 4);
@@ -278,12 +292,137 @@ mod tests {
             let actual = fs::read_to_string(root.path().join("src/value.ts")).unwrap();
             assert_eq!(actual.lines().next(), source.lines().next());
             assert_eq!(actual.lines().last(), source.lines().last());
-            assert!(actual.contains(if source.starts_with("class") {
-                "static f("
-            } else {
+            assert!(actual.contains(if source.starts_with("// before") {
                 "export function f("
+            } else {
+                assert!(actual.contains("  other(x: number) { return x; }\n"));
+                "static f("
             }));
         }
+    }
+
+    #[test]
+    fn patch_refuses_binding_continuations_in_the_unmeasured_suffix() {
+        for (candidate, suffix) in [
+            ("const f = (xs: string[]) => new Set(xs).size * 2", "+ 1;"),
+            ("const f = (xs: string[]) => new Set(xs).size * 2", "- 1;"),
+            ("const f = (xs: string[]) => value", "(1);"),
+            ("const f = (xs: string[]) => value", "[1];"),
+            ("const f = (xs: string[]) => value", "`template`;"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let source = format!(
+                "// prefix\nexport const f = (xs: string[]) => xs.filter((x,i) => xs.indexOf(x) === i).length * 2;\n{suffix}\n"
+            );
+            let parsed = parsed(root.path(), &source, 2, 2);
+            let error = render(&parsed, "rewrite", candidate).unwrap_err();
+            assert_eq!(error.code, crate::error::ExitCode::InvalidManifest);
+            assert!(
+                error
+                    .message
+                    .contains("candidate would join the following statement at line 3"),
+                "{suffix}: {error}"
+            );
+            let terminated = format!("{candidate}; // explicit boundary");
+            let patch =
+                String::from_utf8(render(&parsed, "rewrite", &terminated).unwrap()).unwrap();
+            assert!(
+                patch.contains(&format!("+export {terminated}\n")),
+                "{patch}"
+            );
+            assert!(!patch.contains(suffix), "{patch}");
+        }
+    }
+
+    #[test]
+    fn patch_rejects_an_unproven_original_or_changed_declaration_kind() {
+        for (source, candidate) in [
+            (
+                "const f = (x: number) => x\n.toString();\n",
+                "const f = (x: number) => x;",
+            ),
+            (
+                "const f = (x: number) => x\n? 1 : 2;\n",
+                "const f = (x: number) => x;",
+            ),
+            (
+                "const f = (x: number) => x\n?.toString();\n",
+                "const f = (x: number) => x;",
+            ),
+            (
+                "export const f = (x: number) => x;\n",
+                "function f(x: number) { return x; }",
+            ),
+            ("const f = (x: number) => x;\n", "let f = (x: number) => x;"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let result = try_parsed(root.path(), source, 1, 1)
+                .and_then(|parsed| render(&parsed, "rewrite", candidate));
+            assert_eq!(
+                result.unwrap_err().code,
+                crate::error::ExitCode::InvalidManifest,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn patch_allows_semicolonless_binding_when_asi_preserves_the_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let parsed = parsed(
+            root.path(),
+            "const before = 1;\nconst f = (x: number) => x * 2;\nconst after = 3;\n",
+            2,
+            2,
+        );
+        let candidate = "const f = (x: number) => 2 * x // trailing comment";
+        let patch = String::from_utf8(render(&parsed, "rewrite", candidate).unwrap()).unwrap();
+        assert!(patch.contains(&format!("+{candidate}\n")), "{patch}");
+        assert!(!patch.contains("const before") && !patch.contains("const after"));
+    }
+
+    #[test]
+    fn patch_asi_refusal_keeps_evidence_and_removes_the_patch() {
+        let root = tempfile::tempdir().unwrap();
+        let source = "let f = x => 2 * x;\r\n\r\n// next statement\r\n+ 1;\r\n";
+        fs::write(root.path().join("value.cjs"), source).unwrap();
+        let parsed = crate::manifest::parse_with_base(
+            json!({"version":1,"language":"js","repo":root.path(),"original":{"code_file":{"path":"value.cjs","start_line":1,"end_line":1},"entry":"f"},"candidates":[],"inputs":{"cases":[{"args":[2]}],"types":[{"type":"number"}]}}).to_string().as_bytes(),
+            root.path(),
+        ).unwrap();
+        let workspace = crate::report::Workspace::create(&root.path().join("work")).unwrap();
+        let artifact = workspace.root().join("winner.patch");
+        fs::write(&artifact, "stale patch").unwrap();
+        let evidence = json!({"decision":{"winner":"rewrite"},"candidates":[{"id":"rewrite","status":"winner","measurements":{"post_timing_checks_passed":true}}]});
+        let error = emit(
+            &parsed,
+            "rewrite",
+            "let f = x => x * 2",
+            &workspace,
+            None,
+            &serde_json::to_vec(&evidence).unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("would join the following statement at line 4")
+        );
+        assert!(!artifact.exists());
+        assert_eq!(
+            fs::read_to_string(root.path().join("value.cjs")).unwrap(),
+            source
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(workspace.root().join("report.json")).unwrap())
+                .unwrap();
+        assert_eq!(report["patch_refusal"], error.to_string());
+        assert_eq!(report["decision"]["winner"], "original");
+        assert_eq!(report["candidates"][0]["status"], "passed");
+        assert_eq!(
+            report["candidates"][0]["measurements"],
+            evidence["candidates"][0]["measurements"]
+        );
     }
 
     #[test]

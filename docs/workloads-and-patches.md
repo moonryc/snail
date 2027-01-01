@@ -61,6 +61,16 @@ initial content hash, including bytes outside the selected range. Changed or
 unreadable source is exit **3**, with no winning patch. This is an emission
 check, not an apply command; edits after emission require a new run.
 
+For TS/JS, the exact replacement is parsed in the source file before emitting.
+The selected range must still contain one complete declaration of the same
+kind or one method of a top-level class. Neighboring statements and class
+members must stay outside the range. In particular, a semicolonless candidate
+that would absorb a following statement is refused (exit **3**); the diagnostic
+names the line. A range or replacement cannot include a directive prologue or
+hashbang, and a splice with a JavaScript/TypeScript early syntax error (such as
+a duplicate declaration) is refused. Snail never adds a semicolon to measured
+code. Stdout-only selection is unchanged.
+
 Use `--repo` to obtain project-relative paths; otherwise paths inside the
 current directory are relative to it, and outside paths are absolute. For a
 project-relative patch, inspect it and apply from that project directory:
@@ -71,6 +81,7 @@ git apply --unidiff-zero .run/winner.patch
 
 Patch emission also rechecks the measured module graph, including imported
 relative and package source contents. A changed graph uses the same exit 3
-`file changed since the run` refusal. The report retains measurement evidence
+`file changed since the run` refusal. For either a source change or a splice
+refusal, the report retains measurement evidence
 and records `patch_refusal`; selection is reset to the original and no
 `winner.patch` is left behind.

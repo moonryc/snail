@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 mod binding_range;
 mod fragment;
+mod js_boundary;
 pub(crate) use fragment::Fragment;
 
 #[derive(Deserialize)]
@@ -30,12 +31,54 @@ pub struct Record {
     pub end_line: usize,
 }
 
-pub fn read(range: &Range, base: &Path, language: &str) -> Result<(String, String), Error> {
-    let (code, hash, _) = read_details(range, base, language)?;
-    if language == "sqlite" {
-        one_sqlite_statement(&code)?;
+pub(crate) struct Snapshot {
+    pub text: String,
+    pub hash: String,
+    selected: std::ops::Range<usize>,
+}
+
+impl Snapshot {
+    pub fn code(&self) -> &str {
+        &self.text[self.selected.clone()]
     }
-    Ok((code, hash))
+
+    pub fn prefix(&self) -> &str {
+        &self.text[..self.selected.start]
+    }
+
+    pub fn suffix(&self) -> &str {
+        &self.text[self.selected.end..]
+    }
+
+    pub fn verify_js_splice(
+        &self,
+        path: &Path,
+        language: &str,
+        replacement: &str,
+        first_suffix_line: usize,
+    ) -> Result<(), Error> {
+        js_boundary::verify(
+            path,
+            language,
+            &self.text,
+            self.selected.clone(),
+            replacement,
+            first_suffix_line,
+        )
+    }
+}
+
+pub fn read(range: &Range, base: &Path, language: &str) -> Result<(String, String), Error> {
+    let snapshot = read_snapshot(range, base, language)?;
+    Ok((snapshot.code().to_owned(), snapshot.hash))
+}
+
+pub(crate) fn read_snapshot(range: &Range, base: &Path, language: &str) -> Result<Snapshot, Error> {
+    let snapshot = read_details(range, base, language)?;
+    if language == "sqlite" {
+        one_sqlite_statement(snapshot.code())?;
+    }
+    Ok(snapshot)
 }
 /// A SQLite range is exactly one statement in the SQLite dialect: never a
 /// JS declaration or a PostgreSQL-only form. Worker admission is still stricter.
@@ -55,8 +98,11 @@ pub(crate) fn python_scaffold(
     base: &Path,
     metadata: &crate::python::Metadata,
 ) -> Result<(crate::python::Declaration, Vec<Value>), Error> {
-    let (code, _, full) = read_details(range, base, "python")?;
-    metadata.scaffold(&code, Some((&full, range.start_line, range.end_line)))
+    let snapshot = read_details(range, base, "python")?;
+    metadata.scaffold(
+        snapshot.code(),
+        Some((&snapshot.text, range.start_line, range.end_line)),
+    )
 }
 
 pub(crate) fn selection(
@@ -64,15 +110,14 @@ pub(crate) fn selection(
     base: &Path,
     language: &str,
     entry: Option<&str>,
-) -> Result<(Fragment, String), Error> {
-    let (code, hash, prefix) = read_details(range, base, language)?;
-    Ok((Fragment::parse(&code, &prefix, entry)?, hash))
+) -> Result<(Fragment, Snapshot), Error> {
+    let snapshot = read_details(range, base, language)?;
+    Ok((
+        Fragment::parse(snapshot.code(), snapshot.prefix(), entry)?,
+        snapshot,
+    ))
 }
-fn read_details(
-    range: &Range,
-    base: &Path,
-    language: &str,
-) -> Result<(String, String, String), Error> {
+fn read_details(range: &Range, base: &Path, language: &str) -> Result<Snapshot, Error> {
     if range.start_line == 0 || range.end_line < range.start_line {
         return Err(Error::invalid(
             "code_file requires 1-based inclusive start_line <= end_line",
@@ -105,8 +150,7 @@ fn read_details(
     if bytes.len() > 8 * 1024 * 1024 {
         return Err(Error::invalid("code_file exceeds 8 MiB"));
     }
-    let text =
-        std::str::from_utf8(&bytes).map_err(|_| Error::invalid("code_file must be UTF-8"))?;
+    let text = String::from_utf8(bytes).map_err(|_| Error::invalid("code_file must be UTF-8"))?;
     let lines: Vec<_> = text.split_inclusive('\n').collect();
     if range.end_line > lines.len() {
         return Err(Error::invalid("code_file line range exceeds file"));
@@ -117,20 +161,20 @@ fn read_details(
         let jsx_possible = path
             .extension()
             .is_some_and(|e| ["tsx", "jsx", "js", "mjs", "cjs"].iter().any(|v| e == *v));
-        crate::source_lex::source_context(text, jsx_possible)
-            .map_err(|failure| failure.range_error(text))?
+        crate::source_lex::source_context(&text, jsx_possible)
+            .map_err(|failure| failure.range_error(&text))?
     } else {
         None
     };
     if let Some(offset) = jsx.filter(|&offset| offset < end) {
         return Err(Error::invalid(format!(
             "unsupported source context: JSX before the range at line {}",
-            crate::source_lex::line_at(text, offset)
+            crate::source_lex::line_at(&text, offset)
         )));
     }
     // JSX after the range cannot alter prior boundaries; do not feed its text
     // (including apostrophes) back into the ordinary JS lexer.
-    let lexical = if jsx.is_some() { &text[..end] } else { text };
+    let lexical = if jsx.is_some() { &text[..end] } else { &text };
     if language != "python" {
         crate::source_lex::boundaries(lexical, language, start, end)?;
     }
@@ -144,24 +188,19 @@ fn read_details(
             range.start_line
         )));
     }
-    let code = lines[range.start_line - 1..range.end_line].concat();
-    if code.len() > 256 * 1024 {
+    if end - start > 256 * 1024 {
         return Err(Error::invalid("code_file range exceeds 256 KiB"));
     }
     if matches!(language, "js" | "ts") {
         let jsx_syntax =
             jsx.is_some() || path.extension().is_some_and(|e| e == "tsx" || e == "jsx");
-        binding_range::validate(text, start..end, language == "ts", jsx_syntax)?;
+        binding_range::validate(&text, start..end, language == "ts", jsx_syntax)?;
     }
-    Ok((
-        code,
-        format!("{:x}", Sha256::digest(&bytes)),
-        if language == "python" {
-            text.to_owned()
-        } else {
-            text[..start].to_owned()
-        },
-    ))
+    Ok(Snapshot {
+        hash: format!("{:x}", Sha256::digest(text.as_bytes())),
+        text,
+        selected: start..end,
+    })
 }
 
 pub fn resolve(value: &mut Value, base: &Path) -> Result<Vec<Record>, Error> {
@@ -243,21 +282,22 @@ fn resolve_variant(
     }
     let range: Range =
         serde_json::from_value(range).map_err(|_| Error::invalid("invalid code_file object"))?;
-    let (code, file_hash, prefix) = read_details(&range, base, language)?;
+    let snapshot = read_details(&range, base, language)?;
+    let code = snapshot.code();
     let fragment = if let Some(metadata) = python {
         Some(Fragment::python(
-            &code,
-            &prefix,
+            code,
+            &snapshot.text,
             range.start_line,
             range.end_line,
             entry,
             metadata,
         )?)
     } else if language == "sqlite" {
-        one_sqlite_statement(&code)?;
+        one_sqlite_statement(code)?;
         None
     } else if language == "sql" {
-        let statements = crate::sql::parse_query_sql(&code)
+        let statements = crate::sql::parse_query_sql(code)
             .map_err(|_| Error::invalid("code_file range must parse as one SQL statement"))?;
         if statements.len() != 1 {
             return Err(Error::invalid(
@@ -266,18 +306,18 @@ fn resolve_variant(
         }
         None
     } else {
-        Some(Fragment::parse(&code, &prefix, entry)?)
+        Some(Fragment::parse(code, snapshot.prefix(), entry)?)
     };
     object.insert(
         "code".into(),
-        json!(fragment.as_ref().map_or(code.as_str(), |f| &f.code)),
+        json!(fragment.as_ref().map_or(code, |f| &f.code)),
     );
     records.push(Record {
         path: std::fs::canonicalize(base.join(&range.path))
             .map_err(|_| Error::invalid("cannot resolve code_file"))?,
         variant,
         fragment,
-        file_hash,
+        file_hash: snapshot.hash,
         start_line: range.start_line,
         end_line: range.end_line,
     });
