@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.9.4
 
+Refusal fixes from real use, and safer source splices for `--emit patch` and `query_count`.
+
+- Refuse TypeScript/JavaScript candidate splices that would join or split statements through automatic semicolon insertion, change the directive prologue or hashbang, or make the composed file fail with an early syntax error (for example a redeclared top-level name).
 - Allow supported SQL trimming functions and identify refused functions in diagnostics.
 - Clarify workdir placement when using `--repo` and improve overlap guidance.
 - Accept complete TypeScript function ranges with nested templates or destructured default parameters, and explain range refusals with line numbers.
