@@ -163,10 +163,23 @@ pub fn run(
             "query_count code_file.path must be repo-relative without traversal",
         ));
     }
-    let (fragment, _) = crate::code_file::selection(&manifest.code_file, &repo, "js", None)?;
+    let language = match relative.extension().and_then(|ext| ext.to_str()) {
+        Some("ts" | "tsx" | "mts" | "cts") => "ts",
+        _ => "js",
+    };
+    let (fragment, snapshot) =
+        crate::code_file::selection(&manifest.code_file, &repo, language, None)?;
     let original = &fragment.code;
+    let mut replacements = Vec::with_capacity(manifest.candidates.len());
     for candidate in &manifest.candidates {
-        fragment.replacement(&candidate.code)?;
+        let replacement = crate::stdout_code(&fragment.replacement(&candidate.code)?);
+        snapshot.verify_js_splice(
+            relative,
+            language,
+            &replacement,
+            manifest.code_file.end_line + 1,
+        )?;
+        replacements.push(replacement);
     }
     let links =
         crate::readonly_links::Links::new(&repo, &manifest.link_readonly, &[repo.join(relative)])?;
@@ -179,29 +192,23 @@ pub fn run(
     let source_hash = fingerprint(&repo, &files)?;
     let source =
         fs::read_to_string(repo.join(relative)).map_err(|_| refuse("the repo copy fails"))?;
-    let lines: Vec<_> = source.split_inclusive('\n').collect();
-    let prefix = lines[..manifest.code_file.start_line - 1].concat();
-    let suffix = lines[manifest.code_file.end_line..].concat();
+    if source != snapshot.text {
+        return Err(Error::invalid("source file changed since range validation"));
+    }
+    let prefix = snapshot.prefix();
+    let suffix = snapshot.suffix();
     let url = pg_url.ok_or_else(|| Error::new(ExitCode::Usage, "query_count requires --pg-url"))?;
     crate::sql::CountDatabase::check_server(url, &manifest.postgres.template, options)?;
     let mut variants = Vec::new();
-    let codes = std::iter::once(("original", original.as_str())).chain(
-        manifest
-            .candidates
-            .iter()
-            .map(|c| (c.id.as_str(), c.code.as_str())),
-    );
-    for (index, (id, code)) in codes.enumerate() {
+    let ids = std::iter::once("original").chain(manifest.candidates.iter().map(|c| c.id.as_str()));
+    for (index, id) in ids.enumerate() {
         let mut runs = Vec::new();
         for repeat in 0..2 {
             crate::sql::check_interrupted()?;
             let copy = copy_repo(&repo, &files, workspace.root(), index, repeat)?;
             links.install(&copy)?;
             if index != 0 {
-                let replacement = format!(
-                    "{prefix}{}{suffix}",
-                    crate::stdout_code(&fragment.replacement(code)?)
-                );
+                let replacement = format!("{prefix}{}{suffix}", replacements[index - 1]);
                 fs::write(copy.join(relative), replacement)
                     .map_err(|_| refuse("the repo copy fails"))?;
             }

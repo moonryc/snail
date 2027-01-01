@@ -289,6 +289,47 @@ fn query_count_manifest_safety_refusals_before_connecting() {
 }
 
 #[test]
+fn query_count_refuses_candidate_that_joins_the_following_statement_before_db_work() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    assert!(
+        Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let source = "export const load = (x: number) => x * 2;\n\n+ 1;\n";
+    fs::write(repo.join("src/load.ts"), source).unwrap();
+    let mut input = manifest(&repo, "snail_tpl_example");
+    input["code_file"] = json!({"path":"src/load.ts","start_line":1,"end_line":1});
+    input["candidates"] = json!([{"id":"rewrite","code":"const load = (x: number) => 2 * x"}]);
+    // No DB URL: a splice check must refuse before DB work or repository copying.
+    let work = root.path().join("work");
+    let out = run(&work, None, &input);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{error}");
+    assert!(
+        error.contains("the candidate would join the following statement at line 3"),
+        "{error}"
+    );
+    assert!(out.stdout.is_empty());
+    assert!(!work.exists());
+    assert_eq!(
+        fs::read_to_string(repo.join("src/load.ts")).unwrap(),
+        source
+    );
+
+    input["candidates"][0]["code"] = json!("const load = (x: number) => 2 * x;");
+    let out = run(&work, None, &input);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("requires --pg-url"));
+}
+
+#[test]
 fn query_count_missing_preload_is_runtime_unavailable() {
     let _lock = server_lock();
     let Ok(url) = std::env::var("SNAIL_TEST_PG_OTHER_URL") else {
@@ -980,6 +1021,13 @@ fn query_count_replacements_preserve_export_and_method_context() {
         fs::write(repo.join("test.cjs"), test).unwrap();
         let mut m = manifest(&repo, &template);
         m["code_file"] = json!({"path":path,"start_line":start,"end_line":start+7});
+        if header.starts_with("export const ") {
+            m["candidates"][0]["code"] = json!(BATCH.replacen(
+                "async function load(client) {",
+                "const load = async (client) => {",
+                1,
+            ));
+        }
         let work = root.path().join(format!("context-{index}"));
         let out = run(&work, Some(&url), &m);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

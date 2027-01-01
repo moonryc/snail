@@ -94,7 +94,10 @@ Candidates are inner declarations, without an export or class wrapper. Copied
 replacements keep the original export or class-member context. Method
 replacements keep the method name and async modifier; method-form candidate code
 is also accepted. Methods/candidates using `this` or `super` are refused; valid
-TS access/override modifiers are retained. See [source-range shapes](manifest.md#read-only-source-ranges). Tests load the replaced file normally,
+TS access/override modifiers are retained. Before opening a database, Snail
+checks the exact splice: the range must occupy the same top-level declaration
+kind or class method, without absorbing any neighboring statement or member.
+An unprovable boundary is exit 3. See [source-range shapes](manifest.md#read-only-source-ranges). Tests load the replaced file normally,
 so their normal Node/TypeScript loader/compiler decides executable syntax.
 There are at most 16 candidates, each at most 256 KiB. IDs are unique/nonblank;
 `original` is reserved. The original code comes from the selected range.
