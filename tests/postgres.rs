@@ -358,6 +358,11 @@ fn postgres_mixed_workload_projection(url: &str, template: &str) {
             "SELECT CASE WHEN $1 = 1977 THEN (SELECT count(*) FROM orders) ELSE 0::bigint END AS n",
         )],
     );
+    // This checks projection and statement coverage, not speed selection.
+    // A gain larger than the entire 60 s evaluation budget is impossible.
+    // Let the precise sampler resolve the loss after its minimum rounds instead
+    // of letting noisy generated-input timings starve the named workload.
+    m["thresholds"] = json!({"min_absolute_gain_us": 120_000_000});
     // Pilot batch one starts at the slow input, but all rounds must price and
     // execute the whole mix, not multiply its cost by the input count.
     const CASES: u64 = 32;

@@ -1091,32 +1091,45 @@ fn function_args(f: &ast::Function) -> Option<Vec<&Expr>> {
         })
         .collect()
 }
+fn refusal_object_name(name: &ObjectName) -> String {
+    name.0
+        .iter()
+        .map(|part| match part {
+            ast::ObjectNamePart::Identifier(ident) => ident.to_string(),
+            ast::ObjectNamePart::Function(function) => function.name.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+fn refusal_type_name(data_type: &ast::DataType) -> String {
+    match data_type {
+        // Use the actual identifier, which may contain parentheses when quoted.
+        ast::DataType::Custom(name, _) | ast::DataType::NamedTable { name, .. } => {
+            refusal_object_name(name)
+        }
+        ast::DataType::Array(ast::ArrayElemTypeDef::SquareBracket(element, _)) => {
+            refusal_type_name(element)
+        }
+        ast::DataType::Interval { .. } => "INTERVAL".into(),
+        // Other built-ins render a fixed type name before any modifiers.
+        _ => data_type
+            .to_string()
+            .split(['(', '<'])
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_owned(),
+    }
+}
 fn refused_expression(e: &Expr) -> String {
     let item = match e {
-        Expr::Function(f) => {
-            let name = &f.name;
-            // Show argument types only when the caller explicitly supplied them.
-            // Never print argument values or guess an overload before preparation.
-            let types = function_args(f).and_then(|args| {
-                args.into_iter()
-                    .map(|arg| match arg {
-                        Expr::Cast { data_type, .. } => Some(data_type.to_string()),
-                        Expr::TypedString(s) => Some(s.data_type.to_string()),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()
-            });
-            match types {
-                Some(types) => format!("function {name}({})", types.join(", ")),
-                None => format!("function {name}"),
-            }
-        }
+        Expr::Function(f) => format!("function {}", refusal_object_name(&f.name)),
         Expr::BinaryOp { op, .. }
         | Expr::AnyOp { compare_op: op, .. }
         | Expr::AllOp { compare_op: op, .. } => format!("operator {op}"),
         Expr::UnaryOp { op, .. } => format!("operator {op}"),
-        Expr::Cast { data_type, .. } => format!("type {data_type}"),
-        Expr::TypedString(s) => format!("type {}", s.data_type),
+        Expr::Cast { data_type, .. } => format!("type {}", refusal_type_name(data_type)),
+        Expr::TypedString(s) => format!("type {}", refusal_type_name(&s.data_type)),
         _ => "SQL expression".into(),
     };
     format!("{item} is outside the safe allowlist")
@@ -1593,7 +1606,7 @@ struct Checked {
 fn check_sql(code: &str, writing: bool) -> SqlResult<Checked> {
     check_sql_with_parameters(code, writing, &[])
 }
-fn parse_query_sql(code: &str) -> Result<Vec<Statement>, ParserError> {
+pub(crate) fn parse_query_sql(code: &str) -> Result<Vec<Statement>, ParserError> {
     let dialect = PostgreSqlDialect {};
     let tokens = Tokenizer::new(&dialect, code).tokenize_with_location()?;
     let mut normalized = Vec::with_capacity(tokens.len());
@@ -4533,6 +4546,7 @@ mod tests {
             "SELECT trim(' x '), trim(FROM ' x '), trim(LEADING FROM ' x ')",
             "SELECT trim(TRAILING FROM ' x '), trim(BOTH 'x' FROM 'xxaxx')",
             "SELECT trim(/* comment */ FROM ' x ')",
+            "SELECT trim(LEADING ' x '), trim(TRAILING ' x '), trim(BOTH ' x ')",
         ] {
             assert!(check_sql(sql, false).is_ok(), "{sql}");
         }
@@ -4540,6 +4554,8 @@ mod tests {
             "SELECT btrim()",
             "SELECT ltrim('a','b','c')",
             "SELECT trim(FROM random()::text)",
+            "SELECT trim('xxax', 'x')",
+            "SELECT trim(FROM 'xxax', 'x')",
         ] {
             assert!(check_sql(sql, false).is_err(), "{sql}");
         }
@@ -4549,11 +4565,28 @@ mod tests {
         for (code, detail) in [
             (
                 "SELECT repeat('private value'::text, 2::int)",
-                "function repeat(TEXT, INT)",
+                "function repeat",
             ),
             (
                 "SELECT trim(BOTH random()::text FROM 'abc')",
-                "function random()",
+                "function random",
+            ),
+            (
+                "SELECT demo.demo_function(1::demo_type('FAKE_PRIVATE_SQL_VALUE'))",
+                "function demo.demo_function",
+            ),
+            (
+                "SELECT 1::demo_type('FAKE_PRIVATE_SQL_VALUE')",
+                "type demo_type",
+            ),
+            (
+                r#"SELECT 1::demo."named(type)"('FAKE_PRIVATE_SQL_VALUE')[]"#,
+                r#"type demo."named(type)""#,
+            ),
+            ("SELECT 1::varchar(123)", "type VARCHAR"),
+            (
+                "SELECT VARCHAR(123) 'FAKE_PRIVATE_SQL_VALUE'",
+                "type VARCHAR",
             ),
             ("SELECT 2 ^ 3", "operator ^"),
             ("SELECT 'x'::uuid", "type UUID"),

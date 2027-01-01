@@ -103,8 +103,12 @@ Copied replacements restore the original method name and static/get/set context;
 a replacement declaration must keep the method name and async modifier. Simple
 method-form candidate code is also accepted for query-count replacements.
 Decorators, computed/`#private` names and two methods in one range are refused.
-A conservative lexical gate refuses neighboring statements; Node strips types
-and V8 compiles (never executes) each normalized function before evaluation. Ambiguous constructs (e.g. object return-type
+A conservative lexical gate refuses neighboring statements. For a function
+binding, the range must also match one complete declaration in the full-file
+parse, with only whitespace or comments outside it. Include every line of a
+continued arrow body, even where its first line would compile on its own.
+Node strips types and V8 compiles (never executes) each normalized function
+before evaluation. Ambiguous constructs (e.g. object return-type
 literals before a declaration body, complex typed bindings) may be refused;
 use an inline snippet for those. The usual official Node/macOS requirements still
 apply. SQL uses the PostgreSQL parser and must be exactly one statement; all

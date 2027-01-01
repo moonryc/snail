@@ -7,6 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+mod binding_range;
 mod fragment;
 pub(crate) use fragment::Fragment;
 
@@ -147,6 +148,11 @@ fn read_details(
     if code.len() > 256 * 1024 {
         return Err(Error::invalid("code_file range exceeds 256 KiB"));
     }
+    if matches!(language, "js" | "ts") {
+        let jsx_syntax =
+            jsx.is_some() || path.extension().is_some_and(|e| e == "tsx" || e == "jsx");
+        binding_range::validate(text, start..end, language == "ts", jsx_syntax)?;
+    }
     Ok((
         code,
         format!("{:x}", Sha256::digest(&bytes)),
@@ -251,9 +257,8 @@ fn resolve_variant(
         one_sqlite_statement(&code)?;
         None
     } else if language == "sql" {
-        let statements =
-            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &code)
-                .map_err(|_| Error::invalid("code_file range must parse as one SQL statement"))?;
+        let statements = crate::sql::parse_query_sql(&code)
+            .map_err(|_| Error::invalid("code_file range must parse as one SQL statement"))?;
         if statements.len() != 1 {
             return Err(Error::invalid(
                 "code_file range must parse as one SQL statement",
@@ -309,10 +314,7 @@ pub(crate) fn function_shape(code: &str) -> bool {
         }
         return balanced_body(&text[start..]);
     }
-    let Some(rest) = ["const ", "let ", "var "]
-        .iter()
-        .find_map(|p| text.strip_prefix(p))
-    else {
+    let Some(rest) = binding_rest(text) else {
         return false;
     };
     let Some((binding, expr)) = rest.split_once('=') else {
@@ -364,6 +366,12 @@ pub(crate) fn function_shape(code: &str) -> bool {
     }
     !body.trim().is_empty() && depth.is_empty()
 }
+fn binding_rest(text: &str) -> Option<&str> {
+    ["const ", "let ", "var "]
+        .into_iter()
+        .find_map(|p| text.strip_prefix(p))
+}
+
 fn function_body_start(text: &str) -> Option<usize> {
     let paren = text.find(['(', '{'])?;
     if text.as_bytes()[paren] != b'(' {
