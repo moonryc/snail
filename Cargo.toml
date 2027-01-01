@@ -13,6 +13,7 @@ libc = "=0.2.192"
 libsqlite3-sys = { version = "=0.41.0", features = ["bundled"] }
 oxc_allocator = "=0.75.0"
 oxc_ast = "=0.75.0"
+oxc_ast_visit = "=0.75.0"
 oxc_parser = "=0.75.0"
 oxc_span = "=0.75.0"
 postgres = "0.19"

@@ -200,7 +200,22 @@ trailing semicolon and comments are fine). SQL is executed as supplied, not
 rewritten or reprinted by the parser. A fail-closed AST allowlist admits SELECT,
 VALUES, subqueries, ordinary joins/set operations, basic expressions/casts and
 these built-ins: count/sum/avg/min/max/coalesce/nullif/lower/upper/length/abs/round/
-array_agg/cardinality/unnest/greatest/least. No arbitrary routines or operators.
+array_agg/cardinality/unnest/greatest/least. The supported trim forms are:
+
+- `btrim(value [, characters])`, `ltrim(value [, characters])`, and
+  `rtrim(value [, characters])`.
+- `trim([direction] value)`, `trim([direction] FROM value)`, and
+  `trim([direction] characters FROM value)`, where `direction` is `LEADING`,
+  `TRAILING`, or `BOTH`.
+
+Comma-separated `trim` forms such as `trim(value, characters)` and
+`trim(FROM value, characters)` are refused; use the `FROM` syntax or a named
+function above. All operands remain subject to the allowlist. For the `FROM`
+form with omitted characters, the parser supplies a default space internally;
+PostgreSQL still prepares and executes the original SQL. Allowlist refusals name
+the function, operator, or type where possible, without printing function
+arguments or type modifiers.
+No arbitrary routines or operators.
 Only unquoted lowercase public ordinary tables are supported. Refuse DDL,
 SELECT INTO, COPY (including PROGRAM), ALTER SYSTEM, session/transaction control,
 multiple statements, file/server/network functions, dblink, catalog/other-schema/

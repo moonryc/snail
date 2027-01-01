@@ -4486,7 +4486,7 @@ pub fn reject_repo_overlap(workdir: &Path, repo: &Path) -> Result<(), Error> {
     if resolved.starts_with(&repo) || repo.starts_with(&resolved) {
         Err(Error::new(
             ExitCode::Usage,
-            "--workdir must not overlap repo (including symlinks)",
+            "--workdir must not overlap repo (including symlinks); with --repo, choose a caller-controlled directory outside the repo, not /tmp",
         ))
     } else {
         Ok(())

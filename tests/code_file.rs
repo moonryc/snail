@@ -115,6 +115,23 @@ fn source_sql_requires_one_real_statement() {
 }
 
 #[test]
+fn source_sql_trim_uses_the_inline_parser_without_changing_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = json!({"language":"sql","original":{"code_file":{"path":"source.sql","start_line":1,"end_line":1}}});
+    for sql in [
+        "SELECT trim(FROM ' x ');\n",
+        "SELECT trim(/* default */ LEADING FROM ' x ');\n",
+        "SELECT trim(TRAILING 'x' FROM 'ax');\n",
+    ] {
+        fs::write(dir.path().join("source.sql"), sql).unwrap();
+        let mut value = manifest.clone();
+        let records = snail::code_file::resolve(&mut value, dir.path()).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(value["original"]["code"], sql);
+    }
+}
+
+#[test]
 fn v8_refuses_bad_syntax_and_asi_neighbor_before_any_evaluation() {
     if !cfg!(target_os = "macos") {
         return;
@@ -560,6 +577,209 @@ fn exported_and_single_method_ranges_resolve_to_inner_declarations() {
 }
 
 #[test]
+fn async_ranges_accept_nested_templates_and_destructured_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    for declaration in [
+        r#"export async function f(n: number) {
+  return `outer ${`<Widget /> ${`inner ${n}`}`} and \${literal}`;
+}
+"#,
+        r#"export async function f({ a = false, b = String(Math.abs(-1)).concat('s') } = {}) {
+  return await Promise.resolve(a ? b : '');
+}
+"#,
+        r#"export async function f(
+  { a = false, b = ((x: number) => x)(1) }: { a?: boolean; b?: number } = {},
+): Promise<string> {
+  return `outer ${a ? `inner ${b}` : 'none'}`;
+}
+"#,
+    ] {
+        let text = format!("// outside range\n{declaration}const after = true;\n");
+        fs::write(dir.path().join("source.ts"), text).unwrap();
+        let m = manifest("source.ts", 2, 1 + declaration.lines().count());
+        let parsed = snail::manifest::parse_with_base(m.to_string().as_bytes(), dir.path())
+            .unwrap_or_else(|e| panic!("refused {declaration}: {e}"));
+        assert_eq!(
+            parsed.manifest.original.code,
+            declaration.strip_prefix("export ").unwrap()
+        );
+    }
+}
+
+const CLIPPED_ARROW: &str = "const f = (xs: string[], {scale = (() => 2)()} = {}) => xs.filter((x,i) => xs.indexOf(x) === i).length * scale\n  + 1;\n";
+
+#[test]
+fn arrow_ranges_cannot_clip_a_continuing_expression() {
+    let dir = tempfile::tempdir().unwrap();
+    for (head, next) in [
+        (CLIPPED_ARROW, ""),
+        ("const f = x => x\n", "// comment\n /* comment */ - 1;"),
+        ("const f = x => x\n", "* 2;"),
+        ("const f = x => x\n", "/ 2;"),
+        ("const f = x => x\n", "(1);"),
+        ("const f = x => x\n", "[0];"),
+        ("const f = x => x\n", ".length;"),
+        ("const f = x => x\n", "?.length;"),
+        ("const f = x => x\n", "? 1 : 2;"),
+        ("const f = x => x\n", "`tagged`;"),
+        ("export const f = x => x\n", "/* not a terminator */ + 1;"),
+    ] {
+        let source = format!("{head}{next}");
+        fs::write(dir.path().join("source.ts"), &source).unwrap();
+        let m = manifest("source.ts", 1, 1);
+        for m in [m.clone(), {
+            let mut candidate = m;
+            let range = candidate["original"]["code_file"].take();
+            candidate["original"] = json!({"code":"function f(x) { return x; }", "entry":"f"});
+            candidate["candidates"] =
+                json!([{"id":"clipped", "source":"agent", "code_file":range}]);
+            candidate
+        }] {
+            let error = snail::manifest::parse_with_base(m.to_string().as_bytes(), dir.path())
+                .err()
+                .unwrap_or_else(|| panic!("accepted clipped declaration: {source}"));
+            assert_eq!(error.code, snail::error::ExitCode::InvalidManifest);
+        }
+    }
+}
+
+#[test]
+fn complete_arrow_ranges_still_accept_trivia_and_automatic_semicolon_insertion() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source, start, end) in [
+        ("source.ts", CLIPPED_ARROW, 1, 2),
+        (
+            "source.ts",
+            "// selected comment\nconst f = x => x /* trailer */\n// also selected\nconst after = 1;\n",
+            1,
+            3,
+        ),
+        ("source.ts", "const f = x => x;\n[1].forEach(f);\n", 1, 1),
+        ("source.ts", "{\n  const f = x => x\n}\n", 2, 2),
+        (
+            "source.tsx",
+            "export const f = x => x\nconst C = () => <p>don't stop</p>;\n",
+            1,
+            1,
+        ),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+        let m = manifest(name, start, end);
+        snail::manifest::parse_with_base(m.to_string().as_bytes(), dir.path())
+            .unwrap_or_else(|error| panic!("refused complete declaration: {source}\n{error}"));
+    }
+}
+
+#[test]
+fn clipped_arrow_refuses_before_evaluation_or_patch_emission() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("source.ts"), CLIPPED_ARROW).unwrap();
+    let mut m = manifest("source.ts", 1, 1);
+    m["candidates"] = json!([{"id":"rewrite", "source":"agent", "code":"const f = (xs: string[]) => new Set(xs).size * 2;"}]);
+    m["inputs"] = json!({"cases":[{"args":[["a","a","b"]]}], "types":[{"type":"array","items":{"type":"string"}}], "generated_sizes":[128,256,512]});
+    fs::write(dir.path().join("manifest.json"), m.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_snail"))
+        .current_dir(dir.path())
+        .env("SNAIL_USAGE_LOG", "off")
+        .args([
+            "--manifest",
+            "manifest.json",
+            "--workdir",
+            "run",
+            "--emit",
+            "patch",
+            "--mode",
+            "quick",
+            "--known-fixes",
+            "off",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("one complete function binding"),
+        "{out:?}"
+    );
+    assert!(out.stdout.is_empty());
+    assert!(!dir.path().join("run/report.json").exists());
+    assert!(!dir.path().join("run/winner.patch").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("source.ts")).unwrap(),
+        CLIPPED_ARROW
+    );
+}
+
+#[test]
+fn incomplete_async_ranges_report_the_reason_and_source_line() {
+    let dir = tempfile::tempdir().unwrap();
+    for (text, end, line, explanation) in [
+        (
+            "// outside range\nexport async function f() {\n  return `outer ${1}`;\n}\n",
+            3,
+            2,
+            "unclosed '{'",
+        ),
+        (
+            "// outside range\nexport async function f() {\n  return `outer ${\n    `inner\n",
+            4,
+            4,
+            "unclosed template literal",
+        ),
+        (
+            "// outside range\nexport async function f() {\n  return `outer ${\n    1\n",
+            4,
+            3,
+            "unclosed template interpolation",
+        ),
+        (
+            "// outside range\nexport async function f() {\n  return `outer\n  suffix`;\n}\n",
+            3,
+            3,
+            "boundary is inside a template literal",
+        ),
+        (
+            "// outside range\nexport async function f() {\n  return (1;\n}\n",
+            4,
+            4,
+            "unexpected '}' (expected ')')",
+        ),
+        (
+            "// outside range\nexport async function f() {\n  return `outer ${\n    (1}`;\n}\n",
+            5,
+            4,
+            "mismatched delimiter in template interpolation",
+        ),
+        (
+            "// outside range\nexport async function f() {\n  return 'unterminated\n}\n",
+            4,
+            3,
+            "unclosed string literal",
+        ),
+        (
+            "// outside range\nexport async function f() {\n  /* unterminated\n}\n",
+            4,
+            3,
+            "unclosed block comment",
+        ),
+    ] {
+        fs::write(dir.path().join("source.ts"), text).unwrap();
+        let m = manifest("source.ts", 2, end);
+        let Err(error) = snail::manifest::parse_with_base(m.to_string().as_bytes(), dir.path())
+        else {
+            panic!("accepted incomplete code: {text}");
+        };
+        assert_eq!(error.code, snail::error::ExitCode::InvalidManifest);
+        assert!(error.message.contains(explanation), "{}", error.message);
+        assert!(
+            error.message.contains(&format!("line {line}")),
+            "{}",
+            error.message
+        );
+    }
+}
+
+#[test]
 fn contextual_ranges_compile_before_correctness_evaluation() {
     if !cfg!(target_os = "macos") {
         return;
@@ -570,6 +790,14 @@ fn contextual_ranges_compile_before_correctness_evaluation() {
         ("export const f = (x: number) => x * 2;\n", 1),
         ("export default function(x: number) { return x * 2; }\n", 1),
         ("export async function f(x: number) { return x * 2; }\n", 1),
+        (
+            "export async function f(x: number) { return Number(`outer ${`<Widget /> ${x * 2}`}`.split(' ').pop()); }\n",
+            1,
+        ),
+        (
+            "export async function f(x: number, { a = false, b = Math.abs(Number('2')) } = {}) { return a ? 0 : x * b; }\n",
+            1,
+        ),
         ("class C {\n f(x: number) { return x * 2; }\n}\n", 2),
         ("class C {\n static f(x: number) { return x * 2; }\n}\n", 2),
         ("class C {\n async f(x: number) { return x * 2; }\n}\n", 2),

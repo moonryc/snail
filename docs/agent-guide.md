@@ -14,7 +14,7 @@ Exit codes: 0 success (also original retained); 2 usage; 3 manifest; 4 refused/u
 Environment/runtime failures use 6; 5 is reserved and is not emitted by normal selection. Internal/I/O failures use 70.
 Known-fix proposals are on by default; `--known-fixes off` disables them. They pass the same checks as agent candidates. Known fixes are narrow (exact body match): you must still write your own candidates.
 ## Rules
-1. Evaluation requires `--workdir`. Use a caller-controlled, repo-local ignored directory such as `./.snail-work/`. `doctor` and `init` without `--out` do not require `--workdir`.
+1. Evaluation requires `--workdir`. Without a repo, use a caller-controlled, repo-local ignored directory such as `./.snail-work/`. When using `--repo` (or a manifest `repo`), choose a caller-controlled directory outside the repo, not `/tmp`, such as a sibling `../snail-work/`; it must not overlap the repo in either direction, including through symlinks. `doctor` and `init` without `--out` do not require `--workdir`.
 2. TS/JS needs the official nodejs.org Node 24+; otherwise exit 6. It also needs macOS and sandbox-exec; there is no unsandboxed fallback.
 3. SQL: only your own throwaway Postgres container; bind it to `127.0.0.1` and wait for TCP readiness with `pg_isready -h 127.0.0.1`. Never use a shared development database.
 4. `--mode quick` (10-second target budget, not a hard deadline) is exploratory; use precise mode for a decision (`--mode precise`, the default).

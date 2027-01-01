@@ -254,6 +254,23 @@ fn workdir_file_and_report_escape_are_usage_errors() {
 }
 
 #[test]
+fn repo_workdir_overlap_suggests_an_external_location() {
+    let repo = tempfile::tempdir().unwrap();
+    let output = run(
+        repo.path(),
+        &["--repo", ".", "--workdir", ".snail-work"],
+        EMPTY,
+    );
+    assert_error(
+        &output,
+        2,
+        "--workdir must not overlap repo (including symlinks)",
+    );
+    assert_error(&output, 2, "outside the repo, not /tmp");
+    assert!(entries(repo.path()).is_empty());
+}
+
+#[test]
 fn stdout_newline_policy_preserves_crlf_and_existing_blank_lines() {
     let parent = tempfile::tempdir().unwrap();
     let mut input: Value = serde_json::from_str(EMPTY).unwrap();
